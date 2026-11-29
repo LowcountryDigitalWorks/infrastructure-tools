@@ -80,7 +80,7 @@ class MessageBoardUiV0:
             {
                 "name": "list_inbox_rows",
                 "description": (
-                    "Read bounded inbox rows for the construction-bound role only; "
+                    "Read inbox rows for the construction-bound role only; bounded mode reports remaining messages; "
                     "does not wake another ChatGPT chat"
                 ),
                 "inputSchema": {
@@ -88,6 +88,7 @@ class MessageBoardUiV0:
                     "additionalProperties": False,
                     "properties": {
                         "limit": {"type": "integer", "minimum": 1, "maximum": MAX_ROWS},
+                        "bounded": {"type": "boolean", "default": False},
                     },
                 },
             },
@@ -197,13 +198,21 @@ class MessageBoardUiV0:
             "wake_authority": "NONE",
         }
 
-    def poll_rows(self, *, limit: int = 10) -> dict:
+    def poll_rows(self, *, limit: int = 10, bounded: bool = False) -> dict:
+        """Opt in to byte-bounded polling; acknowledgement remains a separate action."""
+        if type(bounded) is not bool:
+            raise MessageBoardUiError("INVALID_ARGUMENTS")
         if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= MAX_ROWS:
             raise MessageBoardUiError("INVALID_LIMIT")
         try:
-            received = self._adapter.invoke("receive_messages", {"limit": limit})
+            args = {"limit": limit}
+            if bounded:
+                args["bounded"] = True
+            received = self._adapter.invoke("receive_messages", args)
         except SiteTransportError as exc:
             raise MessageBoardUiError(exc.code) from None
+        if not isinstance(received, dict):
+            raise MessageBoardUiError("INVALID_RELAY_RESULT")
         if received.get("state") != "MAILBOX_READ":
             raise MessageBoardUiError("UNEXPECTED_MAILBOX_STATE")
         messages = received.get("messages")
@@ -211,6 +220,9 @@ class MessageBoardUiV0:
             raise MessageBoardUiError("INVALID_MESSAGE_LIST")
         if len(messages) > limit or len(messages) > MAX_ROWS:
             raise MessageBoardUiError("RECEIVE_ROW_CARDINALITY_EXCEEDED")
+        if bounded and (type(received.get("has_more")) is not bool
+                        or (received["has_more"] and not messages)):
+            raise MessageBoardUiError("INVALID_PAGE_METADATA")
         now = self._clock()
         rows = []
         for item in messages:
@@ -223,4 +235,8 @@ class MessageBoardUiV0:
             "delivery_notice": DELIVERY_NOTICE,
             "row_count": len(rows),
             "rows": rows,
+            **({"has_more": received["has_more"],
+                "page_notice": ("MORE_PENDING_PROCESS_THEN_ACK_AND_POLL"
+                                if received["has_more"] else "NO_MORE_AT_POLL")}
+               if bounded else {}),
         }
