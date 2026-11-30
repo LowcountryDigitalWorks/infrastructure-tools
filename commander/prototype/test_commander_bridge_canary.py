@@ -175,3 +175,103 @@ class CommanderBridgeCanaryTests(unittest.TestCase):
         with patch.object(self.dispatcher, "dispatch") as call:
             self.assertEqual(self.bridge.run(self.req).status, "BLOCKED")
             call.assert_not_called()
+
+    def test_v1_journal_is_refused_without_mutation(self):
+        import os
+        import sqlite3
+        from contextlib import closing
+        from host_session_journal import HostJournalError, HostSessionJournal
+
+        legacy = self.path.parent / "legacy.db"
+        with closing(sqlite3.connect(legacy)) as db:
+            db.execute("CREATE TABLE sessions (session_id TEXT PRIMARY KEY, grant_digest TEXT, state TEXT)")
+            db.execute("PRAGMA user_version=1")
+            db.commit()
+        if os.name == "posix":
+            legacy.chmod(0o600)
+        before = legacy.read_bytes()
+        with self.assertRaises(HostJournalError):
+            HostSessionJournal(legacy)
+        self.assertEqual(legacy.read_bytes(), before)
+
+    def test_process_exit_at_three_effect_boundaries_leaves_host_quarantined(self):
+        import sqlite3
+        import subprocess
+        import sys
+        from contextlib import closing
+        from host_session_journal import HostSessionJournal
+        from session import SessionRefused
+
+        # Fixed, harmless child script; all state is confined to the fixture.
+        # No real host identity or privilege is used. The exit code witnesses
+        # which stage of the actual adapter path the child reached.
+        script = """
+import os, sys, uuid
+from pathlib import Path
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from local_tool_loopback_harness import LocalToolLoopbackHarness
+from commander_bridge_canary import CanaryBridge, Request, OPERATION
+from session import OwnerPolicy
+root, stage = Path(sys.argv[1]), sys.argv[2]
+h = LocalToolLoopbackHarness(Ed25519PrivateKey.generate(),
+    OwnerPolicy("fixture-policy", "fixture-operator", "fixture-host", "MAINTAIN", 30),
+    root, clock=lambda: 2000, use_host_journal=True, journal_path=root / "crash.db")
+h.issue_grant(20)
+assert h.invoke("session_open", {})["state"] == "SESSION_OPEN"
+d = h._dispatcher
+j = h._probe._host_journal
+b = CanaryBridge(d, "fixture-bridge", clock=lambda: 2000)
+q = Request("1.0", str(uuid.uuid4()), "fixture-bridge", OPERATION,
+            2000, 2010, "key-1", "corr-1", {})
+if stage == "reserved":
+    d.dispatch = lambda *args: os._exit(31)
+else:
+    original = j.finalize_canary
+    def finish(*args):
+        if stage == "finalized":
+            original(*args)
+            os._exit(33)
+        os._exit(32)
+    j.finalize_canary = finish
+b.run(q)
+os._exit(99)
+"""
+        for stage, code, expected in (("reserved", 31, "RESERVED"),
+                                      ("effect", 32, "RESERVED"),
+                                      ("finalized", 33, "PASS")):
+            with self.subTest(stage=stage):
+                root = self.path.parent / stage
+                root.mkdir(mode=0o700)
+                child = subprocess.run(
+                    [sys.executable, "-c", script, str(root), stage],
+                    cwd=Path(__file__).resolve().parent, capture_output=True,
+                    timeout=20, check=False)
+                self.assertEqual(child.returncode, code, child.stderr.decode(errors="replace"))
+                path = root / "crash.db"
+                journal = HostSessionJournal(path)
+                with closing(sqlite3.connect(path)) as db:
+                    sid, state = db.execute(
+                        "SELECT session_id,state FROM canary_receipts").fetchone()
+                self.assertEqual(state, expected)
+                self.assertEqual(journal.status()["state"], "HOST_QUARANTINED")
+                for attempt in (sid, str(uuid.uuid4())):
+                    with self.assertRaises(SessionRefused):
+                        journal.reserve(attempt, "synthetic-test-only")
+
+    def test_negative_control_restored_snapshot_loses_reservation(self):
+        # This is a deliberate negative control: a copied old local file
+        # can lose evidence. PASS here proves the limitation, NOT safety.
+        import os
+        from host_session_journal import HostSessionJournal
+        old = self.path.read_bytes()
+        with patch.object(self.dispatcher, "dispatch", side_effect=RuntimeError):
+            self.assertEqual(self.bridge.run(self.req).status, "AMBIGUOUS")
+        journal = HostSessionJournal(self.path)
+        self.assertEqual(journal.status()["state"], "HOST_QUARANTINED")
+        self.path.write_bytes(old)
+        restored = HostSessionJournal(self.path)
+        sid = self.dispatcher.session_id
+        # No effect is run; this shows that the restored file can admit a
+        # new reservation in the still-open synthetic session.
+        self.assertEqual(restored.reserve_canary(
+            sid, self.req.dispatch_id, self.req.idempotency_key, "a" * 64), "NEW")
