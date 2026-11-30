@@ -75,6 +75,7 @@ class CanaryBridge:
         self._records = {}
         self._keys = {}
         self._closed = False
+        self._quarantined = False
 
     def close(self):
         with self._lock:
@@ -105,40 +106,53 @@ class CanaryBridge:
                 if (type(now) not in (int, float) or not math.isfinite(now) or
                     not request.issued_at <= now < request.expires_at):
                     return receipt("STALE", "REQUEST_EXPIRED_OR_NOT_YET_VALID")
-                if self._dispatcher.session_id != self._session:
-                    return receipt("BLOCKED", "SESSION_CHANGED")
-                # Existing dispatcher verifier checks signed grant, expiry,
-                # revocation and active session. Internal seam, not a new grant.
-                self._dispatcher._verify_bound_session_live()
+                with self._dispatcher.guard_session(self._session):
+                    return self._run_guarded(request, receipt)
             except Exception:
+                # Guard admission failures are not evidence of an effect.
+                # The execution path below reserves and handles its own ambiguity.
                 return receipt("BLOCKED", "SESSION_UNAVAILABLE")
-            fingerprint = (request.protocol_version, request.bridge_id,
-                           request.operation, request.issued_at, request.expires_at,
-                           request.idempotency_key, request.correlation_id, self._session)
-            previous = self._records.get(request.dispatch_id)
-            if previous is not None:
-                if previous[0] != fingerprint:
-                    return receipt("BLOCKED", "DISPATCH_CONFLICT")
-                return previous[1]
-            if request.idempotency_key in self._keys:
-                return receipt("BLOCKED", "IDEMPOTENCY_CONFLICT")
-            if len(self._records) >= 16:
-                return receipt("BLOCKED", "CAPACITY")
-            # Reserve before effect; any unexpected result remains ambiguous.
-            terminal = receipt("AMBIGUOUS", "EXECUTION_UNCERTAIN")
-            self._records[request.dispatch_id] = (fingerprint, terminal)
-            self._keys[request.idempotency_key] = request.dispatch_id
-            try:
-                result = self._dispatcher.dispatch(
-                    "run_fixed_canary", {"command_id": request.dispatch_id})
-                if (result.get("state") == "LOCAL_USER_MODE_PROOF" and
-                    result.get("session_id") == self._session and
-                    result.get("command_id") == request.dispatch_id and
-                    result.get("op") == "fixed_process" and
-                    result.get("duplicate") is False and
-                    result.get("result") == {"exit_code": 0, "output": FIXED_OUTPUT}):
-                    terminal = receipt("PASS", "FIXED_CANARY_COMPLETE", FIXED_OUTPUT)
-            except Exception:
-                pass
-            self._records[request.dispatch_id] = (fingerprint, terminal)
-            return terminal
+
+    def _run_guarded(self, request, receipt):
+        # Called only under both adapter and dispatcher session guards.
+        # Recheck request time after waiting for the dispatcher lock.
+        now = self._clock()
+        if (type(now) not in (int, float) or not math.isfinite(now) or
+            not request.issued_at <= now < request.expires_at):
+            return receipt("STALE", "REQUEST_EXPIRED_OR_NOT_YET_VALID")
+        fingerprint = (request.protocol_version, request.bridge_id,
+                       request.operation, request.issued_at, request.expires_at,
+                       request.idempotency_key, request.correlation_id, self._session)
+        previous = self._records.get(request.dispatch_id)
+        if previous is not None:
+            if previous[0] != fingerprint:
+                return receipt("BLOCKED", "DISPATCH_CONFLICT")
+            return previous[1]
+        if self._quarantined:
+            return receipt("BLOCKED", "AMBIGUOUS_SESSION_QUARANTINED")
+        if request.idempotency_key in self._keys:
+            return receipt("BLOCKED", "IDEMPOTENCY_CONFLICT")
+        if len(self._records) >= 16:
+            return receipt("BLOCKED", "CAPACITY")
+        # Reserve before effect; any unexpected result remains ambiguous.
+        terminal = receipt("AMBIGUOUS", "EXECUTION_UNCERTAIN")
+        self._records[request.dispatch_id] = (fingerprint, terminal)
+        self._keys[request.idempotency_key] = request.dispatch_id
+        try:
+            result = self._dispatcher.dispatch(
+                "run_fixed_canary", {"command_id": request.dispatch_id})
+            if (result.get("state") == "LOCAL_USER_MODE_PROOF" and
+                result.get("session_id") == self._session and
+                result.get("command_id") == request.dispatch_id and
+                result.get("op") == "fixed_process" and
+                result.get("duplicate") is False and
+                result.get("result") == {"exit_code": 0, "output": FIXED_OUTPUT}):
+                terminal = receipt("PASS", "FIXED_CANARY_COMPLETE", FIXED_OUTPUT)
+        except Exception:
+            pass
+        self._records[request.dispatch_id] = (fingerprint, terminal)
+        if terminal.status == "AMBIGUOUS":
+            # A different dispatch ID must not be used as an implicit retry.
+            # Only readback of the exact existing receipt remains possible.
+            self._quarantined = True
+        return terminal
