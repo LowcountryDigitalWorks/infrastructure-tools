@@ -18,6 +18,7 @@ import uuid
 
 VERSION = "2025-11-25"
 MAX_LINE = 16384
+MAX_MESSAGES = 4096
 STATUS = "commander_status"
 CANARY = "commander_synthetic_canary"
 EMPTY_SCHEMA = {"type": "object", "properties": {}, "additionalProperties": False}
@@ -55,13 +56,14 @@ class LocalFixture:
         self._bridge = None
         self._request = None
         self._harness = None
+        self._closed = False
 
     def status(self):
         return {"scope": "LOCAL_SYNTHETIC_ONLY", "canary_enabled": self.enabled,
                 "remote": False, "privileged": False}
 
     def canary(self):
-        if not self.enabled:
+        if not self.enabled or self._closed:
             return {"status": "BLOCKED", "reason": "CANARY_DISABLED"}
         if not self._attempted:
             # Never issue a second grant after partial startup, expiry or fault.
@@ -79,12 +81,16 @@ class LocalFixture:
                     root, use_host_journal=True, journal_path=root / "host.db")
                 self._harness.issue_grant(20)
                 if self._harness.invoke("session_open", {}).get("state") != "SESSION_OPEN":
+                    self.close()
                     return {"status": "BLOCKED", "reason": "FIXTURE_SESSION_UNAVAILABLE"}
                 now = int(time.time())
                 self._request = Request("1.0", str(uuid.uuid4()), "fixture-bridge",
                                         OPERATION, now, now + 10, "fixture-key", "fixture-correlation", {})
                 self._bridge = CanaryBridge(self._harness._dispatcher, "fixture-bridge")
-            except Exception:
+            except BaseException as exc:
+                self.close()
+                if not isinstance(exc, Exception):
+                    raise
                 return {"status": "BLOCKED", "reason": "FIXTURE_STARTUP_UNAVAILABLE"}
         if self._bridge is None:
             return {"status": "BLOCKED", "reason": "FIXTURE_SESSION_UNAVAILABLE"}
@@ -94,16 +100,25 @@ class LocalFixture:
             return {"status": "AMBIGUOUS", "reason": "FIXTURE_RESULT_UNCERTAIN"}
 
     def close(self):
-        if self._bridge is not None:
-            self._bridge.close()
+        # Disable further effects first. Drop references only after each
+        # cleanup succeeds, so a later EOF can retry unsuccessful cleanup.
+        self._closed = True
         try:
-            if self._harness is not None:
-                self._harness.invoke("session_close", {})
+            if self._bridge is not None:
+                self._bridge.close()
+                self._bridge = None
         finally:
-            # This is disposal of a synthetic-only temporary fixture, NOT
-            # clearance of a real quarantined host or an ambiguous effect.
-            if self._temp is not None:
-                self._temp.cleanup()
+            try:
+                if self._harness is not None:
+                    self._harness.invoke("session_close", {})
+                    self._harness = None
+            finally:
+                # Disposal of a synthetic-only fixture, NOT clearance of
+                # a real quarantined host or an ambiguous effect.
+                if self._temp is not None:
+                    self._temp.cleanup()
+                    self._temp = None
+                self._request = None
 
 
 class Protocol:
@@ -175,7 +190,7 @@ class Protocol:
 def serve(source, sink, fixture):
     protocol = Protocol(fixture)
     try:
-        while True:
+        for _ in range(MAX_MESSAGES):
             line = source.readline(MAX_LINE + 1)
             if not line:
                 break
