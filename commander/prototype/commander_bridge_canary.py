@@ -131,6 +131,18 @@ class CanaryBridge:
                                                 request.idempotency_key, digest)
         except Exception:
             return receipt("BLOCKED", "HOST_JOURNAL_UNAVAILABLE")
+        # SQLite may wait for a writer lock. Recheck after reservation/read.
+        try:
+            now = self._clock()
+            live = (type(now) in (int, float) and math.isfinite(now) and
+                    request.issued_at <= now < request.expires_at)
+        except Exception:
+            live = False
+        if not live:
+            if admission == "NEW":
+                # A committed reservation remains uncertain and quarantined.
+                return receipt("AMBIGUOUS", "EXECUTION_UNCERTAIN")
+            return receipt("STALE", "REQUEST_EXPIRED_OR_NOT_YET_VALID")
         if admission == "PASS":
             return receipt("PASS", "FIXED_CANARY_COMPLETE", FIXED_OUTPUT)
         if admission == "AMBIGUOUS":
