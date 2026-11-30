@@ -85,6 +85,15 @@ class CommanderBridgeCanaryTests(unittest.TestCase):
             self.assertEqual(self.bridge.run(new_req).reason, "AMBIGUOUS_SESSION_QUARANTINED")
             call.assert_called_once()
 
+    def test_interrupt_leaves_reservation_and_quarantine(self):
+        with patch.object(self.dispatcher, "dispatch", side_effect=KeyboardInterrupt) as call:
+            with self.assertRaises(KeyboardInterrupt):
+                self.bridge.run(self.req)
+            self.assertEqual(self.bridge.run(self.req).status, "AMBIGUOUS")
+            new_req = replace(self.req, dispatch_id=str(uuid.uuid4()), idempotency_key="key-2")
+            self.assertEqual(self.bridge.run(new_req).reason, "AMBIGUOUS_SESSION_QUARANTINED")
+            call.assert_called_once()
+
     def test_public_guard_rejects_wrong_session(self):
         with self.assertRaises(ValueError):
             with self.dispatcher.guard_session(str(uuid.uuid4())):
