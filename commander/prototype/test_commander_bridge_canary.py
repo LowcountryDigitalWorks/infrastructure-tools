@@ -153,6 +153,23 @@ class CommanderBridgeCanaryTests(unittest.TestCase):
             self.assertEqual(fresh.run(self.req).status, "AMBIGUOUS")
             call.assert_not_called()
 
+    def test_expiry_after_durable_reservation_never_executes(self):
+        journal = self.harness._probe._host_journal
+        original = journal.reserve_canary
+
+        def delayed(*args):
+            result = original(*args)
+            self.now[0] = 2010
+            return result
+
+        with patch.object(journal, "reserve_canary", side_effect=delayed):
+            with patch.object(self.dispatcher, "dispatch") as call:
+                self.assertEqual(self.bridge.run(self.req).status, "AMBIGUOUS")
+                call.assert_not_called()
+        self.now[0] = 2000
+        fresh = CanaryBridge(self.dispatcher, "fixture-bridge", clock=lambda: self.now[0])
+        self.assertEqual(fresh.run(self.req).status, "AMBIGUOUS")
+
     def test_close(self):
         self.bridge.close()
         with patch.object(self.dispatcher, "dispatch") as call:
