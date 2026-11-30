@@ -6,6 +6,8 @@ local setup. This adapter must not be installed as a network service.
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 import re
 import time
@@ -13,6 +15,7 @@ from dataclasses import dataclass
 from threading import RLock
 from uuid import UUID
 
+from host_session_journal import HostSessionJournal
 from typed_local_tool_transport import TypedLocalToolDispatcher
 
 OPERATION = "commander.synthetic.fixed_canary"
@@ -55,10 +58,10 @@ def _uuid(value):
 
 
 class CanaryBridge:
-    """Single disposable session; never reconstruct this adapter for recovery.
+    """Disposable signed session using its existing host-session journal.
 
-    Uses the existing dispatcher and signed grant verifier, rather than a new
-    execution engine. The in-memory receipt map is NOT a durable journal.
+    No restored grant may be reopened after process loss. Unresolved receipts
+    quarantine the journal. Snapshot rollback and OS protection remain open.
     """
 
     def __init__(self, dispatcher: TypedLocalToolDispatcher, bridge_id: str,
@@ -72,10 +75,7 @@ class CanaryBridge:
         self._bridge = bridge_id
         self._clock = clock
         self._lock = RLock()
-        self._records = {}
-        self._keys = {}
         self._closed = False
-        self._quarantined = False
 
     def close(self):
         with self._lock:
@@ -106,14 +106,16 @@ class CanaryBridge:
                 if (type(now) not in (int, float) or not math.isfinite(now) or
                     not request.issued_at <= now < request.expires_at):
                     return receipt("STALE", "REQUEST_EXPIRED_OR_NOT_YET_VALID")
-                with self._dispatcher.guard_session(self._session):
-                    return self._run_guarded(request, receipt)
+                with self._dispatcher.guard_session(self._session) as journal:
+                    if not isinstance(journal, HostSessionJournal):
+                        return receipt("BLOCKED", "HOST_JOURNAL_REQUIRED")
+                    return self._run_guarded(request, receipt, journal)
             except Exception:
                 # Guard admission failures are not evidence of an effect.
                 # The execution path below reserves and handles its own ambiguity.
                 return receipt("BLOCKED", "SESSION_UNAVAILABLE")
 
-    def _run_guarded(self, request, receipt):
+    def _run_guarded(self, request, receipt, journal):
         # Called only under both adapter and dispatcher session guards.
         # Recheck request time after waiting for the dispatcher lock.
         now = self._clock()
@@ -123,24 +125,20 @@ class CanaryBridge:
         fingerprint = (request.protocol_version, request.bridge_id,
                        request.operation, request.issued_at, request.expires_at,
                        request.idempotency_key, request.correlation_id, self._session)
-        previous = self._records.get(request.dispatch_id)
-        if previous is not None:
-            if previous[0] != fingerprint:
-                return receipt("BLOCKED", "DISPATCH_CONFLICT")
-            return previous[1]
-        if self._quarantined:
-            return receipt("BLOCKED", "AMBIGUOUS_SESSION_QUARANTINED")
-        if request.idempotency_key in self._keys:
-            return receipt("BLOCKED", "IDEMPOTENCY_CONFLICT")
-        if len(self._records) >= 16:
-            return receipt("BLOCKED", "CAPACITY")
-        # Reserve before effect; any unexpected result remains ambiguous.
+        digest = hashlib.sha256(json.dumps(fingerprint, separators=(",", ":")).encode("ascii")).hexdigest()
+        try:
+            admission = journal.reserve_canary(self._session, request.dispatch_id,
+                                                request.idempotency_key, digest)
+        except Exception:
+            return receipt("BLOCKED", "HOST_JOURNAL_UNAVAILABLE")
+        if admission == "PASS":
+            return receipt("PASS", "FIXED_CANARY_COMPLETE", FIXED_OUTPUT)
+        if admission == "AMBIGUOUS":
+            return receipt("AMBIGUOUS", "EXECUTION_UNCERTAIN")
+        if admission != "NEW":
+            return receipt("BLOCKED", admission)
+        # Durable reservation is committed before any local effect.
         terminal = receipt("AMBIGUOUS", "EXECUTION_UNCERTAIN")
-        self._records[request.dispatch_id] = (fingerprint, terminal)
-        self._keys[request.idempotency_key] = request.dispatch_id
-        # Quarantine before invoking the effect, including interruptions that
-        # escape ordinary Exception handling. Only proven success clears it.
-        self._quarantined = True
         try:
             result = self._dispatcher.dispatch(
                 "run_fixed_canary", {"command_id": request.dispatch_id})
@@ -150,10 +148,8 @@ class CanaryBridge:
                 result.get("op") == "fixed_process" and
                 result.get("duplicate") is False and
                 result.get("result") == {"exit_code": 0, "output": FIXED_OUTPUT}):
+                journal.finalize_canary(self._session, request.dispatch_id, digest)
                 terminal = receipt("PASS", "FIXED_CANARY_COMPLETE", FIXED_OUTPUT)
         except Exception:
             pass
-        self._records[request.dispatch_id] = (fingerprint, terminal)
-        if terminal.status == "PASS":
-            self._quarantined = False
         return terminal
