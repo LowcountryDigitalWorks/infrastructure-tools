@@ -190,7 +190,9 @@ class TypedLocalToolDispatcher:
             if not isinstance(expected_session_id, str) or self._session_id != expected_session_id:
                 raise TypedLocalToolRefused(SESSION_ID_MISMATCH)
             self._verify_bound_session_live()
-            yield
+            # A non-journal-backed harness cannot admit durable bridge effects.
+            yield (self._probe._host_journal
+                   if isinstance(self._probe, JournalBoundLocalUserModeProbe) else None)
 
     def _verify_bound_session_live(self) -> None:
         """Read-only grant/session check; does not consume command budget."""
