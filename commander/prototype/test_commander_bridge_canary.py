@@ -81,7 +81,29 @@ class CommanderBridgeCanaryTests(unittest.TestCase):
             self.assertEqual(result.status, "AMBIGUOUS")
             self.assertNotIn("secret", repr(result))
             self.assertEqual(self.bridge.run(self.req), result)
+            new_req = replace(self.req, dispatch_id=str(uuid.uuid4()), idempotency_key="key-2")
+            self.assertEqual(self.bridge.run(new_req).reason, "AMBIGUOUS_SESSION_QUARANTINED")
             call.assert_called_once()
+
+    def test_public_guard_rejects_wrong_session(self):
+        with self.assertRaises(ValueError):
+            with self.dispatcher.guard_session(str(uuid.uuid4())):
+                self.fail("wrong session admitted")
+
+    def test_expiration_rechecked_inside_session_guard(self):
+        from contextlib import contextmanager
+        original = self.dispatcher.guard_session
+
+        @contextmanager
+        def delay(expected):
+            with original(expected):
+                self.now[0] = 2010
+                yield
+
+        with patch.object(self.dispatcher, "guard_session", side_effect=delay):
+            with patch.object(self.dispatcher, "dispatch") as call:
+                self.assertEqual(self.bridge.run(self.req).status, "STALE")
+                call.assert_not_called()
 
     def test_close(self):
         self.bridge.close()
