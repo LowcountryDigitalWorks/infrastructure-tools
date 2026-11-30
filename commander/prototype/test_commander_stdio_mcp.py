@@ -96,3 +96,61 @@ class StdioFixtureTests(unittest.TestCase):
         self.assertEqual(probe["error"]["code"], -32601)
         self.assertEqual(init["result"]["protocolVersion"], VERSION)
         self.assertEqual(listing["result"]["tools"][0]["name"], STATUS)
+
+    def test_partial_startup_failure_disposes_immediately(self):
+        from commander_stdio_mcp import LocalFixture
+        from unittest.mock import patch
+        from local_tool_loopback_harness import LocalToolLoopbackHarness
+        for stage in ("constructor", "grant", "open", "bridge"):
+            with self.subTest(stage=stage):
+                fixture = LocalFixture(True)
+                with patch("commander_stdio_mcp.tempfile.TemporaryDirectory",
+                           wraps=__import__("tempfile").TemporaryDirectory) as temp:
+                    if stage == "constructor":
+                        target, attr = __import__("local_tool_loopback_harness"), "LocalToolLoopbackHarness"
+                    elif stage == "grant":
+                        target, attr = LocalToolLoopbackHarness, "issue_grant"
+                    elif stage == "open":
+                        target, attr = LocalToolLoopbackHarness, "invoke"
+                    else:
+                        target, attr = __import__("commander_bridge_canary"), "CanaryBridge"
+                    with patch.object(target, attr, side_effect=RuntimeError("synthetic fault")):
+                        # An invoke fault can affect cleanup too; test refusal
+                        # separately below. Cleanup exceptions are not hidden.
+                        if stage == "open":
+                            with self.assertRaises(RuntimeError):
+                                fixture.canary()
+                        else:
+                            self.assertEqual(fixture.canary()["status"], "BLOCKED")
+                    self.assertEqual(temp.call_count, 1)
+                self.assertIsNone(fixture._temp)
+                self.assertIsNone(fixture._bridge)
+                self.assertTrue(fixture._closed)
+                fixture.close()
+                self.assertIsNone(fixture._harness)
+                self.assertEqual(fixture.canary()["status"], "BLOCKED")
+
+    def test_refused_session_closes_before_return(self):
+        from commander_stdio_mcp import LocalFixture
+        from local_tool_loopback_harness import LocalToolLoopbackHarness
+        from unittest.mock import patch
+        fixture = LocalFixture(True)
+        with patch.object(LocalToolLoopbackHarness, "invoke", return_value={"state": "TOOL_REFUSED"}) as invoke:
+            self.assertEqual(fixture.canary()["reason"], "FIXTURE_SESSION_UNAVAILABLE")
+            self.assertEqual([c.args[0] for c in invoke.call_args_list], ["session_open", "session_close"])
+        self.assertIsNone(fixture._temp)
+        self.assertIsNone(fixture._harness)
+        self.assertTrue(fixture._closed)
+        fixture.close()
+
+    def test_message_budget_closes_stream(self):
+        from commander_stdio_mcp import LocalFixture, serve
+        from io import BytesIO
+        from unittest.mock import patch
+        fixture = LocalFixture()
+        raw = (json.dumps(request(1, "ping")) + "\n").encode("utf-8")
+        sink = BytesIO()
+        with patch("commander_stdio_mcp.MAX_MESSAGES", 3):
+            serve(BytesIO(raw * 4), sink, fixture)
+        self.assertEqual(len(sink.getvalue().splitlines()), 3)
+        self.assertTrue(fixture._closed)
