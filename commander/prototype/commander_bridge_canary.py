@@ -138,6 +138,9 @@ class CanaryBridge:
         terminal = receipt("AMBIGUOUS", "EXECUTION_UNCERTAIN")
         self._records[request.dispatch_id] = (fingerprint, terminal)
         self._keys[request.idempotency_key] = request.dispatch_id
+        # Quarantine before invoking the effect, including interruptions that
+        # escape ordinary Exception handling. Only proven success clears it.
+        self._quarantined = True
         try:
             result = self._dispatcher.dispatch(
                 "run_fixed_canary", {"command_id": request.dispatch_id})
@@ -151,8 +154,6 @@ class CanaryBridge:
         except Exception:
             pass
         self._records[request.dispatch_id] = (fingerprint, terminal)
-        if terminal.status == "AMBIGUOUS":
-            # A different dispatch ID must not be used as an implicit retry.
-            # Only readback of the exact existing receipt remains possible.
-            self._quarantined = True
+        if terminal.status == "PASS":
+            self._quarantined = False
         return terminal
