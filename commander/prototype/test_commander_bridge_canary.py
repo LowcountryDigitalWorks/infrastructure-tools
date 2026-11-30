@@ -18,10 +18,12 @@ class CommanderBridgeCanaryTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.now = [2000]
+        self.path = Path(tmp.name) / "host.db"
         self.harness = LocalToolLoopbackHarness(
             Ed25519PrivateKey.generate(),
             OwnerPolicy("fixture-policy", "fixture-operator", "fixture-host", "MAINTAIN", 30),
-            Path(tmp.name), clock=lambda: self.now[0])
+            Path(tmp.name), clock=lambda: self.now[0], use_host_journal=True,
+            journal_path=self.path)
         self.harness.issue_grant(20)
         self.assertEqual(self.harness.invoke("session_open", {})["state"], "SESSION_OPEN")
         self.dispatcher = self.harness._dispatcher
@@ -105,14 +107,51 @@ class CommanderBridgeCanaryTests(unittest.TestCase):
 
         @contextmanager
         def delay(expected):
-            with original(expected):
+            with original(expected) as journal:
                 self.now[0] = 2010
-                yield
+                yield journal
 
         with patch.object(self.dispatcher, "guard_session", side_effect=delay):
             with patch.object(self.dispatcher, "dispatch") as call:
                 self.assertEqual(self.bridge.run(self.req).status, "STALE")
                 call.assert_not_called()
+
+    def test_reconstructed_adapter_replays_without_effect(self):
+        self.assertEqual(self.bridge.run(self.req).status, "PASS")
+        fresh = CanaryBridge(self.dispatcher, "fixture-bridge", clock=lambda: self.now[0])
+        with patch.object(self.dispatcher, "dispatch") as call:
+            self.assertEqual(fresh.run(self.req).status, "PASS")
+            call.assert_not_called()
+
+    def test_ambiguous_blocks_new_adapter_and_new_session(self):
+        with patch.object(self.dispatcher, "dispatch", side_effect=RuntimeError):
+            self.assertEqual(self.bridge.run(self.req).status, "AMBIGUOUS")
+        fresh = CanaryBridge(self.dispatcher, "fixture-bridge", clock=lambda: self.now[0])
+        with patch.object(self.dispatcher, "dispatch") as call:
+            self.assertEqual(fresh.run(self.req).status, "AMBIGUOUS")
+            new_req = replace(self.req, dispatch_id=str(uuid.uuid4()), idempotency_key="key-2")
+            self.assertEqual(fresh.run(new_req).reason, "AMBIGUOUS_SESSION_QUARANTINED")
+            call.assert_not_called()
+        self.assertEqual(self.harness.invoke("session_close", {})["reason"], "HOST_QUARANTINED")
+        self.harness.issue_grant(20)
+        self.assertEqual(self.harness.invoke("session_open", {})["reason"], "HOST_QUARANTINED")
+
+    def test_missing_journal_denies_effect(self):
+        self.path.unlink()
+        with patch.object(self.dispatcher, "dispatch") as call:
+            self.assertEqual(self.bridge.run(self.req).reason, "HOST_JOURNAL_UNAVAILABLE")
+            call.assert_not_called()
+        self.assertFalse(self.path.exists())
+
+    def test_failed_finalize_leaves_durable_uncertainty(self):
+        from host_session_journal import HostJournalError
+        journal = self.harness._probe._host_journal
+        with patch.object(journal, "finalize_canary", side_effect=HostJournalError):
+            self.assertEqual(self.bridge.run(self.req).status, "AMBIGUOUS")
+        fresh = CanaryBridge(self.dispatcher, "fixture-bridge", clock=lambda: self.now[0])
+        with patch.object(self.dispatcher, "dispatch") as call:
+            self.assertEqual(fresh.run(self.req).status, "AMBIGUOUS")
+            call.assert_not_called()
 
     def test_close(self):
         self.bridge.close()
