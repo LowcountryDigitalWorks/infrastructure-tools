@@ -1,0 +1,90 @@
+"""Actual existing signed dispatcher integration, no network or admin."""
+import tempfile
+import unittest
+import uuid
+from dataclasses import replace
+from pathlib import Path
+from unittest.mock import patch
+
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+from commander_bridge_canary import CanaryBridge, Request, OPERATION, FIXED_OUTPUT
+from local_tool_loopback_harness import LocalToolLoopbackHarness
+from session import OwnerPolicy
+
+
+class CommanderBridgeCanaryTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.now = [2000]
+        self.harness = LocalToolLoopbackHarness(
+            Ed25519PrivateKey.generate(),
+            OwnerPolicy("fixture-policy", "fixture-operator", "fixture-host", "MAINTAIN", 30),
+            Path(tmp.name), clock=lambda: self.now[0])
+        self.harness.issue_grant(20)
+        self.assertEqual(self.harness.invoke("session_open", {})["state"], "SESSION_OPEN")
+        self.dispatcher = self.harness._dispatcher
+        self.bridge = CanaryBridge(self.dispatcher, "fixture-bridge", clock=lambda: self.now[0])
+        self.req = Request("1.0", str(uuid.uuid4()), "fixture-bridge", OPERATION,
+                           2000, 2010, "key-1", "corr-1", {})
+
+    def test_actual_subprocess_and_exact_replay(self):
+        with patch.object(self.dispatcher, "dispatch", wraps=self.dispatcher.dispatch) as call:
+            first = self.bridge.run(self.req)
+            self.assertEqual((first.status, first.output), ("PASS", FIXED_OUTPUT))
+            self.assertEqual(first.dispatch_id, self.req.dispatch_id)
+            self.assertEqual(first.correlation_id, self.req.correlation_id)
+            self.assertEqual(first.idempotency_key, self.req.idempotency_key)
+            self.assertEqual(self.bridge.run(self.req), first)
+            call.assert_called_once_with("run_fixed_canary", {"command_id": self.req.dispatch_id})
+
+    def test_replay_conflicts(self):
+        self.assertEqual(self.bridge.run(self.req).status, "PASS")
+        for req in (replace(self.req, correlation_id="other"),
+                    replace(self.req, idempotency_key="other"),
+                    replace(self.req, expires_at=2011),
+                    replace(self.req, dispatch_id=str(uuid.uuid4()))):
+            self.assertEqual(self.bridge.run(req).status, "BLOCKED")
+
+    def test_argument_injection_and_unapproved_operations(self):
+        with patch.object(self.dispatcher, "dispatch") as call:
+            for req in (replace(self.req, args={"host": "other"}),
+                        replace(self.req, args={"command": "untrusted"}),
+                        replace(self.req, operation="shell.run"),
+                        replace(self.req, dispatch_id="invalid"),
+                        replace(self.req, protocol_version="2.0"),
+                        replace(self.req, expires_at=2100),
+                        replace(self.req, bridge_id="wrong"),
+                        replace(self.req, issued_at=True)):
+                self.assertEqual(self.bridge.run(req).status, "BLOCKED")
+            call.assert_not_called()
+
+    def test_request_expiry_even_for_cached_result(self):
+        self.assertEqual(self.bridge.run(self.req).status, "PASS")
+        self.now[0] = 2010
+        self.assertEqual(self.bridge.run(self.req).status, "STALE")
+
+    def test_signed_grant_expiry(self):
+        self.now[0] = 2021
+        self.assertEqual(self.bridge.run(replace(self.req, issued_at=2021, expires_at=2025)).status,
+                         "BLOCKED")
+
+    def test_revoked_session_does_not_return_cached_receipt(self):
+        self.assertEqual(self.bridge.run(self.req).status, "PASS")
+        self.harness.invoke("session_close", {})
+        self.assertEqual(self.bridge.run(self.req).status, "BLOCKED")
+
+    def test_ambiguous_effect_never_retried(self):
+        with patch.object(self.dispatcher, "dispatch", side_effect=RuntimeError("secret")) as call:
+            result = self.bridge.run(self.req)
+            self.assertEqual(result.status, "AMBIGUOUS")
+            self.assertNotIn("secret", repr(result))
+            self.assertEqual(self.bridge.run(self.req), result)
+            call.assert_called_once()
+
+    def test_close(self):
+        self.bridge.close()
+        with patch.object(self.dispatcher, "dispatch") as call:
+            self.assertEqual(self.bridge.run(self.req).status, "BLOCKED")
+            call.assert_not_called()
