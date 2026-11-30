@@ -24,6 +24,7 @@ MAX_ROLES = 16
 MAX_CLIENT_THREADS = 8
 MAX_CONNECTION_SECONDS = 4.0
 MAX_MESSAGES = 128
+MAX_PER_SENDER = 16
 TTL_SECONDS = 900
 PAGE_WIRE_BYTES = 32768
 REQUEST_WIRE_BYTES = 16384
@@ -177,6 +178,10 @@ class Mailbox:
                     raise RelayError(400, "INVALID_REPLY_TO")
             if len(self._messages) >= MAX_MESSAGES:
                 raise RelayError(429, "MAILBOX_FULL")
+            # Acknowledged messages retain their slot until expiration so a
+            # sender cannot evade the allowance by immediately ACKing/retrying.
+            if sum(msg.sender == actor for msg in self._messages.values()) >= MAX_PER_SENDER:
+                raise RelayError(429, "SENDER_QUOTA_EXCEEDED")
             now = self._clock()
             candidate = Message(
                 msg_id, sender, recipient, body, reply_to, now, self._expiry_now() + TTL_SECONDS
