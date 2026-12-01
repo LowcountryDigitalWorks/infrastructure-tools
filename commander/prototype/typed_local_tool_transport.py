@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import json
 import re
+from contextlib import contextmanager
 from dataclasses import dataclass
+from threading import RLock
 from pathlib import Path
 from typing import Any
 
@@ -158,6 +160,7 @@ class TypedLocalToolDispatcher:
     ):
         if not isinstance(binding, TrustedTransportBinding):
             raise ValueError("TRUSTED_BINDING_REQUIRED")
+        self._lock = RLock()
         self._probe = probe
         self._binding = binding
         self._grant = active_grant
@@ -166,12 +169,30 @@ class TypedLocalToolDispatcher:
 
     @property
     def session_id(self) -> str | None:
-        return self._session_id
+        with self._lock:
+            return self._session_id
 
     def bind_grant(self, grant: str) -> None:
-        if not isinstance(grant, str) or not grant:
-            raise TypedLocalToolRefused("GRANT_UNAVAILABLE")
-        self._grant = grant
+        with self._lock:
+            if not isinstance(grant, str) or not grant:
+                raise TypedLocalToolRefused("GRANT_UNAVAILABLE")
+            self._grant = grant
+
+    @contextmanager
+    def guard_session(self, expected_session_id: str):
+        """Trusted in-process seam; serialize liveness, receipt and effect.
+
+        The caller must be local trusted code, not a model/tool argument.
+        Acquire dispatcher then probe lock consistently. No external I/O
+        or unbounded work belongs inside this synthetic guard.
+        """
+        with self._lock, self._probe._lock:
+            if not isinstance(expected_session_id, str) or self._session_id != expected_session_id:
+                raise TypedLocalToolRefused(SESSION_ID_MISMATCH)
+            self._verify_bound_session_live()
+            # A non-journal-backed harness cannot admit durable bridge effects.
+            yield (self._probe._host_journal
+                   if isinstance(self._probe, JournalBoundLocalUserModeProbe) else None)
 
     def _verify_bound_session_live(self) -> None:
         """Read-only grant/session check; does not consume command budget."""
@@ -190,6 +211,10 @@ class TypedLocalToolDispatcher:
                 raise SessionRefused("SESSION_NOT_OPEN")
 
     def dispatch(self, tool: str, arguments: dict[str, Any] | None = None) -> dict[str, object]:
+        with self._lock:
+            return self._dispatch_locked(tool, arguments)
+
+    def _dispatch_locked(self, tool: str, arguments: dict[str, Any] | None = None) -> dict[str, object]:
         if tool not in ALLOWED_TOOLS:
             raise TypedLocalToolRefused("UNKNOWN_TOOL")
         args = _enforce_allowlisted_args(tool, _reject_identity_injection(arguments))

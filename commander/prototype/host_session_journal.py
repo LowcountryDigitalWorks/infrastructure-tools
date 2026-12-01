@@ -21,7 +21,7 @@ import uuid
 from session import SessionRefused, SyntheticAgent, uid
 
 STATES = ("OPEN", "REVOKED_VERIFIED")
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 class HostJournalError(ValueError):
@@ -57,12 +57,22 @@ class HostSessionJournal:
                         " grant_digest TEXT NOT NULL,"
                         " state TEXT NOT NULL CHECK (state IN ('OPEN','REVOKED_VERIFIED')))"
                     )
-                    db.execute("PRAGMA user_version=1")
+                    db.execute(
+                        "CREATE TABLE canary_receipts ("
+                        " dispatch_id TEXT PRIMARY KEY NOT NULL,"
+                        " session_id TEXT NOT NULL,"
+                        " idem_key TEXT NOT NULL,"
+                        " fingerprint TEXT NOT NULL,"
+                        " state TEXT NOT NULL CHECK (state IN ('RESERVED','PASS')),"
+                        " UNIQUE(session_id, idem_key))"
+                    )
+                    db.execute("PRAGMA user_version=2")
                 else:
                     version = db.execute("PRAGMA user_version").fetchone()[0]
                     if version != SCHEMA_VERSION:
                         raise HostJournalError("HOST_JOURNAL_UNAVAILABLE")
                     db.execute("SELECT session_id FROM sessions LIMIT 1").fetchall()
+                    db.execute("SELECT dispatch_id FROM canary_receipts LIMIT 1").fetchall()
         except (OSError, sqlite3.Error):
             raise HostJournalError("HOST_JOURNAL_UNAVAILABLE") from None
 
@@ -119,6 +129,8 @@ class HostSessionJournal:
         try:
             with closing(self._connect()) as db:
                 db.execute("BEGIN IMMEDIATE")
+                if db.execute("SELECT 1 FROM canary_receipts WHERE state='RESERVED' LIMIT 1").fetchone():
+                    raise SessionRefused("HOST_QUARANTINED")
                 previous = db.execute(
                     "SELECT state FROM sessions WHERE session_id=?", (sid,)
                 ).fetchone()
@@ -139,6 +151,63 @@ class HostSessionJournal:
         except (OSError, sqlite3.Error):
             raise HostJournalError("HOST_JOURNAL_UNAVAILABLE") from None
 
+    def reserve_canary(self, session_id: str, dispatch_id: str,
+                       idem_key: str, fingerprint: str) -> str:
+        """Synthetic fixed-canary receipt admission in the existing journal.
+
+        Only trusted guarded dispatcher code calls this. RESERVED never
+        means the effect occurred; it is an unresolved, non-retryable state.
+        """
+        sid, did = uid(session_id), uid(dispatch_id)
+        if (type(idem_key) is not str or not 1 <= len(idem_key) <= 64 or
+            type(fingerprint) is not str or len(fingerprint) != 64 or
+            any(ch not in "0123456789abcdef" for ch in fingerprint)):
+            raise HostJournalError("HOST_JOURNAL_UNAVAILABLE")
+        try:
+            with closing(self._connect()) as db:
+                db.execute("BEGIN IMMEDIATE")
+                if db.execute("SELECT state FROM sessions WHERE session_id=?", (sid,)).fetchone() != ("OPEN",):
+                    raise HostJournalError("HOST_JOURNAL_UNAVAILABLE")
+                previous = db.execute(
+                    "SELECT session_id, idem_key, fingerprint, state FROM canary_receipts WHERE dispatch_id=?",
+                    (did,)).fetchone()
+                if previous:
+                    if previous[:3] != (sid, idem_key, fingerprint):
+                        return "DISPATCH_CONFLICT"
+                    return "PASS" if previous[3] == "PASS" else "AMBIGUOUS"
+                if db.execute("SELECT 1 FROM canary_receipts WHERE state='RESERVED' LIMIT 1").fetchone():
+                    return "AMBIGUOUS_SESSION_QUARANTINED"
+                if db.execute("SELECT 1 FROM canary_receipts WHERE session_id=? AND idem_key=?",
+                              (sid, idem_key)).fetchone():
+                    return "IDEMPOTENCY_CONFLICT"
+                count = db.execute("SELECT COUNT(*) FROM canary_receipts WHERE session_id=?",
+                                   (sid,)).fetchone()[0]
+                if count >= 16:
+                    return "CAPACITY"
+                db.execute("INSERT INTO canary_receipts VALUES (?,?,?,?,'RESERVED')",
+                           (did, sid, idem_key, fingerprint))
+                db.commit()
+                return "NEW"
+        except (OSError, sqlite3.Error, SessionRefused):
+            raise HostJournalError("HOST_JOURNAL_UNAVAILABLE") from None
+
+    def finalize_canary(self, session_id: str, dispatch_id: str, fingerprint: str) -> None:
+        """Commit only the exact reserved fixed success; never clear uncertainty."""
+        sid, did = uid(session_id), uid(dispatch_id)
+        try:
+            with closing(self._connect()) as db:
+                db.execute("BEGIN IMMEDIATE")
+                if db.execute("SELECT state FROM sessions WHERE session_id=?", (sid,)).fetchone() != ("OPEN",):
+                    raise HostJournalError("HOST_JOURNAL_UNAVAILABLE")
+                cursor = db.execute(
+                    "UPDATE canary_receipts SET state='PASS' WHERE session_id=? AND dispatch_id=? "
+                    "AND fingerprint=? AND state='RESERVED'", (sid, did, fingerprint))
+                if cursor.rowcount != 1:
+                    raise HostJournalError("HOST_JOURNAL_UNAVAILABLE")
+                db.commit()
+        except (OSError, sqlite3.Error, SessionRefused):
+            raise HostJournalError("HOST_JOURNAL_UNAVAILABLE") from None
+
     def synthetic_revoke_verified(self, session_id: str, token: str) -> None:
         """NO running child/process exists in this synthetic-only agent."""
         sid = uid(session_id)
@@ -149,7 +218,9 @@ class HostSessionJournal:
                 row = db.execute(
                     "SELECT grant_digest,state FROM sessions WHERE session_id=?", (sid,)
                 ).fetchone()
-                if row != (digest, "OPEN"):
+                if (row != (digest, "OPEN") or db.execute(
+                        "SELECT 1 FROM canary_receipts WHERE session_id=? AND state='RESERVED' LIMIT 1",
+                        (sid,)).fetchone()):
                     db.rollback()
                     raise HostJournalError("HOST_JOURNAL_UNAVAILABLE")
                 db.execute(
