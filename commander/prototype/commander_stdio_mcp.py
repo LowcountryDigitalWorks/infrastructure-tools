@@ -52,6 +52,7 @@ class LocalFixture:
     def __init__(self, enabled=False):
         self.enabled = enabled
         self._attempted = False
+        self._open_attempted = False
         self._temp = None
         self._bridge = None
         self._request = None
@@ -68,6 +69,7 @@ class LocalFixture:
         if not self._attempted:
             # Never issue a second grant after partial startup, expiry or fault.
             self._attempted = True
+            failure_reason = "FIXTURE_STARTUP_UNAVAILABLE"
             try:
                 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
                 from commander_bridge_canary import CanaryBridge, Request, OPERATION
@@ -80,9 +82,14 @@ class LocalFixture:
                     OwnerPolicy("stdio-fixture", "fixture-operator", "fixture-host", "MAINTAIN", 30),
                     root, use_host_journal=True, journal_path=root / "host.db")
                 self._harness.issue_grant(20)
-                if self._harness.invoke("session_open", {}).get("state") != "SESSION_OPEN":
-                    self.close()
-                    return {"status": "BLOCKED", "reason": "FIXTURE_SESSION_UNAVAILABLE"}
+                failure_reason = "FIXTURE_SESSION_UNAVAILABLE"
+                self._open_attempted = True
+                opened = self._harness.invoke("session_open", {})
+                if (type(opened) is not dict or opened.get("state") != "SESSION_OPEN" or
+                        opened.get("session_id") is None or
+                        opened.get("session_id") != self._harness._dispatcher.session_id):
+                    raise RuntimeError(failure_reason)
+                failure_reason = "FIXTURE_STARTUP_UNAVAILABLE"
                 now = int(time.time())
                 self._request = Request("1.0", str(uuid.uuid4()), "fixture-bridge",
                                         OPERATION, now, now + 10, "fixture-key", "fixture-correlation", {})
@@ -91,7 +98,7 @@ class LocalFixture:
                 self.close()
                 if not isinstance(exc, Exception):
                     raise
-                return {"status": "BLOCKED", "reason": "FIXTURE_STARTUP_UNAVAILABLE"}
+                return {"status": "BLOCKED", "reason": failure_reason}
         if self._bridge is None:
             return {"status": "BLOCKED", "reason": "FIXTURE_SESSION_UNAVAILABLE"}
         try:
@@ -100,25 +107,38 @@ class LocalFixture:
             return {"status": "AMBIGUOUS", "reason": "FIXTURE_RESULT_UNCERTAIN"}
 
     def close(self):
-        # Disable further effects first. Drop references only after each
-        # cleanup succeeds, so a later EOF can retry unsuccessful cleanup.
+        # This object is disposable and entirely synthetic. Disable effects
+        # before cleanup. A typed refusal is NOT a successful close. Keep the
+        # local journal and references together for a later bounded close
+        # attempt; never reopen or mint a replacement grant to clear a refusal.
+        # If final EOF cleanup is unresolved, serve fails rather than reporting
+        # success. Process teardown may dispose synthetic TemporaryDirectory
+        # state; this is not durable quarantine or real host recovery.
         self._closed = True
-        try:
-            if self._bridge is not None:
-                self._bridge.close()
-                self._bridge = None
-        finally:
-            try:
-                if self._harness is not None:
-                    self._harness.invoke("session_close", {})
-                    self._harness = None
-            finally:
-                # Disposal of a synthetic-only fixture, NOT clearance of
-                # a real quarantined host or an ambiguous effect.
-                if self._temp is not None:
-                    self._temp.cleanup()
-                    self._temp = None
-                self._request = None
+        self._request = None
+        if self._bridge is not None:
+            self._bridge.close()
+            self._bridge = None
+        if self._harness is not None:
+            if self._open_attempted:
+                sid = self._harness._dispatcher.session_id
+                if sid is None:
+                    raise RuntimeError("FIXTURE_CLOSE_UNCONFIRMED")
+                try:
+                    closed = self._harness.invoke("session_close", {"session_id": sid})
+                except Exception:
+                    raise RuntimeError("FIXTURE_CLOSE_UNCONFIRMED") from None
+                # The accepted dispatcher merges the revoke receipt over the
+                # close envelope, so its actual success state is REVOKED.
+                if (type(closed) is not dict or closed.get("state") != "REVOKED" or
+                        closed.get("session_id") != sid or
+                        self._harness._dispatcher.session_id is not None):
+                    raise RuntimeError("FIXTURE_CLOSE_UNCONFIRMED")
+            # No session_open attempt, or exact positive revocation.
+            self._harness = None
+        if self._temp is not None:
+            self._temp.cleanup()
+            self._temp = None
 
 
 class Protocol:
