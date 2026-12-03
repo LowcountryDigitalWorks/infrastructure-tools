@@ -24,7 +24,10 @@ MAX_ROLES = 16
 MAX_CLIENT_THREADS = 8
 MAX_CONNECTION_SECONDS = 4.0
 MAX_MESSAGES = 128
+MAX_PER_SENDER = 16
 TTL_SECONDS = 900
+PAGE_WIRE_BYTES = 32768
+REQUEST_WIRE_BYTES = 16384
 
 
 class RelayError(Exception):
@@ -32,6 +35,19 @@ class RelayError(Exception):
         super().__init__(code)
         self.status = status
         self.code = code
+
+
+def _unique_json_object(pairs: list[tuple[str, object]]) -> dict:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON key")
+        result[key] = value
+    return result
+
+
+def _reject_json_constant(value: str) -> None:
+    raise ValueError("non-finite JSON constant")
 
 
 def canonical_id(value: object) -> str:
@@ -105,9 +121,8 @@ class Mailbox:
             raise RelayError(401, "UNAUTHORIZED") from None
         if role not in self._roles:
             raise RelayError(401, "UNAUTHORIZED")
-        if not isinstance(provided, str) or not hmac.compare_digest(
-            self.token_for_role(role), provided
-        ):
+        if (not isinstance(provided, str) or not re.fullmatch(r"[0-9a-f]{64}", provided)
+                or not hmac.compare_digest(self.token_for_role(role), provided)):
             raise RelayError(401, "UNAUTHORIZED")
 
     def _expiry_now(self) -> float:
@@ -137,7 +152,13 @@ class Mailbox:
         if recipient not in self._roles:
             raise RelayError(403, "ROLE_NOT_REGISTERED")
         body = data["body"]
-        if not isinstance(body, str) or not body or len(body.encode("utf-8")) > MAX_BODY:
+        if not isinstance(body, str) or not body:
+            raise RelayError(400, "INVALID_BODY")
+        try:
+            size = len(body.encode("utf-8"))
+        except UnicodeEncodeError:
+            raise RelayError(400, "INVALID_BODY") from None
+        if size > MAX_BODY:
             raise RelayError(400, "INVALID_BODY")
         reply_to = data.get("reply_to")
         if reply_to is not None:
@@ -157,20 +178,55 @@ class Mailbox:
                     raise RelayError(400, "INVALID_REPLY_TO")
             if len(self._messages) >= MAX_MESSAGES:
                 raise RelayError(429, "MAILBOX_FULL")
+            # Acknowledged messages retain their slot until expiration so a
+            # sender cannot evade the allowance by immediately ACKing/retrying.
+            if sum(msg.sender == actor for msg in self._messages.values()) >= MAX_PER_SENDER:
+                raise RelayError(429, "SENDER_QUOTA_EXCEEDED")
             now = self._clock()
-            self._messages[msg_id] = Message(
+            candidate = Message(
                 msg_id, sender, recipient, body, reply_to, now, self._expiry_now() + TTL_SECONDS
             )
+            # Admission and retrieval use the same conservative singleton-page encoder.
+            if len(_json_wire({"state": "MAILBOX_READ", "messages": [candidate.view()],
+                               "has_more": False})) > PAGE_WIRE_BYTES:
+                raise RelayError(413, "MESSAGE_EXCEEDS_PAGE_BUDGET")
+            self._messages[msg_id] = candidate
             return {"message_id": msg_id, "state": "IN_MAILBOX", "duplicate": False}
 
     def receive(self, actor: str, limit: int = 20) -> dict:
-        if not isinstance(limit, int) or not 1 <= limit <= 20:
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 20:
             raise RelayError(400, "INVALID_LIMIT")
         with self._lock:
             self._gc()
             pending = [x for x in self._messages.values() if x.recipient == actor and not x.acknowledged]
             pending.sort(key=lambda x: (x.expires_at, x.message_id))
             return {"messages": [x.view() for x in pending[:limit]], "state": "MAILBOX_READ"}
+
+    def receive_page(self, actor: str, limit: int = 20) -> dict:
+        """Read an ordered, non-mutating page bounded by its encoded JSON bytes.
+
+        Explicit acknowledgements advance the pending head. This is not a
+        snapshot or a delivery/processing receipt.
+        """
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 20:
+            raise RelayError(400, "INVALID_LIMIT")
+        with self._lock:
+            self._gc()
+            pending = [x for x in self._messages.values() if x.recipient == actor and not x.acknowledged]
+            pending.sort(key=lambda x: (x.expires_at, x.message_id))
+            page = {"state": "MAILBOX_READ", "messages": [], "has_more": False}
+            for message in pending[:limit]:
+                page["messages"].append(message.view())
+                # False is one byte longer than true; use the conservative
+                # representation during fitting. The HTTP writer uses the
+                # identical encoder below.
+                if len(_json_wire(page)) > PAGE_WIRE_BYTES:
+                    page["messages"].pop()
+                    if not page["messages"]:
+                        raise RelayError(413, "MESSAGE_EXCEEDS_PAGE_BUDGET")
+                    break
+            page["has_more"] = len(page["messages"]) < len(pending)
+            return page
 
     def acknowledge(self, actor: str, message_id: object) -> dict:
         mid = canonical_id(message_id)
@@ -241,6 +297,10 @@ class LocalRelay(ThreadingHTTPServer):
             self._slots.release()
 
 
+def _json_wire(payload: dict) -> bytes:
+    return json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
 class Handler(BaseHTTPRequestHandler):
     server: LocalRelay
 
@@ -249,7 +309,7 @@ class Handler(BaseHTTPRequestHandler):
         return
 
     def _json(self, status: int, payload: dict) -> None:
-        wire = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        wire = _json_wire(payload)
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(wire)))
@@ -270,10 +330,11 @@ class Handler(BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length", ""))
         except ValueError:
             raise RelayError(411, "LENGTH_REQUIRED") from None
-        if not 0 < length <= 16384:
+        if not 0 < length <= REQUEST_WIRE_BYTES:
             raise RelayError(413, "REQUEST_TOO_LARGE")
         try:
-            data = json.loads(self.rfile.read(length))
+            data = json.loads(self.rfile.read(length), object_pairs_hook=_unique_json_object,
+                              parse_constant=_reject_json_constant)
         except (UnicodeDecodeError, ValueError, RecursionError, OverflowError):
             raise RelayError(400, "INVALID_JSON") from None
         if not isinstance(data, dict):
@@ -306,13 +367,17 @@ class Handler(BaseHTTPRequestHandler):
             if route.path != "/v1/receive":
                 raise RelayError(404, "NOT_FOUND")
             p = parse_qs(route.query, keep_blank_values=True)
-            if set(p) - {"limit"} or any(len(v) != 1 for v in p.values()) or ("limit" in p and not p["limit"][0]):
+            if (set(p) - {"limit", "page"} or any(len(v) != 1 for v in p.values())
+                    or ("limit" in p and not p["limit"][0])
+                    or ("page" in p and p["page"] != ["1"])):
                 raise RelayError(400, "INVALID_QUERY")
             try:
                 limit = int(p.get("limit", ["20"])[0])
             except ValueError:
                 raise RelayError(400, "INVALID_LIMIT") from None
-            self._json(200, self.server.mailbox.receive(actor, limit))
+            result = (self.server.mailbox.receive_page(actor, limit)
+                      if "page" in p else self.server.mailbox.receive(actor, limit))
+            self._json(200, result)
         except RelayError as e:
             self._json(e.status, {"error": e.code})
 
