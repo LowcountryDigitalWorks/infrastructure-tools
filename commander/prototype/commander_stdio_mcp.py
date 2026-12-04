@@ -164,13 +164,22 @@ class Protocol:
         params = request.get("params", {})
         if type(method) is not str or type(params) is not dict:
             return self._error(rid, -32600, "Invalid Request") if has_id else None
-        # Narrow inert MCP progress metadata only; never forward or log it.
-        # This local fixture does not emit progress notifications or support tasks.
+        # Narrow inert MCP metadata only; never forward, log or authorize by it.
+        # Codex adds a thread UUID to calls, not discovery. No task support.
         if has_id and method in {"tools/list", "tools/call"} and "_meta" in params:
             meta = params["_meta"]
-            if (type(meta) is not dict or set(meta) - {"progressToken"} or
+            allowed = {"progressToken"} | ({"threadId"} if method == "tools/call" else set())
+            if (type(meta) is not dict or set(meta) - allowed or
                     ("progressToken" in meta and type(meta["progressToken"]) not in (int, str))):
                 return self._error(rid, -32602, "Invalid params")
+            if "threadId" in meta:
+                tid = meta["threadId"]
+                try:
+                    valid = type(tid) is str and len(tid) == 36 and str(uuid.UUID(tid)) == tid
+                except ValueError:
+                    valid = False
+                if not valid:
+                    return self._error(rid, -32602, "Invalid params")
             params = {key: value for key, value in params.items() if key != "_meta"}
         if not has_id:
             if method == "notifications/initialized" and self.state == "INITIALIZING":

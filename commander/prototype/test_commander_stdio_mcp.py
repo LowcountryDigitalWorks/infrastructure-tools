@@ -74,6 +74,27 @@ class StdioFixtureTests(unittest.TestCase):
         self.assertTrue(all(r["error"]["code"] == -32602 for r in responses[:-1]))
         self.assertFalse(self.value(responses[-1])["canary_enabled"])
 
+    def test_codex_thread_metadata_inert_and_call_only(self):
+        tid = "abcdef00-0000-4000-8000-000000000001"
+        valid = {"threadId": tid, "progressToken": 1}
+        messages = [INIT, READY, request(2, "tools/call", {"name": STATUS, "_meta": valid}),
+                    request(3, "tools/list", {"_meta": valid})]
+        invalid = (True, None, 1, [], "", "bad", tid.upper(), tid.replace("-", ""), tid + " ")
+        messages.extend(request(i + 4, "tools/call", {"name": STATUS, "_meta": {"threadId": value}})
+                        for i, value in enumerate(invalid))
+        messages.extend([request(20, "tools/call", {"name": STATUS, "_meta": dict(valid, unknown="x")}),
+                         request(21, "tools/call", {"name": STATUS, "arguments": {"host": "untrusted"}, "_meta": valid}),
+                         request(22, "tools/call", {"name": CANARY, "_meta": valid}),
+                         request(23, "tools/call", {"name": STATUS, "task": {}, "_meta": valid}),
+                         request(24, "tools/call", {"name": STATUS, "_meta": {"threadId": tid}})])
+        responses = self.exchange(messages)[1:]
+        self.assertEqual(len(responses), 16)
+        for response in (responses[0], responses[-1]):
+            self.assertEqual(self.value(response), {"scope": "LOCAL_SYNTHETIC_ONLY",
+                                                   "canary_enabled": False, "remote": False, "privileged": False})
+            self.assertNotIn(tid, json.dumps(response))
+        self.assertTrue(all(r["error"]["code"] == -32602 for r in responses[1:-1]))
+
     def test_actual_fixed_canary_and_exact_replay(self):
         _, listing, first, second = self.exchange(
             [INIT, READY, request(2, "tools/list"), call(3, CANARY), call(4, CANARY)], True)
