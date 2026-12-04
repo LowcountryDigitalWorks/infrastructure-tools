@@ -13,12 +13,11 @@ from dataclasses import dataclass, field
 from urllib.parse import parse_qs, urlsplit
 
 from relay import (Handler, LocalRelay, Mailbox, RelayError, canonical_id, role_name,
-                   MAX_BODY, MAX_MESSAGES, TTL_SECONDS)
+                   MAX_BODY, MAX_MESSAGES, MAX_PER_SENDER, TTL_SECONDS)
 
 GROUP = re.compile(r"^[a-z][a-z0-9_-]{1,47}$")
 MAX_GROUPS = 16
 MAX_MEMBERS = 12
-MAX_PER_SENDER = 16
 MAX_PER_GROUP = 32
 
 

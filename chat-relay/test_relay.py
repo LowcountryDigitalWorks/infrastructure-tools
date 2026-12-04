@@ -6,7 +6,7 @@ import time
 import unittest
 import uuid
 
-from relay import Mailbox, LocalRelay, RelayError, MAX_MESSAGES, MAX_CLIENT_THREADS
+from relay import Mailbox, LocalRelay, RelayError, MAX_MESSAGES, MAX_PER_SENDER, MAX_CLIENT_THREADS
 
 SECRET = b"synthetic-test-key-only-NOT-FOR-PRODUCTION-00000"
 ROLES = ("gm17", "ir02")
@@ -115,12 +115,35 @@ class MailboxTests(unittest.TestCase):
         self.assertCode("INVALID_ENVELOPE", lambda: self.send(extra="surprise"))
 
     def test_full_mailbox_rejects_and_releases_after_expiry(self):
-        for _ in range(MAX_MESSAGES):
-            self.send(message_id=str(uuid.uuid4()))
-        self.assertCode("MAILBOX_FULL", lambda: self.send())
+        roles = tuple(f"role{i:02d}" for i in range(MAX_MESSAGES // MAX_PER_SENDER + 1))
+        box = Mailbox(SECRET, allowed_roles=roles, clock=lambda: self.now[0],
+                      expiry_clock=lambda: self.ticks[0])
+        for role in roles[:-1]:
+            for _ in range(MAX_PER_SENDER):
+                box.send(role, dict(message_id=str(uuid.uuid4()), sender=role,
+                                    recipient=roles[-1], body="capacity"))
+        attempt = dict(message_id=self.id, sender=roles[-1], recipient=roles[0],
+                       body="global capacity probe")
+        self.assertCode("MAILBOX_FULL", lambda: box.send(roles[-1], attempt))
         self.now[0] += 901
         self.ticks[0] += 901
+        self.assertFalse(box.send(roles[-1], attempt)["duplicate"])
+
+    def test_direct_sender_quota_retains_ack_and_isolates_other_sender(self):
         self.assertFalse(self.send()["duplicate"])
+        for _ in range(MAX_PER_SENDER - 1):
+            self.send(message_id=str(uuid.uuid4()))
+        denied = str(uuid.uuid4())
+        self.assertCode("SENDER_QUOTA_EXCEEDED", lambda: self.send(message_id=denied))
+        self.box.acknowledge("ir02", self.id)
+        self.assertTrue(self.send()["duplicate"])
+        self.assertCode("MESSAGE_ID_CONFLICT", lambda: self.send(body="changed"))
+        self.assertCode("SENDER_QUOTA_EXCEEDED", lambda: self.send(message_id=denied))
+        reverse = dict(message_id=str(uuid.uuid4()), sender="ir02", recipient="gm17",
+                       body="independent sender")
+        self.assertFalse(self.box.send("ir02", reverse)["duplicate"])
+        self.ticks[0] += 901
+        self.assertFalse(self.send(message_id=denied)["duplicate"])
 
     def test_no_nonlocal_bind(self):
         self.assertRaises(ValueError, LocalRelay, ("0.0.0.0", 0), self.box)

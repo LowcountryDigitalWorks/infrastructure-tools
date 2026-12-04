@@ -9,10 +9,12 @@ This delivers a bidirectional, role-authenticated, owner-controlled local messag
 - Python 3.11+ standard library only; loopback-only listener.
 - Fixed startup-time allowlist of 2–16 named roles, each with per-role HMAC token derived from protected 32+ byte master secret. HTTP callers cannot create roles or change the list.
 - POST /v1/send: exact message_id UUID, sender, recipient, body, optional reply_to UUID. Status IN_MAILBOX means transport acceptance only.
-- GET /v1/receive?limit=20: only the authenticated recipient's unacknowledged messages.
+- GET /v1/receive?limit=20: only the authenticated recipient's unacknowledged messages (legacy count-only response).
+- GET /v1/receive?page=1&limit=20: optional byte-bounded direct-message page, with `has_more`. Limit is 1–20 (default 20); pages retain order by expiry then message UUID, fit within 32 KiB of compact UTF-8 JSON and may contain fewer than the requested count. This is a fresh poll, not a cursor or snapshot. Reading never acknowledges a message; process the full message, explicitly ACK it, then poll again.
 - POST /v1/ack: only the authenticated recipient can acknowledge its message.
 - GET /health: non-sensitive local status.
-- 15-minute TTL using a process-monotonic expiration clock (wall-clock only for display metadata), high-water expiration guard against backward timer movement, max 128 retained messages, max 8 KiB body. No persistence or cross-restart replay guarantee. Valid replies must reference an existing message addressed to the current sender by the proposed reply recipient.
+- 15-minute TTL using a process-monotonic expiration clock (wall-clock only for display metadata), high-water expiration guard against backward timer movement, max 128 retained messages globally and 16 per sender (including acknowledged tombstones until expiry), max 8 KiB UTF-8 body. Direct and group-enabled mailboxes enforce the same sender limit; group-enabled mailboxes count both modes together. No persistence or cross-restart replay guarantee. Valid replies must reference an existing message addressed to the current sender by the proposed reply recipient.
+- Direct-message admission also requires the compact UTF-8 JSON singleton page to fit within 32 KiB (`MESSAGE_EXCEEDS_PAGE_BUDGET` otherwise). HTTP request bodies must fit within 16 KiB (`REQUEST_TOO_LARGE`); escaping and envelope overhead count, so 8 KiB of raw text is not a guarantee of admission. Refusals do not insert a new message. A pre-existing oversized head refuses bounded retrieval rather than skipping it; do not ACK unread content. Group-specific routes are outside this direct-message paging contract.
 - Maximum 8 concurrently admitted HTTP client workers, 2-second socket idle timeout and 4-second absolute socket connection deadline (including incomplete unauthenticated headers/bodies). The local server refuses excess connections instead of spawning unbounded threads.
 - UUID replay is idempotent even after acknowledgement until expiry; changed content with the same UUID fails 409.
 - In-memory only: no disk queues, external traffic, bearer/body logging, general shell, credentials or customer data.
@@ -22,9 +24,9 @@ This delivers a bidirectional, role-authenticated, owner-controlled local messag
 
 From the repository root:
 
-    python3 -m unittest discover -s chat-relay -p test_relay.py -v
+    python3 -m unittest discover -s chat-relay -p 'test_*.py' -v
 
-The test suite covers two-role delivery and provenance-checked replies, role spoofing/unknown-role refusal, changed-UUID conflict, retry after acknowledgement, expiry, size and schema rejection, mailbox capacity, loopback-only binding, invalid bearer, partial-header connection admission and non-sensitive health.
+The test suite covers two-role delivery and provenance-checked replies, role spoofing/unknown-role refusal, changed-UUID conflict, retry after acknowledgement, expiry, size and schema rejection, global and per-sender mailbox capacity, ACK tombstone quota, unrelated sender admission, loopback-only binding, invalid bearer, partial-header connection admission and non-sensitive health.
 
 ## Run the local proof service
 

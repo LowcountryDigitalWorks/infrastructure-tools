@@ -48,6 +48,32 @@ class StdioFixtureTests(unittest.TestCase):
                                               "canary_enabled": False, "remote": False, "privileged": False})
         self.assertEqual(denied["error"]["code"], -32602)
 
+    def test_inert_progress_metadata(self):
+        messages = [INIT, READY]
+        for meta in ({}, {"progressToken": "sdk"}, {"progressToken": 7}):
+            messages.extend([request(len(messages), "tools/list", {"_meta": meta}),
+                             request(len(messages) + 1, "tools/call", {"name": STATUS, "arguments": {}, "_meta": meta})])
+        responses = self.exchange(messages)[1:]
+        self.assertEqual(len(responses), 6)
+        for listing, status in zip(responses[::2], responses[1::2]):
+            self.assertEqual([t["name"] for t in listing["result"]["tools"]], [STATUS])
+            self.assertFalse(self.value(status)["privileged"])
+            self.assertFalse(self.value(status)["remote"])
+
+    def test_progress_metadata_cannot_widen_scope(self):
+        invalid = (None, [], {"progressToken": True}, {"progressToken": 1.5},
+                   {"progressToken": []}, {"trace": "x"}, {"related-task": "x"})
+        params = [{"name": STATUS, "_meta": meta} for meta in invalid]
+        params.extend([{"name": STATUS, "arguments": {"host": "untrusted"}, "_meta": {}},
+                       {"name": STATUS, "task": {}, "_meta": {}},
+                       {"name": CANARY, "_meta": {"progressToken": 1}}])
+        messages = [INIT, READY] + [request(i + 2, "tools/call", p) for i, p in enumerate(params)]
+        messages += [request(20, "tools/list", {"cursor": "x", "_meta": {}}), call(21, STATUS)]
+        responses = self.exchange(messages)[1:]
+        self.assertEqual(len(responses), 12)
+        self.assertTrue(all(r["error"]["code"] == -32602 for r in responses[:-1]))
+        self.assertFalse(self.value(responses[-1])["canary_enabled"])
+
     def test_actual_fixed_canary_and_exact_replay(self):
         _, listing, first, second = self.exchange(
             [INIT, READY, request(2, "tools/list"), call(3, CANARY), call(4, CANARY)], True)

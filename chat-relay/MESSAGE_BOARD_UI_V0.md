@@ -23,10 +23,12 @@ Each row includes: `message_id`, `sender_role`, `recipient_role`, `reply_to`, bo
 
 ## Future plugin sidebar/panel tools (not deployed)
 
-Frozen read-only catalog from `MessageBoardUiV0.future_plugin_tools()`:
+Fixed read-only catalog from `MessageBoardUiV0.future_plugin_tools()`:
 
-1. **`list_inbox_rows`** — optional `limit` 1..20; returns `poll_rows` envelope for the construction-bound role only.
+1. **`list_inbox_rows`** — optional integer `limit` 1..20 (default 10) and Boolean `bounded` (default false); returns `poll_rows` envelope for the construction-bound role only.
 2. **`inbox_status`** — protocol/role/delivery notice without message bodies.
+
+When `bounded: true`, the projection requests a byte-bounded direct inbox page and adds `has_more` and `page_notice` to the top-level result (row keys unchanged). `page_notice` is `MORE_PENDING_PROCESS_THEN_ACK_AND_POLL` when `has_more` is true and `NO_MORE_AT_POLL` otherwise. Omission or false preserves the legacy result. `has_more` describes that poll only; no cursor, snapshot, or guaranteed backlog count. The page can have fewer rows than `limit` because the upstream wire budget is 32 KiB. The board is a read projection, not an acknowledgement surface: fetch the full message through Gate B, process it, explicitly use `ack_message` as its recipient, then poll again. A preview alone is not evidence of processing. An upstream refusal, including an unpageable head, is surfaced rather than converted to a fabricated empty inbox.
 
 Owner-private HTTPS + #43 Operations Bridge remains the future wire target; this document does not authorize Operations Site #623 mutation (frozen three-tool V1).
 
