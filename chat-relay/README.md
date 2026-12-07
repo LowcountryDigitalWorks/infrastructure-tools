@@ -17,8 +17,12 @@ This delivers a bidirectional, role-authenticated, owner-controlled local messag
 - Direct-message admission also requires the compact UTF-8 JSON singleton page to fit within 32 KiB (`MESSAGE_EXCEEDS_PAGE_BUDGET` otherwise). HTTP request bodies must fit within 16 KiB (`REQUEST_TOO_LARGE`); escaping and envelope overhead count, so 8 KiB of raw text is not a guarantee of admission. Refusals do not insert a new message. A pre-existing oversized head refuses bounded retrieval rather than skipping it; do not ACK unread content. Group-specific routes are outside this direct-message paging contract.
 - Maximum 8 concurrently admitted HTTP client workers, 2-second socket idle timeout and 4-second absolute socket connection deadline (including incomplete unauthenticated headers/bodies). The local server refuses excess connections instead of spawning unbounded threads.
 - UUID replay is idempotent even after acknowledgement until expiry; changed content with the same UUID fails 409.
-- In-memory only: no disk queues, external traffic, bearer/body logging, general shell, credentials or customer data.
+- In-memory only by default: no disk queues, external traffic, bearer/body logging, general shell, credentials or customer data. The default `Mailbox` is unchanged.
 - Only synthetic/public non-sensitive messages are within this proof scope.
+
+## Optional restart journal (not the default)
+
+`durable_mailbox.py` is a separate opt-in adapter. It is not used by `relay.py`, the loopback listener, Site, or MCP. A trusted caller must pass `opt_in="local-sqlite-synthetic-public"` and a private directory. The journal can replay synthetic public messages across a process restart, including acknowledgement and reply-to, until the persisted wall-clock TTL. It does not store the master secret or role tokens, does not open a socket, and does not mean `CHAT_STARTED` or `IR_PASS`. See `DURABLE_MAILBOX.md`. Deployment remains unauthorized.
 
 ## Run the synthetic tests
 
