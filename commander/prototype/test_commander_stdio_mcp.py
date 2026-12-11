@@ -133,6 +133,33 @@ class StdioFixtureTests(unittest.TestCase):
         response, = self.exchange([], suffix=b'{"jsonrpc":"2.0","id":1,"id":2,"method":"ping"}\n')
         self.assertEqual(response["error"]["code"], -32700)
 
+    def test_status_only_parse_errors_recover(self):
+        # Malformed data must not change the default, inert status surface.
+        frames = (
+            b'{"jsonrpc":"2.0","id":NaN,"method":"ping"}\n',
+            b'{"jsonrpc":"2.0","id":Infinity,"method":"ping"}\n',
+            b'{"jsonrpc":"2.0","id":-Infinity,"method":"ping"}\n',
+            b'{"jsonrpc":"2.0","id":2,"method":"\xff"}\n',
+        )
+        valid = json.dumps(call(9, STATUS)).encode("utf-8") + b"\n"
+        for frame in frames:
+            with self.subTest(frame=frame):
+                init, error, status = self.exchange(
+                    [INIT, READY], suffix=frame + valid)
+                self.assertEqual(init["result"]["protocolVersion"], VERSION)
+                self.assertEqual(error["error"]["code"], -32700)
+                self.assertIsNone(error["id"])
+                self.assertEqual(status["id"], 9)
+                self.assertEqual(self.value(status), {
+                    "scope": "LOCAL_SYNTHETIC_ONLY",
+                    "canary_enabled": False, "remote": False, "privileged": False})
+
+    def test_status_only_incomplete_frame_stops(self):
+        # An unterminated final frame is not a complete protocol message.
+        incomplete = json.dumps(call(9, STATUS)).encode("utf-8")
+        init, = self.exchange([INIT, READY], suffix=incomplete)
+        self.assertEqual(init["result"]["protocolVersion"], VERSION)
+
     def test_oversize_closes_without_effect(self):
         responses = self.exchange([INIT, READY], True, b"x" * (MAX_LINE + 1) + b"\n")
         self.assertEqual(len(responses), 1)
