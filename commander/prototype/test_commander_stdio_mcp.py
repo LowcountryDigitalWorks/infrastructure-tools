@@ -160,6 +160,37 @@ class StdioFixtureTests(unittest.TestCase):
         init, = self.exchange([INIT, READY], suffix=incomplete)
         self.assertEqual(init["result"]["protocolVersion"], VERSION)
 
+    def test_status_only_request_id_validation(self):
+        # The local status response must preserve valid correlation IDs.
+        valid_ids = (0, 2**53-1, -(2**53-1), "", "x" * 128)
+        invalid_ids = (True, None, 1.5, 2**53, -(2**53), "x" * 129, [], {})
+        for rid in valid_ids:
+            with self.subTest(valid_id=rid):
+                _, response = self.exchange([INIT, READY, call(rid, STATUS)])
+                self.assertEqual(response["id"], rid)
+                self.assertEqual(self.value(response), {
+                    "scope": "LOCAL_SYNTHETIC_ONLY",
+                    "canary_enabled": False, "remote": False, "privileged": False})
+        for rid in invalid_ids:
+            with self.subTest(invalid_id=rid):
+                _, error, status = self.exchange(
+                    [INIT, READY, call(rid, STATUS), call(9, STATUS)])
+                self.assertEqual(error["error"]["code"], -32600)
+                self.assertIsNone(error["id"])
+                self.assertEqual(status["id"], 9)
+                self.assertFalse(self.value(status)["remote"])
+
+    def test_status_only_unknown_envelope_key_refused(self):
+        message = call(8, STATUS)
+        message["unexpected"] = "synthetic"
+        _, error, status = self.exchange([INIT, READY, message, call(9, STATUS)])
+        self.assertEqual(error["error"]["code"], -32600)
+        self.assertIsNone(error["id"])
+        self.assertEqual(status["id"], 9)
+        self.assertEqual(self.value(status), {
+            "scope": "LOCAL_SYNTHETIC_ONLY",
+            "canary_enabled": False, "remote": False, "privileged": False})
+
     def test_oversize_closes_without_effect(self):
         responses = self.exchange([INIT, READY], True, b"x" * (MAX_LINE + 1) + b"\n")
         self.assertEqual(len(responses), 1)
