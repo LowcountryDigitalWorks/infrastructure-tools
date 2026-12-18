@@ -1,0 +1,15 @@
+# Registration only. This file belongs on the default branch.
+name: Commander NO-KEY registration
+'on':
+  workflow_dispatch:
+permissions: {}
+jobs:
+  registration:
+    if: ${{ false }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 1
+    steps:
+      - name: Inert registration sentinel
+        shell: python
+        run: |
+          raise SystemExit("REGISTRATION_STUB_HAS_NO_EXECUTION_AUTHORITY")
