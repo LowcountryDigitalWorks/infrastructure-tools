@@ -18,7 +18,7 @@ from typing import Any
 
 from host_session_journal import HostJournalError, HostSessionJournal
 from local_user_mode import FILE_NAME, LocalUserModeProbe
-from session import SessionRefused, SyntheticAgent, uid
+from session import MAX_COMMANDS, SessionRefused, SyntheticAgent, uid
 
 ALLOWED_TOOLS = frozenset({
     "hosts_list",
@@ -209,6 +209,20 @@ class TypedLocalToolDispatcher:
             state = probe._active.get(sid)
             if state is None or state["grant"] != grant:
                 raise SessionRefused("SESSION_NOT_OPEN")
+
+    def _new_canary_refusal(self, expected_session_id: str, command_id: str) -> str | None:
+        """Trusted in-process NEW-only admission; no ledger mutation."""
+        with self._lock, self._probe._lock:
+            if self._session_id != expected_session_id:
+                raise TypedLocalToolRefused(SESSION_ID_MISMATCH)
+            self._verify_bound_session_live()
+            cid = uid(command_id)
+            ledger = self._probe._active[expected_session_id]["commands"]
+            if cid in ledger:
+                return "COMMAND_ID_CONFLICT"
+            if len(ledger) >= MAX_COMMANDS:
+                return "COMMAND_BUDGET_EXHAUSTED"
+            return None
 
     def dispatch(self, tool: str, arguments: dict[str, Any] | None = None) -> dict[str, object]:
         with self._lock:
