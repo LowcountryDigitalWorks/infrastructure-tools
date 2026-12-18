@@ -1,15 +1,80 @@
-# Registration only. This file belongs on the default branch.
-name: Commander NO-KEY registration
+# NO-KEY fixture only. Place only on ci/commander-publisher-trusted-v1.
+# No deployment environment is attached to either job.
+name: Commander hosted NO-KEY fixture
 'on':
   workflow_dispatch:
 permissions: {}
+concurrency:
+  group: ldw-cmd345-hosted-nokey-source-dec17-one
+  cancel-in-progress: false
 jobs:
-  registration:
-    if: ${{ false }}
+  preflight:
     runs-on: ubuntu-24.04
     timeout-minutes: 1
     steps:
-      - name: Inert registration sentinel
+      - name: Refuse any unpinned ref or unexpected actor
+        shell: python
+        env:
+          LDW_EXPECTED_TRUSTED_SHA: ${{ vars.LDW_CMD345_NOKEY_TRUSTED_SHA }}
+        run: |
+          import os
+          import re
+
+          def refusal_code(context, pinned_head):
+              if re.fullmatch(r"[0-9a-f]{40}", pinned_head) is None or pinned_head == "0" * 40:
+                  return "REFUSED_UNCONFIGURED_OR_INVALID_HEAD_PIN"
+              required = {
+                  "GITHUB_EVENT_NAME": "workflow_dispatch",
+                  "GITHUB_SERVER_URL": "https://github.com",
+                  "GITHUB_REPOSITORY": "LowcountryDigitalWorks/infrastructure-tools",
+                  "GITHUB_REPOSITORY_ID": "1410978310",
+                  "GITHUB_REF_TYPE": "branch",
+                  "GITHUB_REF": "refs/heads/ci/commander-publisher-trusted-v1",
+                  "GITHUB_REF_PROTECTED": "true",
+                  "GITHUB_ACTOR": "Eddie-LowcountryDigitalWorks",
+                  "GITHUB_ACTOR_ID": "314051478",
+                  "GITHUB_TRIGGERING_ACTOR": "Eddie-LowcountryDigitalWorks",
+                  "GITHUB_RUN_ATTEMPT": "1",
+                  "GITHUB_WORKFLOW_REF": "LowcountryDigitalWorks/infrastructure-tools/.github/workflows/commander-publisher-nokey.yml@refs/heads/ci/commander-publisher-trusted-v1",
+                  "GITHUB_SHA": pinned_head,
+                  "GITHUB_WORKFLOW_SHA": pinned_head,
+              }
+              for key, expected in required.items():
+                  if context.get(key) != expected:
+                      return "REFUSED_CONTEXT_MISMATCH_" + key
+              return None
+
+          refusal = refusal_code(os.environ, os.environ.get("LDW_EXPECTED_TRUSTED_SHA", ""))
+          if refusal is not None:
+              raise SystemExit(refusal)
+          print("NO_KEY_PREFLIGHT_PASS_NO_CUSTODY_AUTHORITY")
+  fixture:
+    needs: preflight
+    if: >-
+      ${{ needs.preflight.result == 'success'
+          && github.event_name == 'workflow_dispatch'
+          && github.repository == 'LowcountryDigitalWorks/infrastructure-tools'
+          && github.repository_id == '1410978310'
+          && github.ref_type == 'branch'
+          && github.ref == 'refs/heads/ci/commander-publisher-trusted-v1'
+          && github.ref_protected == true
+          && vars.LDW_CMD345_NOKEY_TRUSTED_SHA != ''
+          && github.sha == vars.LDW_CMD345_NOKEY_TRUSTED_SHA
+          && github.workflow_sha == vars.LDW_CMD345_NOKEY_TRUSTED_SHA
+          && github.actor == 'Eddie-LowcountryDigitalWorks'
+          && github.actor_id == '314051478'
+          && github.triggering_actor == 'Eddie-LowcountryDigitalWorks'
+          && github.run_attempt == '1' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 1
+    steps:
+      - name: Assert fixed public fictional bytes only
         shell: python
         run: |
-          raise SystemExit("REGISTRATION_STUB_HAS_NO_EXECUTION_AUTHORITY")
+          import hashlib
+
+          fixture = b"LDW-CMD345-HOSTED-NOKEY-FIXTURE-v1\n"
+          expected = "889b4ea74bd1d74dd2b199fa3df620434284a1a45d931f0afceb8d567d262401"
+          if hashlib.sha256(fixture).hexdigest() != expected:
+              raise SystemExit("REFUSED_FIXED_FIXTURE_DIGEST")
+          print("NO_KEY_FIXTURE_PASS_HOSTED_CUSTODY_UNPROVEN")
