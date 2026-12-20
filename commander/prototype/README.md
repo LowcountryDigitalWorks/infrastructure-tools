@@ -25,6 +25,10 @@ Two-host enrollment / revocation denial matrix (synthetic compose-only): see `TW
 - `typed_local_tool_transport.py` + `local_tool_loopback_harness.py`: closed-catalog in-process tools bound to trusted owner/host binding and existing signed session grants; model/plugin calls remain default-deny via `model_tool_transport_proof.py`.
 - See `TYPED_LOCAL_TOOL_TRANSPORT.md`. Not a network listener or ChatGPT connector.
 
+## Windows packaging
+
+Normal-user Windows release bundles and lifecycle scripts live in [`../windows/README.md`](../windows/README.md). They install under `%LOCALAPPDATA%\LDW\Commander\` and keep the `commander` / `LDW\Commander` identifiers.
+
 ## Test
 
 From repo root, Python 3.11+ and pinned cryptography==50.0.2 dependency (for Ed25519 signatures):
