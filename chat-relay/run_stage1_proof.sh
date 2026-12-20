@@ -19,6 +19,7 @@ python3 -W error::ResourceWarning -m unittest discover -s chat-relay -p 'test_*.
 
 echo ""
 echo "--- Checking Stage 1 explicit proof test ---"
+PYTHONPATH="$REPO_ROOT/chat-relay${PYTHONPATH:+:$PYTHONPATH}" \
 python3 -W error::ResourceWarning -m unittest -v \
   chat-relay/test_durable_mailbox.py \
   -k test_stage1_offline_unread_dm_capture_reply_isolation_replay
