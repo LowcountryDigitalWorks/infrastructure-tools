@@ -139,6 +139,49 @@ def test_legacy_remember_checkbox_removed(hub):
     assert b"This visit only" in page
 
 
+def test_oauth_authorize_csp_allows_validated_chatgpt_redirect(hub):
+    registered = hub["client"].json("POST", "/oauth/register", {
+        "redirect_uris": ["https://chatgpt.com/connector_platform_oauth_redirect"],
+        "token_endpoint_auth_method": "none",
+        "client_name": "chatgpt",
+    })[2]
+    _, challenge = pkce_pair()
+    status, headers, page = hub["client"].request(
+        "GET",
+        "/oauth/authorize?" + urlencode({
+            "response_type": "code",
+            "client_id": registered["client_id"],
+            "redirect_uri": "https://chatgpt.com/connector_platform_oauth_redirect",
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+            "resource": ISSUER + "/mcp",
+            "scope": "mcp",
+        }),
+    )
+    assert status == 200
+    assert b"Approve" in page or b"Authorize" in page
+    csp = headers["content-security-policy"]
+    assert "form-action 'self' https://chatgpt.com" in csp
+
+    status, headers, _ = hub["client"].form("/oauth/authorize", {
+        "response_type": "code",
+        "client_id": registered["client_id"],
+        "redirect_uri": "https://chatgpt.com/connector_platform_oauth_redirect",
+        "code_challenge": challenge,
+        "code_challenge_method": "S256",
+        "resource": ISSUER + "/mcp",
+        "scope": "mcp",
+        "passphrase": "wrong-passphrase-value",
+    })
+    assert status == 401
+    assert "form-action 'self' https://chatgpt.com" in headers["content-security-policy"]
+
+    status, headers, _ = hub["client"].request("GET", "/account")
+    assert status == 200
+    assert "form-action 'self';" in headers["content-security-policy"]
+    assert "https://chatgpt.com" not in headers["content-security-policy"]
+
+
 def test_register_rejection_is_audited_without_secrets(hub):
     status, _, body = hub["client"].json("POST", "/oauth/register", {
         "redirect_uris": ["http://evil.example/callback"],

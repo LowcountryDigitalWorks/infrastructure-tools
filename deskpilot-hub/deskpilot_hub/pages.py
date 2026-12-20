@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import html
+import re
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
@@ -16,6 +17,30 @@ HTML_HEADERS = {
     "Cache-Control": "no-store",
     "X-Content-Type-Options": "nosniff",
 }
+
+_UNSAFE_NETLOC = re.compile(r"[\s;]|[\x00-\x1f\x7f]")
+
+
+def redirect_form_action_origin(redirect_uri: object) -> str | None:
+    if not isinstance(redirect_uri, str) or not redirect_uri:
+        return None
+    parts = urlsplit(redirect_uri)
+    if parts.scheme not in {"https", "http"} or not parts.netloc:
+        return None
+    if _UNSAFE_NETLOC.search(parts.netloc):
+        return None
+    return f"{parts.scheme}://{parts.netloc}"
+
+
+def html_headers_for_oauth_redirect(redirect_uri: object) -> dict[str, str]:
+    headers = dict(HTML_HEADERS)
+    origin = redirect_form_action_origin(redirect_uri)
+    if origin:
+        headers["Content-Security-Policy"] = HTML_HEADERS["Content-Security-Policy"].replace(
+            "form-action 'self'",
+            f"form-action 'self' {origin}",
+        )
+    return headers
 
 STYLE = """
 :root { color-scheme: light; }

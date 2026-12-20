@@ -28,6 +28,7 @@ from deskpilot_hub.pages import (
     approvals_page,
     consent_page,
     error_page,
+    html_headers_for_oauth_redirect,
     landing_page,
     setup_page,
     setup_success_page,
@@ -193,8 +194,20 @@ class HubHandler(BaseHTTPRequestHandler):
             self._unauthorized()
             return None
 
-    def _html_error(self, exc: HubError) -> None:
-        self._send_html(exc.status, error_page("Request refused", exc.message or exc.code), error=exc.code)
+    def _html_error(self, exc: HubError, headers: dict[str, str] | None = None) -> None:
+        self._send_html(exc.status, error_page("Request refused", exc.message or exc.code), headers, error=exc.code)
+
+    def _validated_authorize_redirect(self, params: dict[str, list[str]] | dict[str, str]) -> str | None:
+        query = {
+            key: value if isinstance(value, list) else [value]
+            for key, value in params.items()
+        }
+        try:
+            request = self._app().oauth.authorize_form(query)
+        except HubError:
+            return None
+        redirect_uri = request.get("redirect_uri")
+        return redirect_uri if isinstance(redirect_uri, str) else None
 
     def _parse_json(self, raw: bytes) -> dict:
         try:
@@ -265,7 +278,7 @@ class HubHandler(BaseHTTPRequestHandler):
                     request,
                     remembered=self._session_ok(),
                     passkeys=self._app().passkeys.has_passkeys(),
-                ))
+                ), html_headers_for_oauth_redirect(request.get("redirect_uri")))
                 return
             if path.startswith("/setup/"):
                 token = path[len("/setup/"):]
@@ -314,9 +327,11 @@ class HubHandler(BaseHTTPRequestHandler):
                 return
             self._send_json(404, {"error": "not_found"}, error="not_found")
         except HubError as exc:
-            if (
-                path.startswith("/oauth/authorize")
-                or path.startswith("/setup/")
+            if path.startswith("/oauth/authorize"):
+                redirect_uri = self._validated_authorize_redirect(parse_qs(parsed.query))
+                self._html_error(exc, html_headers_for_oauth_redirect(redirect_uri) if redirect_uri else None)
+            elif (
+                path.startswith("/setup/")
                 or path.startswith("/account")
                 or path.startswith("/approvals")
                 or path == "/"
@@ -344,14 +359,18 @@ class HubHandler(BaseHTTPRequestHandler):
                 return
             if path == "/oauth/authorize":
                 form = self._app().oauth.parse_form(raw)
-                session_ok = self._session_ok()
-                location = self._app().oauth.complete_authorization(form, session_ok=session_ok)
-                headers = {"Location": location}
-                if not session_ok:
-                    cookie = self._issue_session_cookie(form)
-                    if cookie:
-                        headers["Set-Cookie"] = cookie
-                self._send(302, b"", headers)
+                redirect_uri = self._validated_authorize_redirect(form)
+                try:
+                    session_ok = self._session_ok()
+                    location = self._app().oauth.complete_authorization(form, session_ok=session_ok)
+                    headers = {"Location": location}
+                    if not session_ok:
+                        cookie = self._issue_session_cookie(form)
+                        if cookie:
+                            headers["Set-Cookie"] = cookie
+                    self._send(302, b"", headers)
+                except HubError as exc:
+                    self._html_error(exc, html_headers_for_oauth_redirect(redirect_uri) if redirect_uri else None)
                 return
             if path == "/oauth/token":
                 try:
@@ -562,9 +581,10 @@ class HubHandler(BaseHTTPRequestHandler):
         except HubError as exc:
             if path.startswith("/webauthn/"):
                 self._send_json(exc.status, exc.as_dict(), error=exc.code)
+            elif path.startswith("/oauth/authorize"):
+                self._html_error(exc)
             elif (
-                path.startswith("/oauth/authorize")
-                or path.startswith("/setup/")
+                path.startswith("/setup/")
                 or path.startswith("/account")
                 or path.startswith("/approvals")
             ):
