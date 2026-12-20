@@ -508,7 +508,7 @@ class Stage4TriggerCoordinator:
     def save_dedupe_state(self, path) -> dict:
         """Atomically persist digest-only event dedupe state (zero bodies/secrets)."""
         from pathlib import Path
-        from posix_open_safe import atomic_write_bytes
+        from posix_open_safe import advisory_file_lock, atomic_write_bytes
 
         target = Path(path)
         with self._lock:
@@ -538,13 +538,15 @@ class Stage4TriggerCoordinator:
                 separators=(",", ":"),
                 ensure_ascii=True,
             ) + "\n"
-        atomic_write_bytes(
-            target,
-            payload.encode("ascii"),
-            mode=0o600,
-            refuse_symlink=True,
-            fsync_dir_after=True,
-        )
+        lock_path = target.with_name(f"{target.name}.lock")
+        with advisory_file_lock(lock_path):
+            atomic_write_bytes(
+                target,
+                payload.encode("ascii"),
+                mode=0o600,
+                refuse_symlink=True,
+                fsync_dir_after=True,
+            )
         return {"saved": len(entries), "path": str(target)}
 
     def load_dedupe_state(self, path) -> dict:

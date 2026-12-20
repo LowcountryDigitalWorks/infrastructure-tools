@@ -136,7 +136,7 @@ class EventSignalTests(unittest.TestCase):
             written = signaler.write_signal_snapshot(out_path)
             self.assertTrue(out_path.exists())
             # No leftover temp files.
-            self.assertEqual([p.name for p in Path(tmp).iterdir()], ["signal.json"])
+            self.assertEqual(sorted(p.name for p in Path(tmp).iterdir()), ["signal.json", "signal.json.lock"])
 
             loaded = json.loads(out_path.read_text(encoding="ascii"))
             self.assertEqual(loaded["etag"], written["etag"])

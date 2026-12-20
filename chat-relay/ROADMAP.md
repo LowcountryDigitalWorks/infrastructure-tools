@@ -159,3 +159,30 @@ Delivery into `IN_MAILBOX` is never promoted to `CHAT_STARTED`, `IR_PASS`, or ta
 3. **Optional `$0` Cloudflare Worker / Durable Object poke layer:** Evaluated as future off-host transport for payload-free `signal.json` / ETag pokes if cross-network triggers are admitted later.
 4. **Optional SQLite consolidation decision:** Keep separate `journal.sqlite` + `stage2_messenger.sqlite` or opt into `UnifiedRelayStore` (`LDW_UNIFIED_STORE_OPT_IN_V1`) after read-only parity verification (`#207` comment `7884330329`).
 5. **Independent release review & live listener gate:** Source merges and BEATS CI proofs do not authorize enabling the disabled `systemd --user` template or standing listener; Rerun & Tailscale ACL remain deferred.
+
+
+## Release Q — Lock-Serialized Writers, Standard Webhooks Verifier & Hardening Smoke (2026-12-20)
+
+### BEATS Proof Receipt Update
+- **Release N (`#376`, merge `32a865d0088e39079d6423a9cb26da045e7d1073`):** All 4 PR-head checks AND all 4 exact merge-commit push checks (BEATS proof, Secret Scan, CodeQL JS, CodeQL C#) reached terminal `success` (`#207` comment `7892651908`). Copilot left non-blocking `COMMENTED` review notes only.
+
+### Deep-Dive Research Findings & Trade-Offs
+- **Cross-process writer serialization:** Wiring Release P's `advisory_file_lock()` (`open_safe_dir()` + `O_NOFOLLOW | O_CLOEXEC`, no `O_TRUNC`, no unlink-on-release) into `event_signal.write_signal_snapshot()`, `RotatingJsonlFileSink.emit()`, and `Stage4TriggerCoordinator.save_dedupe_state()` ensures concurrent `ldw-beats-01` invocations serialize cleanly on a stable `.lock` sidecar inode and never race on rotation or temp-replace ordering.
+- **Standard Webhooks v1 (`whsec_` HMAC-SHA256) offline contract:** Per the Standard Webhooks specification (`webhook-id`, `webhook-timestamp`, space-delimited `v1,<base64>` `webhook-signature`), verification must operate strictly on exact raw request bytes `{webhook-id}.{webhook-timestamp}.{raw_body}`, enforce a `+/- 300s` replay window, compare candidates in constant time (`hmac.compare_digest`), strip `whsec_` before base64-decoding, and never log secrets or full signature headers. Building this strictly offline (`webhook_verify.py`, zero ports bound) keeps us ready for whichever variant Eddie confirms for Grokbot.
+- **Integrated operator hardening smoke:** `pilot_check.py` now validates `advisory_file_lock()` contention (`423 LOCK_TIMEOUT`), `webhook_verify` (valid, rotated, stale, tampered), `export_audit_bundle_file()` / `verify_audit_bundle_file()` round-trips, and `verify_backup_restore_drill()` in one isolated, zero-network synthetic command.
+
+### Changes Landed in Release Q
+- **`chat-relay/event_signal.py`:** Wrapped `atomic_write_bytes()` in `write_signal_snapshot()` with `advisory_file_lock(target.with_name(f"{target.name}.lock"))`.
+- **`chat-relay/relay_observability.py`:** Wrapped `RotatingJsonlFileSink.emit()` size check, rotation, append, and `fsync` with `advisory_file_lock(self._path.with_name(f"{self._path.name}.lock"))`.
+- **`chat-relay/stage4_triggers.py`:** Wrapped `atomic_write_bytes()` in `save_dedupe_state()` with `advisory_file_lock(target.with_name(f"{target.name}.lock"))`.
+- **`chat-relay/webhook_verify.py` (new):** Pure stdlib offline Standard Webhooks v1 verifier (`parse_whsec_key`, `sign_standard_webhook`, `verify_standard_webhook`) with key rotation, 300s skew guard, constant-time compare, optional `dedupe_check` hook, and zero port binding.
+- **`chat-relay/relay_doctor.py`:** Registered `webhook_verify` in `CORE_MODULES` (`20/20`).
+- **`chat-relay/pilot_check.py`:** Added `run_hardening_smoke()` covering lock contention, Standard Webhooks verification, tamper-evident audit bundle round-trip, and isolated SQLite backup-restore drill.
+- **Tests:** Added `chat-relay/test_webhook_verify.py`.
+
+### Next Concrete Owner Gates (Post-Release Q)
+1. **Grokbot webhook variant confirmation (Eddie):** Confirm `whsec_` base64 HMAC-SHA256 vs. Cursor-hosted `Authorization: Bearer` before admitting live wakes.
+2. **Stage 3 real-surface pilot admission:** First real pilot candidate remains `gm-dot` (Slack DM `D0CSVRFFMJ4`) + `gemini` poll-only with synthetic/public payloads only; Muse-Vesper stays at 5-min `poll_only` under `BO#458` admission hold.
+3. **Optional `$0` Cloudflare Worker / Durable Object poke layer:** Evaluated as future off-host transport for payload-free `signal.json` / ETag pokes if cross-network triggers are admitted later.
+4. **Optional SQLite consolidation decision:** Keep separate `journal.sqlite` + `stage2_messenger.sqlite` or opt into `UnifiedRelayStore` (`LDW_UNIFIED_STORE_OPT_IN_V1`) after read-only parity verification (`#207` comment `7884330329`).
+5. **Independent release review & live listener gate:** Source merges and BEATS CI proofs do not authorize enabling the disabled `systemd --user` template or standing listener; Rerun & Tailscale ACL remain deferred.
