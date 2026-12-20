@@ -1,11 +1,18 @@
 """Actual subprocess stdio framing and bounded fixture tests (no remote/admin)."""
+from contextlib import closing
+from io import BytesIO
 import json
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import unittest
+import uuid
+from unittest.mock import patch
 
-from commander_stdio_mcp import VERSION, STATUS, CANARY, MAX_LINE
+from commander_stdio_mcp import VERSION, STATUS, CANARY, MAX_LINE, LocalFixture, serve
+from host_session_journal import HostJournalError, HostSessionJournal
+from session import SessionRefused
 
 
 def request(rid, method, params=None):
@@ -303,6 +310,108 @@ class StdioFixtureTests(unittest.TestCase):
         finally:
             if fixture._temp is not None:
                 fixture._temp.cleanup()
+
+    def _expire_fixture_grant(self, fixture):
+        grant = fixture._harness._probe._decode(fixture._harness._issued_grant)
+        clock = lambda: float(grant["expires"])
+        fixture._harness._clock = clock
+        fixture._harness._probe._clock = clock
+        fixture._harness._issuer._clock = clock
+        return grant
+
+    def _journal_receipt_states(self, temp):
+        path = Path(temp.name) / "host.db"
+        with closing(sqlite3.connect(path)) as db:
+            return [row[0] for row in db.execute("SELECT state FROM canary_receipts")]
+
+    def _serve_canary_then_expire_at_eof(self, fixture, captured=None):
+        if captured is None:
+            captured = {}
+        test = self
+
+        class EofAfterExpiry:
+            def __init__(self, payload):
+                self._raw = BytesIO(payload)
+                self._expired = False
+
+            def readline(self, size=-1):
+                line = self._raw.readline(size)
+                if not line and not self._expired:
+                    captured["harness"] = fixture._harness
+                    captured["temp"] = fixture._temp
+                    test._expire_fixture_grant(fixture)
+                    self._expired = True
+                return line
+
+        payload = b"".join(json.dumps(item).encode("utf-8") + b"\n" for item in
+                           [INIT, READY, call(2, CANARY)])
+        sink = BytesIO()
+        try:
+            serve(EofAfterExpiry(payload), sink, fixture)
+        finally:
+            captured["responses"] = [json.loads(line) for line in sink.getvalue().splitlines()]
+        return captured
+
+    def test_expired_settled_session_closes_cleanly_on_eof(self):
+        fixture = LocalFixture(True)
+        captured = self._serve_canary_then_expire_at_eof(fixture)
+        receipt = self.value(captured["responses"][-1])
+        self.assertEqual((receipt["status"], receipt["output"]), ("PASS", "LDW_LOCAL_PROCESS_PROOF"))
+        self.assertTrue(fixture._closed)
+        self.assertIsNone(fixture._temp)
+        self.assertIsNone(fixture._harness)
+        self.assertIsNone(fixture._bridge)
+        self.assertFalse(Path(captured["temp"].name).exists())
+        self.assertIsNone(captured["harness"]._dispatcher.session_id)
+
+    def test_expired_reserved_journal_still_fails_closed_on_eof(self):
+        fixture = LocalFixture(True)
+        try:
+            captured = {}
+            with patch.object(HostSessionJournal, "finalize_canary",
+                              side_effect=HostJournalError("synthetic fault")):
+                with self.assertRaisesRegex(RuntimeError, "FIXTURE_CLOSE_UNCONFIRMED"):
+                    self._serve_canary_then_expire_at_eof(fixture, captured)
+            harness, temp = fixture._harness, fixture._temp
+            sid = harness._dispatcher.session_id
+            receipt = self.value(captured["responses"][-1])
+            self.assertEqual(receipt["status"], "AMBIGUOUS")
+            self.assertIs(fixture._harness, harness)
+            self.assertIs(fixture._temp, temp)
+            self.assertTrue((Path(temp.name) / "host.db").is_file())
+            self.assertEqual(self._journal_receipt_states(temp), ["RESERVED"])
+            self.assertEqual(harness._probe._host_journal.status(sid)["state"], "OPEN")
+            self.assertTrue(harness._probe._host_journal.reserved_canary_present(sid))
+            self.assertEqual(fixture.canary()["reason"], "CANARY_DISABLED")
+        finally:
+            if fixture._temp is not None:
+                fixture._temp.cleanup()
+
+    def test_expired_teardown_does_not_restore_authority_or_reopen(self):
+        fixture = LocalFixture(True)
+        self.assertEqual(fixture.canary()["status"], "PASS")
+        harness = fixture._harness
+        temp = fixture._temp
+        sid = harness._dispatcher.session_id
+        grant_token = harness._issued_grant
+        self._expire_fixture_grant(fixture)
+        self.assertEqual(harness._probe._host_journal.status(sid)["state"], "OPEN")
+        self.assertFalse(harness._probe._host_journal.reserved_canary_present(sid))
+        self.assertEqual(self._journal_receipt_states(temp), ["PASS"])
+        fixture.close()
+        self.assertIsNone(fixture._harness)
+        self.assertIsNone(fixture._temp)
+        self.assertFalse(Path(temp.name).exists())
+        self.assertEqual(fixture.canary()["reason"], "CANARY_DISABLED")
+        self.assertIsNone(harness._dispatcher.session_id)
+        self.assertEqual(harness.invoke("session_open", {})["reason"], "EXPIRED_OR_NOT_YET_VALID")
+        self.assertEqual(harness.invoke("run_fixed_canary", {"command_id": str(uuid.uuid4())})["reason"],
+                         "SESSION_NOT_OPEN")
+        with self.assertRaises(SessionRefused) as refused:
+            harness._probe.execute(grant_token, "fixture-operator", str(uuid.uuid4()), "fixed_process")
+        self.assertEqual(refused.exception.reason, "EXPIRED_OR_NOT_YET_VALID")
+        self.assertNotIn(sid, harness._probe._active)
+        self.assertIn(sid, harness._probe._revoked)
 
     def test_bridge_cleanup_fault_preserves_dependency_order(self):
         from commander_stdio_mcp import LocalFixture

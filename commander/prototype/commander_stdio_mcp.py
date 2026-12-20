@@ -111,9 +111,12 @@ class LocalFixture:
         # before cleanup. A typed refusal is NOT a successful close. Keep the
         # local journal and references together for a later bounded close
         # attempt; never reopen or mint a replacement grant to clear a refusal.
-        # If final EOF cleanup is unresolved, serve fails rather than reporting
-        # success. Process teardown may dispose synthetic TemporaryDirectory
-        # state; this is not durable quarantine or real host recovery.
+        # Exact close accepts a live grant or an expired but settled session.
+        # Unresolved RESERVED or other unconfirmed journal state still fails
+        # closed. If final EOF cleanup is unresolved, serve fails rather than
+        # reporting success. Process teardown may dispose synthetic
+        # TemporaryDirectory state; this is not durable quarantine or real
+        # host recovery.
         self._closed = True
         self._request = None
         if self._bridge is not None:

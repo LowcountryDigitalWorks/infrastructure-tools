@@ -219,6 +219,18 @@ class HostSessionJournal:
         except (OSError, sqlite3.Error, SessionRefused):
             raise HostJournalError("HOST_JOURNAL_UNAVAILABLE") from None
 
+    def reserved_canary_present(self, session_id: str) -> bool:
+        """True when this session still holds an unresolved RESERVED receipt."""
+        sid = uid(session_id)
+        try:
+            with closing(self._connect()) as db:
+                return db.execute(
+                    "SELECT 1 FROM canary_receipts WHERE session_id=? AND state='RESERVED' LIMIT 1",
+                    (sid,),
+                ).fetchone() is not None
+        except (OSError, sqlite3.Error, SessionRefused):
+            raise HostJournalError("HOST_JOURNAL_UNAVAILABLE") from None
+
     def synthetic_revoke_verified(self, session_id: str, token: str) -> None:
         """NO running child/process exists in this synthetic-only agent."""
         sid = uid(session_id)
