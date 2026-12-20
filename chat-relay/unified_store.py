@@ -110,6 +110,15 @@ CREATE TABLE IF NOT EXISTS dead_letters (
     payload_json TEXT NOT NULL,
     updated_at REAL NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_dm_messages_updated_at ON dm_messages(updated_at, record_id);
+CREATE INDEX IF NOT EXISTS idx_s2_rooms_updated_at ON s2_rooms(updated_at, record_id);
+CREATE INDEX IF NOT EXISTS idx_s2_messages_updated_at ON s2_messages(updated_at, record_id);
+CREATE INDEX IF NOT EXISTS idx_s2_cursors_updated_at ON s2_cursors(updated_at, record_id);
+CREATE INDEX IF NOT EXISTS idx_s2_presence_updated_at ON s2_presence(updated_at, record_id);
+CREATE INDEX IF NOT EXISTS idx_s3_lifecycle_updated_at ON s3_lifecycle(updated_at, record_id);
+CREATE INDEX IF NOT EXISTS idx_s4_triggers_updated_at ON s4_triggers(updated_at, record_id);
+CREATE INDEX IF NOT EXISTS idx_s5_handoffs_updated_at ON s5_handoffs(updated_at, record_id);
+CREATE INDEX IF NOT EXISTS idx_dead_letters_updated_at ON dead_letters(updated_at, record_id);
 """
 
 
@@ -199,6 +208,20 @@ class UnifiedRelayStore:
                 self._conn.execute("ROLLBACK")
                 raise
         self.verify_integrity()
+
+
+    def explain_query_plans(self) -> dict[str, list[str]]:
+        """Return read-only SQLite EXPLAIN QUERY PLAN details for bounded time queries."""
+        plans: dict[str, list[str]] = {}
+        with self._lock:
+            for tbl in _TABLES:
+                sql = (
+                    f"EXPLAIN QUERY PLAN SELECT record_id, payload_json, updated_at "
+                    f"FROM {tbl} WHERE updated_at >= 0.0 ORDER BY updated_at ASC LIMIT 50"
+                )
+                rows = self._conn.execute(sql).fetchall()
+                plans[tbl] = [str(r[3]) for r in rows]
+        return plans
 
     def close(self) -> None:
         with self._lock:
