@@ -122,3 +122,84 @@ def dumps_audit_bundle(bundle: dict[str, Any]) -> str:
     """Serialize a verified audit bundle as canonical JSON text."""
     verify_audit_bundle(bundle)
     return json.dumps(bundle, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+
+
+def compute_section_digests(bundle: dict[str, Any]) -> dict[str, str]:
+    """Return deterministic SHA-256 digest per section for tamper localization."""
+    verify_audit_bundle(bundle)
+    sections = bundle["payload"]["sections"]
+    return {
+        name: sha256_hex(canonical_json(sec_data))
+        for name, sec_data in sorted(sections.items())
+    }
+
+
+def export_audit_bundle_file(
+    dest_path: str | Any,
+    *,
+    bundle_id: str,
+    repo_commit: str,
+    sections: list[AuditSection] | tuple[AuditSection, ...],
+    witness: MonotonicSnapshotWitness | None = None,
+    expected_witness_checkpoint: WitnessCheckpoint | None = None,
+    extra_metadata: dict[str, Any] | None = None,
+    forbidden_secrets: tuple[str, ...] = (),
+) -> dict[str, Any]:
+    """Export a canonical SHA-256-verified audit bundle atomically at mode `0600`."""
+    from pathlib import Path
+    from posix_open_safe import atomic_write_bytes
+
+    bundle = export_audit_bundle(
+        bundle_id=bundle_id,
+        repo_commit=repo_commit,
+        sections=sections,
+        witness=witness,
+        expected_witness_checkpoint=expected_witness_checkpoint,
+        extra_metadata=extra_metadata,
+        forbidden_secrets=forbidden_secrets,
+    )
+    text = dumps_audit_bundle(bundle) + "\n"
+    raw = text.encode("ascii")
+    target = Path(dest_path)
+    atomic_write_bytes(
+        target,
+        raw,
+        mode=0o600,
+        refuse_symlink=True,
+        fsync_dir_after=True,
+    )
+    return {
+        "path": str(target),
+        "bytes": len(raw),
+        "bundle_sha256": bundle["bundle_sha256"],
+        "file_sha256": sha256_hex(text),
+        "section_digests": compute_section_digests(bundle),
+    }
+
+
+def verify_audit_bundle_file(bundle_path: str | Any) -> dict[str, Any]:
+    """Read and verify a saved audit bundle file (refuses symlinks/non-regular)."""
+    import os
+    import stat
+    from pathlib import Path
+
+    target = Path(bundle_path)
+    if not target.exists() and not target.is_symlink():
+        raise RelayError(404, "AUDIT_BUNDLE_NOT_FOUND")
+    info = os.lstat(target)
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        raise RelayError(403, "SYMLINK_OR_NON_REGULAR_BUNDLE_REFUSED")
+    raw_text = target.read_text(encoding="ascii")
+    try:
+        bundle = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        raise DurableRefused("DURABLE_TAMPER", "invalid audit bundle JSON") from exc
+    verify_audit_bundle(bundle)
+    return {
+        "verified": True,
+        "path": str(target),
+        "bundle_id": bundle["payload"]["bundle_id"],
+        "bundle_sha256": bundle["bundle_sha256"],
+        "file_sha256": sha256_hex(raw_text),
+        "section_digests": compute_section_digests(bundle),
+    }

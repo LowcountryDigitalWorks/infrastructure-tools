@@ -468,3 +468,121 @@ def verify_legacy_parity(
             conn.close()
 
     return report
+
+
+def verify_backup_restore_drill(
+    backup_path: Path,
+    master_secret: bytes,
+    *,
+    opt_in: str,
+    witness_path: Path | None = None,
+    expected_counts: dict[str, int] | None = None,
+    dedupe_state_path: Path | None = None,
+) -> dict:
+    """Restore a `backup_to()` SQLite archive into an isolated temp dir and verify.
+
+    Never mutates the original backup file or witness file. Verifies:
+    - Non-symlink regular backup file & SHA-256 digest before/after restore.
+    - SQLite `PRAGMA integrity_check == 'ok'` and zero sidecars.
+    - HMAC-SHA256 snapshot seal (and optional witness head match).
+    - Optional per-table expected record counts (e.g., `s2_cursors`, `s2_messages`).
+    - Optional `stage4-dedupe-v1` digest-only dedupe state file load.
+    """
+    import hashlib
+    import shutil
+    import stat
+    import tempfile
+
+    if opt_in != UNIFIED_STORE_OPT_IN:
+        raise RelayError(403, "UNIFIED_STORE_NOT_OPTED_IN")
+    if not isinstance(backup_path, Path):
+        raise RelayError(400, "INVALID_BACKUP_PATH")
+    if not backup_path.exists() and not backup_path.is_symlink():
+        raise RelayError(404, "BACKUP_NOT_FOUND")
+    info = os.lstat(backup_path)
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        raise RelayError(403, "SYMLINK_OR_NON_REGULAR_BACKUP_REFUSED")
+
+    orig_bytes = backup_path.read_bytes()
+    backup_sha256 = hashlib.sha256(orig_bytes).hexdigest()
+
+    with tempfile.TemporaryDirectory(prefix="ldw-restore-drill-") as tmp:
+        restore_dir = Path(tmp) / "restored"
+        restore_dir.mkdir(mode=0o700)
+        restored_db = restore_dir / "unified_relay.sqlite"
+        shutil.copyfile(backup_path, restored_db)
+        if os.name == "posix":
+            os.chmod(restored_db, 0o600)
+
+        ro_conn = _read_sqlite_readonly(restored_db)
+        try:
+            row = ro_conn.execute("PRAGMA integrity_check;").fetchone()
+            sqlite_integrity_ok = row is not None and row[0] == "ok"
+        finally:
+            ro_conn.close()
+        if not sqlite_integrity_ok:
+            raise DurableRefused("DURABLE_TAMPER", "restore integrity_check failed")
+
+        witness = None
+        if witness_path is not None and witness_path.exists():
+            from snapshot_witness import FileBackedSnapshotWitness
+
+            wit_copy = Path(tmp) / "witness.json"
+            shutil.copyfile(witness_path, wit_copy)
+            if os.name == "posix":
+                os.chmod(wit_copy, 0o600)
+            witness = FileBackedSnapshotWitness(wit_copy)
+
+        store = UnifiedRelayStore(
+            restore_dir,
+            master_secret,
+            opt_in=opt_in,
+            filename="unified_relay.sqlite",
+            witness=witness,
+        )
+        try:
+            integrity = store.verify_integrity()
+            snap = store.snapshot()
+            counts = {tbl: len(rows) for tbl, rows in sorted(snap["tables"].items())}
+            sidecars = store._sidecars_present(restored_db)
+        finally:
+            store.close()
+
+        mismatches: list[str] = []
+        if expected_counts is not None:
+            for tbl, exp in sorted(expected_counts.items()):
+                got = counts.get(tbl, -1)
+                if got != exp:
+                    mismatches.append(f"{tbl}: expected={exp} actual={got}")
+
+        dedupe_result: dict | None = None
+        if dedupe_state_path is not None:
+            from stage4_triggers import Stage4TriggerCoordinator
+
+            coord = Stage4TriggerCoordinator(master_secret=master_secret)
+            dedupe_result = coord.load_dedupe_state(dedupe_state_path)
+
+    after_sha256 = hashlib.sha256(backup_path.read_bytes()).hexdigest()
+    if after_sha256 != backup_sha256:
+        raise DurableRefused("DURABLE_TAMPER", "backup file mutated during restore drill")
+
+    ok = (
+        sqlite_integrity_ok
+        and bool(integrity["verified"])
+        and not sidecars
+        and not mismatches
+    )
+    return {
+        "ok": ok,
+        "backup_path": str(backup_path),
+        "backup_sha256": backup_sha256,
+        "backup_mutated": False,
+        "sqlite_integrity_ok": sqlite_integrity_ok,
+        "seal_verified": bool(integrity["verified"]),
+        "seq": int(integrity["seq"]),
+        "table_counts": counts,
+        "sidecars_present": sidecars,
+        "count_mismatches": mismatches,
+        "witness_checked": witness is not None,
+        "dedupe_state": dedupe_result,
+    }

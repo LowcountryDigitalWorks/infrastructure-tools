@@ -8,6 +8,7 @@ Subcommands:
   status            Print unified store sequence number and per-table counts.
   compact           Run VACUUM + integrity_check + sidecar/HMAC/witness checks.
   backup            Create a compacted 0600 backup via SQLite VACUUM INTO ?.
+  verify-restore    Restore backup into isolated temp dir and verify integrity/seal.
 
 Safety:
 - Requires explicit `--opt-in LDW_UNIFIED_STORE_OPT_IN_V1`.
@@ -28,6 +29,7 @@ from snapshot_witness import FileBackedSnapshotWitness
 from unified_store import (
     UNIFIED_STORE_OPT_IN,
     UnifiedRelayStore,
+    verify_backup_restore_drill,
     verify_legacy_parity,
 )
 
@@ -128,6 +130,20 @@ def _cmd_backup(args: argparse.Namespace) -> int:
     return 0 if result["integrity_ok"] else 1
 
 
+
+def _cmd_verify_restore(args: argparse.Namespace) -> int:
+    secret = _resolve_secret(args)
+    result = verify_backup_restore_drill(
+        Path(args.backup),
+        secret,
+        opt_in=args.opt_in,
+        witness_path=Path(args.witness_file) if args.witness_file else None,
+        dedupe_state_path=Path(args.dedupe_state) if args.dedupe_state else None,
+    )
+    _emit({"ok": bool(result["ok"]), "restore_drill": result})
+    return 0 if result["ok"] else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="unified_store_cli",
@@ -158,6 +174,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_backup = sub.add_parser("backup", help="Create compacted 0600 backup via VACUUM INTO")
     p_backup.add_argument("--dest", required=True)
     p_backup.set_defaults(func=_cmd_backup)
+
+
+    p_restore = sub.add_parser("verify-restore", help="Isolated backup restore verification drill")
+    p_restore.add_argument("--backup", required=True)
+    p_restore.add_argument("--dedupe-state", default=None)
+    p_restore.set_defaults(func=_cmd_verify_restore)
 
     return parser
 
