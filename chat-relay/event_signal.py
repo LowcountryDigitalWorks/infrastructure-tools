@@ -33,7 +33,7 @@ from pathlib import Path
 from threading import RLock
 
 from durable_mailbox import STATUS_NOTICE
-from posix_open_safe import atomic_write_bytes
+from posix_open_safe import advisory_file_lock, atomic_write_bytes
 from relay import RelayError, role_name
 
 _ROOM_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
@@ -421,13 +421,15 @@ class EventSignaler:
         encoded = (
             json.dumps(snap, sort_keys=True, separators=(",", ":"), ensure_ascii=True) + "\n"
         ).encode("ascii")
-        atomic_write_bytes(
-            target,
-            encoded,
-            mode=0o644,
-            refuse_symlink=True,
-            fsync_dir_after=True,
-        )
+        lock_path = target.with_name(f"{target.name}.lock")
+        with advisory_file_lock(lock_path):
+            atomic_write_bytes(
+                target,
+                encoded,
+                mode=0o644,
+                refuse_symlink=True,
+                fsync_dir_after=True,
+            )
         return snap
 
     @staticmethod

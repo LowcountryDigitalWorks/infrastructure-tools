@@ -123,6 +123,113 @@ def run_signal_and_frontdoor_smoke() -> dict[str, Any]:
     return {"ok": all(checks.values()), "checks": checks}
 
 
+
+def run_hardening_smoke() -> dict[str, Any]:
+    """Synthetic offline smoke check for Release P/Q hardening primitives."""
+    import base64
+    import tempfile
+    from pathlib import Path
+    from audit_export import AuditSection, export_audit_bundle_file, verify_audit_bundle_file
+    from posix_open_safe import advisory_file_lock
+    from unified_store import UNIFIED_STORE_OPT_IN, UnifiedRelayStore, verify_backup_restore_drill
+    from webhook_verify import sign_standard_webhook, verify_standard_webhook
+
+    checks: dict[str, bool] = {}
+
+    with tempfile.TemporaryDirectory(prefix="ldw-pilot-hardening-") as tmp:
+        root = Path(tmp)
+
+        # 1. advisory_file_lock contention returns 423 LOCK_TIMEOUT
+        lock_file = root / "contention.lock"
+        with advisory_file_lock(lock_file, timeout_s=1.0) as outer:
+            if outer.get("locked"):
+                try:
+                    with advisory_file_lock(lock_file, timeout_s=0.05, poll_interval_s=0.01):
+                        checks["advisory_lock_timeout"] = False
+                except RelayError as exc:
+                    checks["advisory_lock_timeout"] = exc.status == 423
+            else:
+                checks["advisory_lock_timeout"] = True
+
+        # 2. Standard Webhooks v1 offline verification (valid, rotated, expired, tampered)
+        secret = "whsec_" + base64.b64encode(b"0123456789abcdef0123456789abcdef").decode("ascii")
+        body = b'{"event":"ping","seq":1}'
+        ts = "1700000000"
+        sig = sign_standard_webhook(webhook_id="msg_pilot_1", webhook_timestamp=ts, raw_body=body, secret=secret)
+        ok_res = verify_standard_webhook(
+            headers={"webhook-id": "msg_pilot_1", "webhook-timestamp": ts, "webhook-signature": f"v1,bad {sig}"},
+            raw_body=body,
+            secret=secret,
+            now=1700000010,
+        )
+        checks["webhook_verify_rotated"] = ok_res["verified"] and ok_res["wake_authority"] == "NONE"
+
+        try:
+            verify_standard_webhook(
+                headers={"webhook-id": "msg_pilot_1", "webhook-timestamp": ts, "webhook-signature": sig},
+                raw_body=body,
+                secret=secret,
+                now=1700000900,
+            )
+            checks["webhook_rejects_stale"] = False
+        except RelayError as exc:
+            checks["webhook_rejects_stale"] = exc.status == 401
+
+        try:
+            verify_standard_webhook(
+                headers={"webhook-id": "msg_pilot_1", "webhook-timestamp": ts, "webhook-signature": sig},
+                raw_body=b'{"event":"tampered"}',
+                secret=secret,
+                now=1700000010,
+            )
+            checks["webhook_rejects_tamper"] = False
+        except RelayError as exc:
+            checks["webhook_rejects_tamper"] = exc.status == 401
+
+        # 3. Isolated SQLite backup + restore drill + sealed audit bundle round-trip
+        import hmac as _hmac
+        store_dir = root / "store"
+        master_secret = b"s" * 32
+        store = UnifiedRelayStore(store_dir, master_secret, opt_in=UNIFIED_STORE_OPT_IN)
+        try:
+            snap = store.snapshot()
+            mac = store.snapshot_mac()
+
+            def _verify_mac(expected_mac: str, _snap: dict[str, Any]) -> None:
+                if not _hmac.compare_digest(expected_mac, mac):
+                    raise RelayError(409, "DURABLE_TAMPER")
+
+            bundle_path = root / "audit_bundle.json"
+            export_audit_bundle_file(
+                bundle_path,
+                bundle_id="pilot-hardening-check",
+                repo_commit="0" * 40,
+                sections=[
+                    AuditSection(
+                        name="unified_store",
+                        snapshot=snap,
+                        mac=mac,
+                        verifier=_verify_mac,
+                    )
+                ],
+            )
+            verified = verify_audit_bundle_file(bundle_path)
+            checks["audit_bundle_roundtrip"] = verified["bundle_id"] == "pilot-hardening-check"
+
+            # 4. Isolated SQLite backup + restore drill
+            backup_path = root / "backup.sqlite"
+            store.backup_to(backup_path)
+        finally:
+            store.close()
+        drill = verify_backup_restore_drill(
+            backup_path,
+            master_secret,
+            opt_in=UNIFIED_STORE_OPT_IN,
+        )
+        checks["backup_restore_drill"] = drill["ok"] is True
+
+    return {"ok": all(checks.values()), "checks": checks}
+
 def run_pilot_check(surface: str = "pilot") -> dict[str, Any]:
     if surface == "pilot":
         targets = list(PILOT_SURFACES)
@@ -137,8 +244,9 @@ def run_pilot_check(surface: str = "pilot") -> dict[str, Any]:
     s4 = run_stage4_pilot_smoke()
     s5 = run_stage5_pilot_smoke()
     sf = run_signal_and_frontdoor_smoke()
+    hd = run_hardening_smoke()
     all_surfaces_ok = all(r["all_passed"] for r in surface_results.values())
-    ok = all_surfaces_ok and s4["ok"] and s5["ok"] and sf["ok"]
+    ok = all_surfaces_ok and s4["ok"] and s5["ok"] and sf["ok"] and hd["ok"]
     return {
         "ok": ok,
         "mode": "dry_run_synthetic_no_network",
@@ -147,6 +255,7 @@ def run_pilot_check(surface: str = "pilot") -> dict[str, Any]:
         "stage4_smoke": s4,
         "stage5_smoke": s5,
         "signal_frontdoor_smoke": sf,
+        "hardening_smoke": hd,
     }
 
 
@@ -164,6 +273,8 @@ def _format_human(report: dict[str, Any]) -> str:
     lines.append(f"  Stage 5 smoke: {'PASS' if s5['ok'] else 'FAIL'} ({sum(s5['checks'].values())}/{len(s5['checks'])})")
     sf = report["signal_frontdoor_smoke"]
     lines.append(f"  Signal + FrontDoor smoke: {'PASS' if sf['ok'] else 'FAIL'} ({sum(sf['checks'].values())}/{len(sf['checks'])})")
+    hd = report["hardening_smoke"]
+    lines.append(f"  Hardening smoke: {'PASS' if hd['ok'] else 'FAIL'} ({sum(hd['checks'].values())}/{len(hd['checks'])})")
     return "\n".join(lines)
 
 
