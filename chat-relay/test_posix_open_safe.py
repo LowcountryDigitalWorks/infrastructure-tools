@@ -61,5 +61,39 @@ class PosixOpenSafeTests(unittest.TestCase):
             os.close(fd2)
 
 
+
+class AtomicWriteBytesTests(unittest.TestCase):
+    def test_atomic_write_and_overwrite_permissions(self) -> None:
+        import stat
+        from posix_open_safe import atomic_write_bytes, fsync_directory
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            target = base / "state.json"
+            atomic_write_bytes(target, b'{"seq":1}\n', mode=0o600)
+            self.assertEqual(target.read_bytes(), b'{"seq":1}\n')
+            if os.name == "posix":
+                self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o600)
+            atomic_write_bytes(target, b'{"seq":2}\n', mode=0o644)
+            self.assertEqual(target.read_bytes(), b'{"seq":2}\n')
+            if os.name == "posix":
+                self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o644)
+                self.assertTrue(fsync_directory(base))
+
+    @unittest.skipUnless(os.name == "posix", "POSIX symlink test")
+    def test_atomic_write_refuses_symlink_target(self) -> None:
+        from posix_open_safe import atomic_write_bytes
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            victim = base / "victim.txt"
+            victim.write_bytes(b"keep-me")
+            link = base / "signal.json"
+            link.symlink_to(victim)
+            with self.assertRaises(RelayError) as ctx:
+                atomic_write_bytes(link, b"overwrite", mode=0o644)
+            self.assertEqual(ctx.exception.status, 403)
+            self.assertEqual(victim.read_bytes(), b"keep-me")
+
 if __name__ == "__main__":
     unittest.main()

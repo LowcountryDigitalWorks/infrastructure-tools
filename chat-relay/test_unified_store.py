@@ -135,5 +135,38 @@ class UnifiedStoreTests(unittest.TestCase):
             self.assertEqual(s2_db.read_bytes(), before_bytes)
 
 
+
+    def test_compact_and_verify_and_backup_to(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            store = UnifiedRelayStore(
+                base / "store",
+                b"m" * 32,
+                opt_in=UNIFIED_STORE_OPT_IN,
+                clock=lambda: 1700000000.0,
+            )
+            try:
+                store.apply_batch([
+                    ("dm_messages", "msg-1", {"body": "synthetic hello"}),
+                    ("s2_rooms", "ops", {"title": "Ops"}),
+                ])
+                report = store.compact_and_verify()
+                self.assertTrue(report["integrity_ok"])
+                self.assertTrue(report["verified"])
+                self.assertEqual(report["sidecars_present"], [])
+                self.assertEqual(report["seq"], 1)
+
+                backup = base / "backups" / "unified_backup.sqlite"
+                bak_report = store.backup_to(backup)
+                self.assertTrue(bak_report["integrity_ok"])
+                self.assertEqual(bak_report["sidecars_present"], [])
+                self.assertTrue(backup.exists())
+
+                with self.assertRaises(RelayError) as ctx:
+                    store.backup_to(backup)
+                self.assertEqual(ctx.exception.status, 409)
+            finally:
+                store.close()
+
 if __name__ == "__main__":
     unittest.main()
