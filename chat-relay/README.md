@@ -56,19 +56,19 @@ Gate D: non-GitHub IR candidates may carry a separately verifiable immutable art
 
 Related authority: infrastructure-tools #207, #43, #52; business-operations #470, #720. Source merge would not authorize deployment, plugin installation, remote message exposure, new privileged authority or spending. Target incremental cash: $0.
 
-## Module & Operator CLI Map (Release R)
+## Module & Operator CLI Map (Release S)
 
 All modules are Python 3.11+ standard-library only (`$0` incremental spend, zero external dependencies, synthetic/public data only, zero secrets committed, no standing listener started).
 
 - **Core Transport & Rooms:** `relay.py`, `relay_common.py`, `group_relay.py`, `durable_mailbox.py`, `stage2_messenger.py`
 - **Unified Store & Integrity:** `unified_store.py` (opt-in `LDW_UNIFIED_STORE_OPT_IN_V1`, `journal_mode=DELETE`, `synchronous=EXTRA`, composite `(updated_at, record_id)` indexes, `compact_and_verify()`, `backup_to()`, `verify_backup_restore_drill()`, `explain_query_plans()`), `snapshot_witness.py`, `posix_open_safe.py` (`O_NOFOLLOW`, `fsync_directory`, `atomic_write_bytes`, `advisory_file_lock`)
 - **Stage 3/4/5 Coordination:** `stage3_adapters.py`, `stage4_triggers.py` (bounded TTL/LRU persisted digest-only dedupe), `stage5_continuity.py`, `dead_letter.py` (CSPRNG jitter backoff, quarantine summary/prune), `event_signal.py` (payload-free monotonic poke + lock-serialized atomic snapshot)
-- **Adapters & Verifiers (Offline / Source-Only):** `mcp_local.py`, `site_https_adapter.py`, `frontdoor_bearer.py`, `webhook_verify.py` (Standard Webhooks v1 `whsec_` HMAC-SHA256 + Cursor-hosted `Authorization: Bearer` SHA-256 constant-time verifier), `message_board_ui_v0.py`, `web_inbox_v0.py` (RFC 9110 `ETag`/`304`), `audit_export.py`, `relay_observability.py` (bounded symlink-safe rotating JSONL sink)
+- **Adapters & Verifiers (Offline / Source-Only):** `mcp_local.py`, `site_https_adapter.py`, `frontdoor_bearer.py`, `webhook_verify.py` (Standard Webhooks v1 `whsec_` HMAC-SHA256 + Cursor-hosted `Authorization: Bearer` SHA-256 constant-time verifier), `message_board_ui_v0.py`, `web_inbox_v0.py` (RFC 9110 `ETag`/`304`), `audit_export.py`, `relay_observability.py` (bounded symlink-safe rotating JSONL sink), `relay_config.py` (fail-closed `LDW_RELAY_*` loader, zero secrets)
 
 ### Operator CLIs
 
 ```bash
-# Diagnostics (20/20 core modules, POSIX safety, Stage 3 guardrails)
+# Diagnostics (21/21 core modules, config check, POSIX safety, SQLite quick_check, Stage 3 guardrails)
 PYTHONPATH=chat-relay python3 chat-relay/relay_doctor.py --strict
 
 # Synthetic end-to-end pilot & hardening smoke (zero network)
