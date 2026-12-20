@@ -81,10 +81,26 @@ class WebInboxV0Tests(unittest.TestCase):
                         headers={"Authorization": f"Bearer {token}"},
                     )
                     with urllib.request.urlopen(req, timeout=5) as resp:
+                        etag = resp.headers.get("ETag")
+                        self.assertIsNotNone(etag)
+                        self.assertEqual(resp.headers.get("X-Frame-Options"), "DENY")
+                        self.assertEqual(resp.headers.get("Referrer-Policy"), "no-referrer")
+                        self.assertEqual(resp.headers.get("Cross-Origin-Resource-Policy"), "same-origin")
                         data = json.loads(resp.read().decode("utf-8"))
                         self.assertEqual(data["allowance"], "UNKNOWN")
                         self.assertEqual(len(data["rooms"]), 1)
                         self.assertEqual(data["rooms"][0]["room_id"], "ops-room")
+
+                    # Conditional poll with matching ETag returns 304 Not Modified
+                    req_304 = urllib.request.Request(
+                        f"{base}/api/rooms?role=gemini",
+                        headers={"Authorization": f"Bearer {token}", "If-None-Match": etag},
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as err304:
+                        urllib.request.urlopen(req_304, timeout=5)
+                    self.assertEqual(err304.exception.code, 304)
+                    self.assertEqual(err304.exception.headers.get("ETag"), etag)
+                    err304.exception.close()
 
                     req_html = urllib.request.Request(
                         f"{base}/?role=gemini&room_id=ops-room",

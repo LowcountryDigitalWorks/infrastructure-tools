@@ -8,7 +8,7 @@ This directory holds the **disabled-by-default** non-root `systemd --user` servi
 - **Loopback-only (`127.0.0.1`).** Never bind `0.0.0.0` or expose public ports.
 - **Zero secrets in git.** Any master secret or role token must live outside the repo (mode `0600`) or be injected via `EnvironmentFile=` / `LoadCredential=`.
 - **Synthetic / public data only.** No customer or regulated data.
-- **Muse / Vesper excluded from `#207`.**
+- **Muse / Vesper `#207` exclusion lifted (Dec 20, 2026)** — strictly `poll_only` / `wake_authority="NONE"` under `BO#458`.
 
 ## Manual Enable Gate (Eddie Only)
 
