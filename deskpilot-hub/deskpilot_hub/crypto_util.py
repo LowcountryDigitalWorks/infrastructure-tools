@@ -108,35 +108,88 @@ def sha256_hex(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
-def _windows_owner_only_acl(path: Path) -> None:
-    user = os.environ.get("USERNAME") or os.environ.get("USER") or ""
-    if not user:
-        raise PermissionError(f"INSECURE_PERMISSIONS:{path.name}")
-    access = "(OI)(CI)(F)" if path.is_dir() else "(F)"
-    completed = subprocess.run(
-        ["icacls", str(path), "/inheritance:r", "/grant:r", f"{user}:{access}"],
-        check=False,
+_WINDOWS_SET_PRIVATE_ACL = r"""
+$ErrorActionPreference = 'Stop'
+$path = $env:DESKPILOT_ACL_PATH
+$isDir = [IO.Directory]::Exists($path)
+if ($isDir) { $acl = [IO.Directory]::GetAccessControl($path) }
+else { $acl = [IO.File]::GetAccessControl($path) }
+$acl.SetAccessRuleProtection($true, $false)
+$sidType = [System.Security.Principal.SecurityIdentifier]
+foreach ($rule in @($acl.GetAccessRules($true, $true, $sidType))) {
+    [void]$acl.RemoveAccessRule($rule)
+}
+$sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+$inherit = if ($isDir) {
+    [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
+} else {
+    [System.Security.AccessControl.InheritanceFlags]::None
+}
+$rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
+    $sid,
+    [System.Security.AccessControl.FileSystemRights]::FullControl,
+    $inherit,
+    [System.Security.AccessControl.PropagationFlags]::None,
+    [System.Security.AccessControl.AccessControlType]::Allow
+)
+$acl.AddAccessRule($rule)
+if ($isDir) { [IO.Directory]::SetAccessControl($path, $acl) }
+else { [IO.File]::SetAccessControl($path, $acl) }
+"""
+
+_WINDOWS_READ_ACL = r"""
+$ErrorActionPreference = 'Stop'
+$path = $env:DESKPILOT_ACL_PATH
+if ([IO.Directory]::Exists($path)) { $acl = [IO.Directory]::GetAccessControl($path) }
+else { $acl = [IO.File]::GetAccessControl($path) }
+$sidType = [System.Security.Principal.SecurityIdentifier]
+$current = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$acl.AreAccessRulesProtected.ToString()
+$current
+foreach ($rule in $acl.GetAccessRules($true, $true, $sidType)) {
+    "{0};{1}" -f $rule.IdentityReference.Value, $rule.AccessControlType
+}
+"""
+
+
+def _windows_powershell(script: str, path: Path) -> subprocess.CompletedProcess[str]:
+    env = {**os.environ, "DESKPILOT_ACL_PATH": str(path)}
+    return subprocess.run(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+        env=env,
         capture_output=True,
         text=True,
+        check=False,
+        timeout=15,
         shell=False,
     )
+
+
+def _windows_owner_only_acl(path: Path) -> None:
+    completed = _windows_powershell(_WINDOWS_SET_PRIVATE_ACL, path)
     if completed.returncode != 0:
         raise PermissionError(f"INSECURE_PERMISSIONS:{path.name}")
 
 
 def _windows_acl_is_private(path: Path) -> bool:
-    completed = subprocess.run(
-        ["icacls", str(path)],
-        check=False,
-        capture_output=True,
-        text=True,
-        shell=False,
-    )
+    completed = _windows_powershell(_WINDOWS_READ_ACL, path)
     if completed.returncode != 0:
         return False
-    text = completed.stdout.lower()
-    blocked = ("everyone", "builtin\\users", "authenticated users", "builtin\\authenticated users")
-    return not any(token in text for token in blocked)
+    lines = [line.strip() for line in completed.stdout.splitlines() if line.strip()]
+    if len(lines) < 2 or lines[0] != "True":
+        return False
+    current = lines[1]
+    allowed = {current, "S-1-5-18", "S-1-5-32-544"}
+    saw_owner = False
+    for line in lines[2:]:
+        sid, _, kind = line.partition(";")
+        if kind != "Allow":
+            continue
+        if sid not in allowed:
+            return False
+        if sid == current:
+            saw_owner = True
+    return saw_owner
 
 
 def write_private_file(path: Path, data: bytes | str) -> None:
