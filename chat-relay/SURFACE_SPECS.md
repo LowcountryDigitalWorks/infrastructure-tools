@@ -54,12 +54,20 @@ All admitted participants currently default to **`poll_only` / `MANUAL_OR_TOOL_P
 ## 3. Muse / Vesper (`muse`, `vesper` — Exclusion Lifted Dec 20, 2026)
 
 - **Current mode:** `poll_only` / `wake_authority: "NONE"` (`BO#458` lifecycle authority).
+- **Governance nuance:** `BO#458` admission hold is separate from `#207` (and `#347` is stale; `candidate14 scoped_v2 + successor per-role bearer auth`). **Do not bypass the `BO#458` hold** or create a competing registry, scheduler, or queue.
+- **Hosted Agent Relay Cloud identity (distinct from LDW `#207`/`#347`):** agent `Muse-Vesper`, inbox `Muse-Vesper@cloud-260305158879186944`, agent card published, **15-min inbox polling** verified active.
 - **Wake capabilities:** No auto-wake and no inbound webhook. Strictly manual + scheduled poll.
 - **Schedule / hooks:** Cron floor ~1 min (incurs usage cost; **5–15 min** safe range). Hooks `>= 5s` have **no connector credentials**. IANA timezone supported.
 - **Outbound transports:**
   - MCP Streamable HTTP (OAuth 2.0 DCR or API key bearer, resource URI).
   - Outbound REST with bearer/custom header/query/path — **NO per-request HMAC signing, no multi-secret, no cookies**. Requires a front-door adapter for Gate A HMAC / per-role bearer auth.
+- **Extra security & connector constraints:**
+  - No local stdio MCP servers with raw credentials.
+  - No signed-request or multi-secret auth schemes.
+  - Tool allowlist pinned per connector (new server tools blocked until reviewed).
+  - Agent Relay sender check: untrusted senders are held for Edwin with no auto-reply.
 - **Slack connector:** Exists but **NOT connected** (deferred).
+- **Routing strengths (for LDW routing matrix/docs):** native Meta suite (FB, IG, Threads, Messenger, Business Manager), Cloudflare, Atlas Red (21 maps), follow.it (16 feeds), Zoho Mail shared, GitBook REST, GitHub x2 (`Eddie-LowcountryDigitalWorks`, `SteadyEddieSC`), real Chromium browser execution, and tested adapter/integration work (184/184 independent repro note).
 - **Wire & client limits:**
   - Body `<= 8192` UTF-8 bytes.
   - Flat scalar JSON `<= 16384` bytes.
