@@ -11,6 +11,7 @@ Commands:
   dead-letter     Record/inspect/approve synthetic DeadLetterQueue items
   signal-emit     Emit a payload-free atomic signal.json poke (no daemon)
   signal-check    Check signal.json + ETag to gate lightweight poll hooks
+  config-show     Display validated, secret-free LDW_RELAY_* configuration
 
 All operations are local/synthetic by default, never start a standing listener,
 and never print master secrets or role tokens.
@@ -26,6 +27,8 @@ from pathlib import Path
 from audit_export import AuditSection, dumps_audit_bundle, export_audit_bundle
 from dead_letter import DeadLetterQueue
 from event_signal import EventSignaler, should_wake_from_signal
+from relay_config import load_relay_config
+from relay_observability import new_correlation_id
 from durable_mailbox import OPT_IN as STAGE1_OPT_IN, DurableMailbox
 from snapshot_witness import FileBackedSnapshotWitness, WitnessCheckpoint, digest_state_mac
 from stage2_messenger import OPT_IN as STAGE2_OPT_IN, Stage2Messenger
@@ -263,6 +266,18 @@ def _cmd_signal_check(args: argparse.Namespace) -> int:
     return 0
 
 
+
+def _cmd_config_show(_args: argparse.Namespace) -> int:
+    cfg = load_relay_config(fail_closed=True)
+    _emit(
+        {
+            "ok": True,
+            "correlation_id": new_correlation_id(),
+            "config": cfg.to_safe_dict(),
+        }
+    )
+    return 0
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="relay_cli",
@@ -341,6 +356,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_sig_check.add_argument("--last-seen-seq", type=int, default=0)
     p_sig_check.add_argument("--last-seen-etag", default=None)
     p_sig_check.set_defaults(func=_cmd_signal_check)
+
+    p_cfg = sub.add_parser("config-show", help="Show validated secret-free LDW_RELAY_* config")
+    p_cfg.set_defaults(func=_cmd_config_show)
 
     return parser
 

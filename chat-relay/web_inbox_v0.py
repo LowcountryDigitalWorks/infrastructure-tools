@@ -157,11 +157,12 @@ def _extract_bearer(header_value: str | None) -> str | None:
     return token if token else None
 
 
-def make_inbox_handler(messenger: Stage2Messenger):
+def make_inbox_handler(messenger: Stage2Messenger, *, config: Any | None = None):
     """Create a request handler bound to a Stage2Messenger instance."""
+    handler_timeout = 10 if config is None else int(getattr(config, "http_timeout_s", 10))
 
     class _InboxHandler(BaseHTTPRequestHandler):
-        timeout = 10
+        timeout = handler_timeout
 
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             # Silence default stderr logging so tokens/paths never leak into logs.
@@ -360,11 +361,17 @@ class _HardenedLoopbackServer(ThreadingHTTPServer):
 
 
 def create_loopback_server(
-    messenger: Stage2Messenger, *, host: str = "127.0.0.1", port: int = 0
+    messenger: Stage2Messenger,
+    *,
+    host: str = "127.0.0.1",
+    port: int = 0,
+    config: Any | None = None,
 ) -> ThreadingHTTPServer:
     """Create a loopback-only ThreadingHTTPServer without starting it forever."""
     safe_host = assert_loopback_host(host)
-    return _HardenedLoopbackServer((safe_host, port), make_inbox_handler(messenger))
+    return _HardenedLoopbackServer(
+        (safe_host, port), make_inbox_handler(messenger, config=config)
+    )
 
 
 def main(argv: list[str] | None = None) -> int:

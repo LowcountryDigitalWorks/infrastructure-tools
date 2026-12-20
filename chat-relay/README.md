@@ -56,7 +56,7 @@ Gate D: non-GitHub IR candidates may carry a separately verifiable immutable art
 
 Related authority: infrastructure-tools #207, #43, #52; business-operations #470, #720. Source merge would not authorize deployment, plugin installation, remote message exposure, new privileged authority or spending. Target incremental cash: $0.
 
-## Module & Operator CLI Map (Release S)
+## Module & Operator CLI Map (Release T)
 
 All modules are Python 3.11+ standard-library only (`$0` incremental spend, zero external dependencies, synthetic/public data only, zero secrets committed, no standing listener started).
 
@@ -68,7 +68,7 @@ All modules are Python 3.11+ standard-library only (`$0` incremental spend, zero
 ### Operator CLIs
 
 ```bash
-# Diagnostics (21/21 core modules, config check, POSIX safety, SQLite quick_check, Stage 3 guardrails)
+# Diagnostics (22/22 core modules, config check, POSIX safety, SQLite quick_check, Stage 3 guardrails)
 PYTHONPATH=chat-relay python3 chat-relay/relay_doctor.py --strict
 
 # Synthetic end-to-end pilot & hardening smoke (zero network)

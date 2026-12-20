@@ -242,11 +242,13 @@ class EventSignaler:
         *,
         profiles: dict[str, SurfaceSignalProfile] | None = None,
         clock=None,
+        default_poll_floor_s: int | None = None,
     ):
         self._profiles = dict(
             profiles if profiles is not None else DEFAULT_SURFACE_SIGNAL_PROFILES
         )
         self._clock = clock if clock is not None else time.time
+        self._default_poll_floor_s = default_poll_floor_s
         self._lock = RLock()
         # room_id -> {"seq": int, "changed_at": float, "event_type": str}
         self._rooms: dict[str, dict] = {}
@@ -457,3 +459,11 @@ class EventSignaler:
             "wake_authority": "NONE",
             "delivery_status": STATUS_NOTICE,
         }
+
+
+def signal_poll_floor_from_config(config=None) -> int:
+    """Return validated poll floor seconds from RelayConfig (default 300s)."""
+    if config is None:
+        from relay_config import load_relay_config
+        config = load_relay_config(fail_closed=False)
+    return int(config.poll_floor_s)

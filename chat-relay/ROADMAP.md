@@ -239,3 +239,40 @@ Delivery into `IN_MAILBOX` is never promoted to `CHAT_STARTED`, `IR_PASS`, or ta
 3. **Stage 3 real-surface pilot admission:** `gm-dot` (Slack DM `D0CSVRFFMJ4`) + `gemini` poll-only with synthetic/public payloads; Muse-Vesper remains 5-min `poll_only` under `BO#458` admission hold.
 4. **Optional SQLite consolidation decision:** Keep separate legacy DBs or opt into `UnifiedRelayStore` (`LDW_UNIFIED_STORE_OPT_IN_V1`) after read-only parity verification.
 5. **Independent release review & live listener gate:** `systemd --user` template remains disabled by default; Rerun & Tailscale ACL remain deferred.
+
+## Release T (Dec 20, 2026) — Reproducible Manifest Verifier, Real Multi-Process Soak & Operator Runbook
+
+### Status & Upstream Proof Baseline
+- **Prior `main` HEAD:** `eb198974a9c74d212e60f575faf1e7039abdcc65` (28 PRs merged: `#307`, `#353`, `#356`–`#381`).
+- **BEATS proof check on `#207`:** Releases O (`50666930754`), P (`50668926888`), Q (`50670253978`), and R (`50671795994`) are confirmed **terminal `success`** (`#207` comment `7894074729`, `15:34 ET`). No separate Release S (`eb198974`) receipt comment has been posted on `#207` yet; it runs automatically via the `#366` `main` push workflow.
+
+### Deep-Dive Research Findings (Zero External Dependencies, `$0` Spend)
+1. **Deterministic SHA-256 directory manifest & exact membership closure:**
+   - Hashing regular files in sorted POSIX relative path order with `hashlib.file_digest` (Python 3.11+ with chunked fallback) plus `O_NOFOLLOW` produces reproducible manifests that catch accidental or malicious drift (`missing`, `modified`, `unexpected`, `symlinks`) — closing the omitted-entry/extra-file gap documented in `#207` comment `7300903132`.
+2. **Safe tar archive extraction (`PEP 706`):**
+   - Python's `tarfile.extract(..., filter="data")` prevents path traversal, absolute paths, unsafe links, and device entries (referencing `CVE-2007-4559` / `CVE-2026-11940`). `release_manifest.py` layers pre-flight member inspection (no symlinks/hardlinks/devices/FIFOs, bounded file count & byte size) and uses `filter="data"` when supported, with an explicit resolved-root containment check and atomic `0600` writes for pre-PEP-706 Python 3.11.2 environments.
+3. **Real OS subprocess contention testing (`fcntl.flock` & SQLite):**
+   - Because POSIX `fcntl.flock` is scoped per open file description across processes, multi-threaded tests alone cannot prove cross-process mutual exclusion. `test_multiprocess_soak.py` spawns separate OS Python subprocesses synchronized on a shared start instant; it also surfaced a real mid-transaction `verify_integrity()` window when opening `UnifiedRelayStore` outside `advisory_file_lock()`, confirming lock-around-open+commit+close serialization for `DELETE` + `EXTRA` mode.
+
+### Changes Landed in Release T
+- `release_manifest.py` + `test_release_manifest.py`: deterministic `ldw-relay-release-manifest-v1` generator, duplicate-key & traversal-refusing loader, exact-closure verifier, atomic `0600` writer, and safe tar inspector/extractor with CLI (`generate` / `verify`).
+- `test_multiprocess_soak.py`: 4-worker OS subprocess stress tests for `advisory_file_lock()` mutual exclusion, `EventSignaler` + `RotatingJsonlFileSink` concurrent writes, and `UnifiedRelayStore` serialized cross-process commits.
+- `relay_config.py` wiring (100% backward compatible, zero listeners started):
+  - `relay_cli.py`: added read-only `config-show` subcommand emitting `load_relay_config().to_safe_dict()` + `correlation_id`.
+  - `web_inbox_v0.py`: added optional `config=` parameter on `make_inbox_handler()` and `create_loopback_server()` for validated `http_timeout_s`.
+  - `event_signal.py`: added optional `default_poll_floor_s` and `signal_poll_floor_from_config()`.
+- `OPERATOR_RUNBOOK.md`: concise pre-admission checklist covering local/CI preflight, manifest verification, backup/restore drill, Grokbot webhook variant decision, Cloudflare Worker poke option, `BO#458` hold, and rollback rules.
+- `relay_doctor.py` + `README.md`: registered `release_manifest` (**22/22** core modules).
+
+### Verification
+- `env -u PYTHONPATH python3 -W error::ResourceWarning -m unittest discover -s chat-relay -p 'test_*.py' -q` (**302/302 OK**, 0 warnings).
+- `PYTHONPATH=chat-relay python3 chat-relay/relay_doctor.py --strict` (**OK**, `22/22` core modules, `Config: ok=True`).
+- `PYTHONPATH=chat-relay python3 chat-relay/pilot_check.py --surface all` (**PASS**, `8/8` surfaces, Hardening `9/9`).
+- `PYTHONPATH=chat-relay python3 chat-relay/relay_cli.py config-show` (**OK**, secret-free validated JSON).
+
+### Remaining Owner Gates
+1. **Author-excluded review disposition** for Releases Q/R/S/T (`#379`–`#381`, Release T PR) before any production-acceptance claim.
+2. **Grokbot webhook variant confirmation (Eddie):** `whsec_` base64 HMAC-SHA256 vs. Cursor-hosted `Authorization: Bearer` (both offline verifiers ready in `webhook_verify.py`).
+3. **Stage 3 real-surface pilot admission:** `gm-dot` + `gemini` poll-only with synthetic/public payloads; `muse`/`vesper` remains 5-min `poll_only` under `BO#458` admission hold.
+4. **Optional SQLite consolidation decision:** Keep separate legacy DBs or opt into `UnifiedRelayStore` (`LDW_UNIFIED_STORE_OPT_IN_V1`) after parity verification.
+5. **Standing listener gate:** `systemd --user` template stays disabled; Rerun & Tailscale ACL remain deferred.
