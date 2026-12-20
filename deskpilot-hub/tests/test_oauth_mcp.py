@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import os
-import stat
+from fixture_permissions import assert_private_permissions, set_fixture_public_read
 from pathlib import Path
 
 from deskpilot_hub.cli import main
@@ -15,7 +15,7 @@ from conftest import ISSUER, authorize, issue_tokens, pkce_pair, register_client
 def test_healthz_unauthenticated(hub):
     status, _, body = hub["client"].json("GET", "/healthz")
     assert status == 200
-    assert body == {"service": "deskpilot-hub", "status": "ok", "version": "0.2.0"}
+    assert body == {"service": "deskpilot-hub", "status": "ok", "version": "0.2.1.dev1"}
 
 
 def test_protected_resource_and_authorization_server_metadata(hub):
@@ -215,9 +215,9 @@ def test_init_owner_permissions_and_fail_closed_startup(tmp_path: Path):
     rc = main(["init-owner", "--config-dir", str(config_dir), "--issuer", ISSUER, "--passphrase-out", str(passphrase_out)])
     assert rc == 0
     for name in ("owner.json", "signing.key", "hub.json", "targets.json"):
-        mode = (config_dir / name).stat().st_mode
-        assert stat.S_IMODE(mode) == 0o600
-    assert stat.S_IMODE(passphrase_out.stat().st_mode) == 0o600
+        assert_private_permissions(config_dir / name, 0o600)
+    assert_private_permissions(config_dir, 0o700)
+    assert_private_permissions(passphrase_out, 0o600)
     load_config(config_dir)
 
     empty = tmp_path / "empty"
@@ -234,9 +234,14 @@ def test_init_owner_permissions_and_fail_closed_startup(tmp_path: Path):
 
 def test_serve_refuses_world_readable_secrets(owner_env):
     path = owner_env["config_dir"] / "signing.key"
-    os.chmod(path, 0o644)
+    set_fixture_public_read(path, enabled=True)
     try:
-        load_config(owner_env["config_dir"])
-        raise AssertionError("expected insecure permissions refusal")
-    except HubError as exc:
-        assert exc.code == "INSECURE_CONFIG_PERMISSIONS"
+        try:
+            load_config(owner_env["config_dir"])
+            raise AssertionError("expected insecure permissions refusal")
+        except HubError as exc:
+            assert exc.code == "INSECURE_CONFIG_PERMISSIONS"
+    finally:
+        set_fixture_public_read(path, enabled=False)
+    assert_private_permissions(path, 0o600)
+    load_config(owner_env["config_dir"])

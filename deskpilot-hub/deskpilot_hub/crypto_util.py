@@ -112,8 +112,9 @@ def _windows_owner_only_acl(path: Path) -> None:
     user = os.environ.get("USERNAME") or os.environ.get("USER") or ""
     if not user:
         raise PermissionError(f"INSECURE_PERMISSIONS:{path.name}")
+    access = "(OI)(CI)(F)" if path.is_dir() else "(F)"
     completed = subprocess.run(
-        ["icacls", str(path), "/inheritance:r", "/grant:r", f"{user}:(F)"],
+        ["icacls", str(path), "/inheritance:r", "/grant:r", f"{user}:{access}"],
         check=False,
         capture_output=True,
         text=True,

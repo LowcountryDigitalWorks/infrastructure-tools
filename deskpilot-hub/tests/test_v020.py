@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import stat
+from fixture_permissions import assert_private_permissions
 import threading
 import time
 from pathlib import Path
@@ -72,7 +72,7 @@ def test_session_modes_cookies_revoke_and_signout_all(hub):
     cookie_30, headers_30 = _sign_in(hub, mode="30d")
     assert "Max-Age=2592000" in headers_30["set-cookie"]
     stored = json.loads((hub["config_dir"] / "sessions.json").read_text(encoding="utf-8"))
-    assert stat.S_IMODE((hub["config_dir"] / "sessions.json").stat().st_mode) == 0o600
+    assert_private_permissions(hub["config_dir"] / "sessions.json", 0o600)
     record = next(iter(stored["sessions"].values()))
     assert record["mode"] == "30d"
     assert record["created_at"]
@@ -162,7 +162,7 @@ def test_elevated_mode_fail_closed_approve_execute_expire_and_kill_switch(hub, t
         approval_id = payload["approval_id"]
         assert payload["approval_url"].endswith("/approvals#" + approval_id)
         stored = json.loads((hub["config_dir"] / "elevated.json").read_text(encoding="utf-8"))
-        assert stat.S_IMODE((hub["config_dir"] / "elevated.json").stat().st_mode) == 0o600
+        assert_private_permissions(hub["config_dir"] / "elevated.json", 0o600)
         assert stored["leases"] == {}
 
         still_denied = _call(hub, session, "deskpilot_elevated_call", {
@@ -353,7 +353,7 @@ def test_webauthn_register_login_reject_and_delete(hub):
     }, headers={"Cookie": cookie})
     assert status == 200
     stored = json.loads((hub["config_dir"] / "passkeys.json").read_text(encoding="utf-8"))
-    assert stat.S_IMODE((hub["config_dir"] / "passkeys.json").stat().st_mode) == 0o600
+    assert_private_permissions(hub["config_dir"] / "passkeys.json", 0o600)
     cred_key = registered["id"]
     assert cred_key in stored["credentials"]
 

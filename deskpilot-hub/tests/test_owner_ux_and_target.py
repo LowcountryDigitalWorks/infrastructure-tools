@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import os
-import stat
+from fixture_permissions import assert_private_permissions
 import threading
 from http.client import HTTPConnection
 from pathlib import Path
@@ -69,7 +69,7 @@ def test_setup_cookie_one_click_refresh_and_signout_all(hub, tmp_path, capsys):
     assert url.startswith(ISSUER + "/setup/")
     stored = json.loads((hub["config_dir"] / "setup_tokens.json").read_text(encoding="utf-8"))
     assert token not in json.dumps(stored)
-    assert stat.S_IMODE((hub["config_dir"] / "setup_tokens.json").stat().st_mode) == 0o600
+    assert_private_permissions(hub["config_dir"] / "setup_tokens.json", 0o600)
 
     status, _, page = hub["client"].request("GET", "/setup/" + token)
     assert status == 200
@@ -246,8 +246,9 @@ def test_init_target_and_hub_round_trip(hub, tmp_path, capsys):
     out = capsys.readouterr().out
     token = token_file.read_text(encoding="utf-8").strip()
     assert token not in out
-    assert stat.S_IMODE(token_file.stat().st_mode) == 0o600
-    assert stat.S_IMODE(sandbox.stat().st_mode) == 0o700
+    assert_private_permissions(token_file, 0o600)
+    assert_private_permissions(target_dir, 0o700)
+    assert_private_permissions(sandbox, 0o700)
 
     runtime = TargetRuntime(load_token(token_file), sandbox)
     server = TargetHttpServer("127.0.0.1", 0, runtime)

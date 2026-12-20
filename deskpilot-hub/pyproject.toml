@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "deskpilot-hub"
-version = "0.2.0"
+version = "0.2.1.dev1"
 description = "Always-on DeskPilot Remote MCP Hub with OAuth 2.1 and Tailscale target routing"
 readme = "README.md"
 requires-python = ">=3.11"

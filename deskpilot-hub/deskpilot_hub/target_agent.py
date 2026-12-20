@@ -18,7 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import RLock
 
-from deskpilot_hub.crypto_util import require_private_file, write_private_file
+from deskpilot_hub.crypto_util import chmod_private_dir, require_private_file, write_private_file
 from deskpilot_hub.errors import HubError
 from deskpilot_hub.targets import COMMANDER_OPERATIONS
 
@@ -42,12 +42,8 @@ def generate_target_token() -> str:
 
 
 def init_target(config_dir: Path, sandbox_dir: Path, token_out: Path) -> dict[str, str]:
-    config_dir.mkdir(parents=True, exist_ok=True)
-    if os.name != "nt":
-        os.chmod(config_dir, 0o700)
-    sandbox_dir.mkdir(parents=True, exist_ok=True)
-    if os.name != "nt":
-        os.chmod(sandbox_dir, 0o700)
+    chmod_private_dir(config_dir)
+    chmod_private_dir(sandbox_dir)
     token = generate_target_token()
     write_private_file(token_out, token + "\n")
     meta = {
