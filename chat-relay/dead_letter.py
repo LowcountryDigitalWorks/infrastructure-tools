@@ -197,6 +197,69 @@ class DeadLetterQueue:
                 summary[item["state"]] = summary.get(item["state"], 0) + 1
             return summary
 
+    def list_items(
+        self, *, state: str | None = None, limit: int = 50
+    ) -> list[dict]:
+        """Return DLQ items sorted oldest-first for FIFO operator triage."""
+        if type(limit) is not int or not 1 <= limit <= 4096:
+            raise RelayError(400, "INVALID_LIMIT")
+        valid_states = {
+            DLQ_STATE_RETRY_WAIT,
+            DLQ_STATE_DEAD_LETTERED,
+            DLQ_STATE_REPLAY_APPROVED,
+            DLQ_STATE_RESOLVED,
+        }
+        if state is not None and state not in valid_states:
+            raise RelayError(400, "INVALID_DLQ_STATE")
+        with self._lock:
+            rows = [
+                dict(item)
+                for item in self._items.values()
+                if state is None or item["state"] == state
+            ]
+            rows.sort(key=lambda r: (r["updated_at"], r["message_id"]))
+            return rows[:limit]
+
+    def prune_resolved(
+        self, *, max_age_s: float = 0.0, now_ts: float | None = None
+    ) -> dict:
+        """Safely prune ONLY RESOLVED items older than `max_age_s`.
+
+        Never drops RETRY_WAIT, DEAD_LETTERED, or REPLAY_APPROVED items.
+        """
+        if isinstance(max_age_s, bool) or not isinstance(max_age_s, (int, float)) or max_age_s < 0:
+            raise RelayError(400, "INVALID_MAX_AGE")
+        with self._lock:
+            now = float(self._clock()) if now_ts is None else float(now_ts)
+            cutoff = now - float(max_age_s)
+            removed = [
+                mid
+                for mid, item in self._items.items()
+                if item["state"] == DLQ_STATE_RESOLVED and item["updated_at"] <= cutoff
+            ]
+            for mid in removed:
+                del self._items[mid]
+            return {"pruned": len(removed), "remaining": len(self._items)}
+
+    def quarantine_summary(self, *, now_ts: float | None = None) -> dict:
+        """Return bounded utilization and oldest dead-letter age for operators."""
+        with self._lock:
+            now = float(self._clock()) if now_ts is None else float(now_ts)
+            counts = self.counts()
+            dead_ages = [
+                max(0.0, now - item["updated_at"])
+                for item in self._items.values()
+                if item["state"] == DLQ_STATE_DEAD_LETTERED
+            ]
+            total = counts["total"]
+            return {
+                "counts": counts,
+                "max_items": self._max_items,
+                "utilization": round(total / self._max_items, 4) if self._max_items else 0.0,
+                "full": total >= self._max_items,
+                "oldest_dead_letter_age_s": round(max(dead_ages), 3) if dead_ages else None,
+            }
+
     def snapshot(self) -> dict:
         with self._lock:
             return {
