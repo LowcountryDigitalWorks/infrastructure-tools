@@ -323,6 +323,66 @@ class UnifiedRelayStore:
                     self._witness.verify_head(local_cp)
             return {"seq": snap["seq"], "snapshot_mac": mac, "verified": True}
 
+    def _sidecars_present(self, db_path: Path) -> list[str]:
+        found: list[str] = []
+        for suffix in ("-wal", "-shm", "-journal"):
+            sidecar = db_path.with_name(f"{db_path.name}{suffix}")
+            if sidecar.exists() or sidecar.is_symlink():
+                found.append(sidecar.name)
+        return found
+
+    def compact_and_verify(self) -> dict:
+        """Run VACUUM, check PRAGMA integrity_check, sidecars, HMAC seal & witness."""
+        with self._lock:
+            before_bytes = self._db_path.stat().st_size if self._db_path.exists() else 0
+            self._conn.execute("VACUUM;")
+            row = self._conn.execute("PRAGMA integrity_check;").fetchone()
+            integrity_ok = row is not None and row[0] == "ok"
+            if not integrity_ok:
+                raise DurableRefused("DURABLE_TAMPER", f"integrity_check failed: {row}")
+            sidecars = self._sidecars_present(self._db_path)
+            if sidecars:
+                raise DurableRefused("DURABLE_SIDECAR_LEFTOVER", ",".join(sidecars))
+            after_bytes = self._db_path.stat().st_size if self._db_path.exists() else 0
+            verified = self.verify_integrity()
+            return {
+                "before_bytes": before_bytes,
+                "after_bytes": after_bytes,
+                "reclaimed_bytes": max(0, before_bytes - after_bytes),
+                "integrity_ok": integrity_ok,
+                "sidecars_present": sidecars,
+                "seq": verified["seq"],
+                "verified": verified["verified"],
+            }
+
+    def backup_to(self, dest_path: Path) -> dict:
+        """Create a compacted single-file snapshot via SQLite VACUUM INTO ?."""
+        if not isinstance(dest_path, Path):
+            raise RelayError(400, "INVALID_BACKUP_PATH")
+        if dest_path.exists() or dest_path.is_symlink():
+            raise RelayError(409, "BACKUP_TARGET_EXISTS")
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        with self._lock:
+            self.verify_integrity()
+            self._conn.execute("VACUUM INTO ?;", (str(dest_path),))
+        if os.name == "posix":
+            os.chmod(dest_path, 0o600)
+        ro_conn = _read_sqlite_readonly(dest_path)
+        try:
+            row = ro_conn.execute("PRAGMA integrity_check;").fetchone()
+            integrity_ok = row is not None and row[0] == "ok"
+        finally:
+            ro_conn.close()
+        if not integrity_ok:
+            raise DurableRefused("DURABLE_TAMPER", "backup integrity_check failed")
+        sidecars = self._sidecars_present(dest_path)
+        return {
+            "dest_path": str(dest_path),
+            "bytes": dest_path.stat().st_size,
+            "integrity_ok": integrity_ok,
+            "sidecars_present": sidecars,
+        }
+
 
 def _read_sqlite_readonly(path: Path) -> sqlite3.Connection:
     safe_path = quote(str(path.resolve()), safe="/:")

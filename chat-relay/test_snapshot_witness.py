@@ -141,5 +141,17 @@ class SnapshotWitnessTests(unittest.TestCase):
             WitnessCheckpoint(epoch=0, seq=0, state_mac_digest="not-hex", wall_high_ms=0)
 
 
+
+    @unittest.skipUnless(os.name == "posix", "POSIX symlink test")
+    def test_file_backed_witness_refuses_symlink_on_load(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            victim = base / "victim.json"
+            victim.write_text("{}", encoding="ascii")
+            link = base / "witness.json"
+            link.symlink_to(victim)
+            with self.assertRaises(WitnessHoldError):
+                FileBackedSnapshotWitness(link)
+
 if __name__ == "__main__":
     unittest.main()

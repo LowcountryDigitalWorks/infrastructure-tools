@@ -26,15 +26,14 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
-import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from threading import RLock
 
 from durable_mailbox import STATUS_NOTICE
+from posix_open_safe import atomic_write_bytes
 from relay import RelayError, role_name
 
 _ROOM_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
@@ -416,30 +415,19 @@ class EventSignaler:
             }
 
     def write_signal_snapshot(self, path: str | Path, *, room_id: str | None = None) -> dict:
-        """Atomically write signal.json via same-directory temp file + os.replace()."""
+        """Atomically write signal.json with symlink/TOCTOU resistance and dir fsync."""
         target = Path(path)
-        target.parent.mkdir(parents=True, exist_ok=True)
         snap = self.snapshot(room_id=room_id)
         encoded = (
             json.dumps(snap, sort_keys=True, separators=(",", ":"), ensure_ascii=True) + "\n"
         ).encode("ascii")
-
-        fd, tmp_name = tempfile.mkstemp(
-            prefix=".signal.", suffix=".tmp", dir=str(target.parent)
+        atomic_write_bytes(
+            target,
+            encoded,
+            mode=0o644,
+            refuse_symlink=True,
+            fsync_dir_after=True,
         )
-        try:
-            with os.fdopen(fd, "wb") as handle:
-                handle.write(encoded)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.chmod(tmp_name, 0o644)
-            os.replace(tmp_name, target)
-        except Exception:
-            try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
-            raise
         return snap
 
     @staticmethod

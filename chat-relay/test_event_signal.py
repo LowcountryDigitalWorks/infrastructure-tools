@@ -157,5 +157,24 @@ class EventSignalTests(unittest.TestCase):
             self.assertTrue(should_wake_from_signal(7, written2, "room-z"))
 
 
+
+    @unittest.skipUnless(__import__("os").name == "posix", "POSIX symlink test")
+    def test_write_signal_snapshot_refuses_symlink(self) -> None:
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            victim = base / "victim.json"
+            victim.write_text("original", encoding="ascii")
+            link = base / "signal.json"
+            link.symlink_to(victim)
+            signaler = EventSignaler(clock=lambda: 1700000000.0)
+            signaler.emit("muse", room_id="ops", seq=1)
+            with self.assertRaises(RelayError) as ctx:
+                signaler.write_signal_snapshot(link)
+            self.assertEqual(ctx.exception.status, 403)
+            self.assertEqual(victim.read_text(encoding="ascii"), "original")
+
 if __name__ == "__main__":
     unittest.main()
