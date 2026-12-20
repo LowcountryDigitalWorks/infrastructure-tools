@@ -6,7 +6,7 @@ any standing listener:
 - POSIX `O_NOFOLLOW` / `open_safe_dir` availability.
 - Import integrity of all core `chat-relay` stdlib modules.
 - Stage 3 registry guardrails (all admitted participants `poll_only` /
-  `wake_authority == "NONE"`, `muse`/`vesper` excluded).
+  `wake_authority == "NONE"`, including lifted `muse`/`vesper` and `codex`).
 - Optional `--store-dir` read-only inventory (permissions, symlinks, SQLite
   files and journal/WAL/SHM sidecars).
 
@@ -111,8 +111,7 @@ def check_registry() -> dict[str, Any]:
             non_poll_only.append(pid)
         if binding.wake_authority != "NONE":
             wake_enabled.append(pid)
-    excluded_ok = {"muse", "vesper"}.issubset(EXCLUDED_PRINCIPALS)
-    ok = excluded_ok and not non_poll_only and not wake_enabled
+    ok = not non_poll_only and not wake_enabled
     return {
         "ok": ok,
         "participant_count": len(reg),

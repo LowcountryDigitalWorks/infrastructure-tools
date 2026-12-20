@@ -5,7 +5,7 @@ chat-relay/STAGE3_ADAPTER_CONTRACT.md:
 - Distinct immutable principal IDs vs. display aliases.
 - Explicit adapter_mode (poll_only vs. event_wake) and wake_authority.
 - All current surfaces default to MANUAL_OR_TOOL_POLL_REQUIRED / wake_authority="NONE".
-- Muse and Vesper are explicitly excluded from #207 / PR #307.
+- Muse and Vesper #207 exclusion lifted by Eddie (2026-12-20); admitted strictly as poll-only / wake_authority="NONE".
 - Deterministic envelope & wake-request validation: sender/target allowlists,
   idempotency/attempt ID ledger, duplicate suppression, conflict hold,
   recursive-wake suppression (self-echo, quoted/edited text, wake markers).
@@ -35,7 +35,7 @@ _STAGE3_LEDGER_DOMAIN = "LDW/chat-relay/stage3/v0/ledger"
 
 ADAPTER_MODES = frozenset({"poll_only", "event_wake"})
 WAKE_AUTHORITIES = frozenset({"NONE", "ADMITTED"})
-EXCLUDED_PRINCIPALS = frozenset({"muse", "vesper"})
+EXCLUDED_PRINCIPALS: frozenset[str] = frozenset()
 
 WAKE_MARKERS = ("[wake]", "@wake", "/wake", "wake:")
 
@@ -119,7 +119,7 @@ def default_participant_registry() -> dict[str, PrincipalBinding]:
             wake_authority="NONE",
             delivery_status=STATUS_NOTICE,
             excluded=False,
-            surface_note="Optional sanitized Slack bridge (D0CSVRFFMJ4); not canonical storage.",
+            surface_note="Poll-only; Slack DM (D0CSVRFFMJ4), PR-only GH subs, hourly America/New_York cron; see SURFACE_SPECS.md.",
         ),
         PrincipalBinding(
             principal_id="grokbot",
@@ -128,7 +128,7 @@ def default_participant_registry() -> dict[str, PrincipalBinding]:
             wake_authority="NONE",
             delivery_status=STATUS_NOTICE,
             excluded=False,
-            surface_note="Separate coordinator lane; no live wake qualified.",
+            surface_note="Poll-only; webhook wake (whsec_ HMAC vs Cursor Bearer) unconfirmed for live admission; see SURFACE_SPECS.md.",
         ),
         PrincipalBinding(
             principal_id="gemini",
@@ -158,13 +158,22 @@ def default_participant_registry() -> dict[str, PrincipalBinding]:
             surface_note="Optional deferred bridge; not LDW canonical storage.",
         ),
         PrincipalBinding(
+            principal_id="codex",
+            display_alias="Codex",
+            adapter_mode="poll_only",
+            wake_authority="NONE",
+            delivery_status=STATUS_NOTICE,
+            excluded=False,
+            surface_note="Poll-only; GH CI does not wake Codex; checkout not a queue; API/OIDC not $0-qualified; see SURFACE_SPECS.md.",
+        ),
+        PrincipalBinding(
             principal_id="muse",
             display_alias="Muse",
             adapter_mode="poll_only",
             wake_authority="NONE",
             delivery_status=STATUS_NOTICE,
-            excluded=True,
-            surface_note="Explicitly excluded from #207 / PR #307.",
+            excluded=False,
+            surface_note="#207 exclusion lifted by Eddie (2026-12-20); poll-only under BO#458; needs front-door adapter for Gate A HMAC.",
         ),
         PrincipalBinding(
             principal_id="vesper",
@@ -172,8 +181,8 @@ def default_participant_registry() -> dict[str, PrincipalBinding]:
             adapter_mode="poll_only",
             wake_authority="NONE",
             delivery_status=STATUS_NOTICE,
-            excluded=True,
-            surface_note="Explicitly excluded from #207 / PR #307.",
+            excluded=False,
+            surface_note="#207 exclusion lifted by Eddie (2026-12-20); poll-only under BO#458; needs front-door adapter for Gate A HMAC.",
         ),
     )
     return {entry.principal_id: entry for entry in entries}

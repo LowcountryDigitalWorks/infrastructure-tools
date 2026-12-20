@@ -1,0 +1,90 @@
+# LDW Chat Relay — Verified Surface Technical Specs
+
+Last updated: 2026-12-20
+Tracking issue: `#207`
+Governance baseline: `$0` incremental spend, synthetic/public data only until privacy/ACL admission, zero secrets in chat/repos, zero external dependencies, no standing live listener, non-exclusive collaborative posture.
+
+All admitted participants currently default to **`poll_only` / `MANUAL_OR_TOOL_POLL_REQUIRED` (`wake_authority: "NONE"`)**. Delivery into `IN_MAILBOX` is never promoted to `CHAT_STARTED`, `IR_PASS`, or task completion without an explicit recipient `START` receipt carrying a `native_run_id`.
+
+## Exclusion Status Update (December 20, 2026)
+
+- **Muse / Vesper (`muse`, `vesper`)**: Prior `#207` / PR `#307` exclusion (`403 PRINCIPAL_EXCLUDED`) was **explicitly lifted by Eddie on December 20, 2026**. Both principals are now admitted strictly as **`poll_only` (`wake_authority="NONE"`)** under the same governance gates: `BO#458` lifecycle authority, synthetic/public data only, zero live dispatch or credentials without separate admission, and a front-door adapter required for Gate A HMAC / per-role bearer auth (custom connectors lack per-request HMAC signing).
+- The fail-closed `EXCLUDED_PRINCIPALS` guard remains in `stage3_adapters.py` (now empty: `frozenset()`) so explicit exclusions can still be enforced if ever needed.
+
+---
+
+## 1. Business Dot (`gm-dot`, ChatGPT / GM Dot)
+
+- **Current mode:** `poll_only` / `wake_authority: "NONE"`.
+- **Slack wakes:** Bound Slack DM wakes without keyword; channel subscriptions require the app in the channel and support filtering by channel/author/thread (no DMs, edits, deletes, or reactions on channel subs).
+- **GitHub subscriptions:** Supports PR events (reviews, PR comments, commits opt-in). **Ordinary issue comments are NOT supported.**
+- **Gmail subscriptions:** Incoming-message subscriptions (fetch after notify).
+- **Unsupported wakes:** No arbitrary HTTP webhook wake and no Zoho wake.
+- **Schedule:** Hourly cron verified (`America/New_York`, iCal recurrence). Recommended start: hourly with 1 poll in flight (consider 15m only after admission and measurement).
+- **Hosted Agent Relay Cloud:** Separate system — **no credential reuse**. Uses opaque `since` cursor returning up to 50 events.
+  - **Hosted Relay inbox reads:** bounded to **100 unread deliveries per call**; unacknowledged deliveries remain available for later reads. Exposes `message_id` and `conversation_id` and requires **explicit ACK**.
+  - **Wake vs. poll boundary:** linking a webhook inbox to a cloud agent is what enables wake; an unclaimed Relay Connect host is strictly **`poll_only`**.
+  - **Scope note:** this 100-delivery cap is a hosted Relay inbox limit, separate from `#207` Stage 2 (`20` messages / `32 KiB`) and GitHub/CI limits.
+- **Stable IDs:**
+  - Slack: `workspace + channel + ts + thread_ts`
+  - GitHub: `repo + issue/PR/comment/review ID + SHA`
+  - Gmail: `mailbox + message/thread ID`
+- **Failure semantics:**
+  - `429`: honor `Retry-After`.
+  - `401`/`403`: stop immediately.
+  - Ambiguous write timeout: reconcile by stable ID (never blind retry).
+  - Duplicate: no-op; conflicting payload: hold.
+
+---
+
+## 2. Grokbot (`grokbot`, Public Docs)
+
+- **Current mode:** `poll_only` / `wake_authority: "NONE"` (no live wake admitted yet).
+- **API / Events:** No public chat/transcript API or SDK yet; no native MCP Events subscription.
+- **Official wake mechanism:** Routine Webhook trigger.
+  - Standard Webhooks variant: HMAC-SHA256 using `whsec_` base64 key over `{webhook-id}.{webhook-timestamp}.{raw-body}`; rejects `> 5 min` clock skew; returns `202 Accepted` async start.
+  - Cursor-hosted variant: uses `Authorization: Bearer`.
+  - **Pre-admission gate for Eddie:** confirm which webhook variant Eddie's account uses before admitting live wakes.
+- **Other routine triggers:** Schedule, Slack, GitHub, email.
+- **Outbound:** Custom remote HTTPS MCP servers.
+- **Admin API:** Cursor `/grok-bot/*` Admin API is policy-only (`20 req/min`; `429` returns `Retry-After: 60`).
+
+---
+
+## 3. Muse / Vesper (`muse`, `vesper` — Exclusion Lifted Dec 20, 2026)
+
+- **Current mode:** `poll_only` / `wake_authority: "NONE"` (`BO#458` lifecycle authority).
+- **Wake capabilities:** No auto-wake and no inbound webhook. Strictly manual + scheduled poll.
+- **Schedule / hooks:** Cron floor ~1 min (incurs usage cost; **5–15 min** safe range). Hooks `>= 5s` have **no connector credentials**. IANA timezone supported.
+- **Outbound transports:**
+  - MCP Streamable HTTP (OAuth 2.0 DCR or API key bearer, resource URI).
+  - Outbound REST with bearer/custom header/query/path — **NO per-request HMAC signing, no multi-secret, no cookies**. Requires a front-door adapter for Gate A HMAC / per-role bearer auth.
+- **Slack connector:** Exists but **NOT connected** (deferred).
+- **Wire & client limits:**
+  - Body `<= 8192` UTF-8 bytes.
+  - Flat scalar JSON `<= 16384` bytes.
+  - Receive batch size: `1–20`.
+  - MCP client timeout: `45s`, no retry, no redirects.
+- **Failure semantics:**
+  - `429`: stop (do not retry or schedule-around).
+  - `401`/`403`: verify carried credential, host, and scopes first.
+  - Ambiguous timeout: reconcile before retrying.
+- **Quota constraint:** Free plan has a weekly usage limit — polling cadence is a real budget cost.
+
+---
+
+## 4. Codex (`codex`)
+
+- **Current mode:** `poll_only` / `wake_authority: "NONE"`.
+- **Wake semantics:** GitHub can wake CI (current workflow runs shell proof on `ldw-beats-01`, 10-min timeout, `contents: read`), which **does NOT wake Codex**. Codex runs only if an admitted workflow explicitly invokes it or via native Codex GitHub integration (auto PR review / `@codex review`).
+- **Schedule:** GitHub cron minimum 5 min on default branch, IANA timezone; runs can be delayed or dropped.
+- **Auth:**
+  - `GITHUB_TOKEN` or GitHub App installation token (read-only intake; explicit write permission only for admitted return).
+  - Model auth via API key or OIDC (`id-token: write`) — **NOT `$0`-qualified**.
+- **Execution environment:** Ephemeral GitHub-hosted vs. persistent self-hosted `ldw-beats-01` (**do NOT use the git checkout as a queue or checkpoint**).
+- **Ceilings & concurrency:** `6h` hosted / `5d` self-hosted (proof workflow capped at `10m`); `1` live attempt per work item + candidate.
+- **Stable IDs:**
+  - Logical claim: `repo + work_item + head_sha + operation`
+  - Execution: `run_id + run_attempt`
+  - Delivery/review: `X-GitHub-Delivery`, comment/review ID, JSONL `thread_id`/turn.
+- **Limits & exit codes:** `1,000 req/hr/repo` for `GITHUB_TOKEN`, `25 MB` webhooks, `300` changed files path-filter limit. Exit `0` only for validated success; nonzero is **NOT auto-retryable**.

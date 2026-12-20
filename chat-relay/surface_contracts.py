@@ -14,7 +14,7 @@ Each surface contract checks:
 4. Recursive-wake suppression.
 5. `UNKNOWN_TIMEOUT` hold blocking blind retries.
 6. Cancellation request vs. confirmed termination distinction.
-7. Explicit Muse/Vesper exclusion.
+7. Unregistered principal rejection (Muse/Vesper exclusion lifted 2026-12-20; admitted poll-only).
 """
 from __future__ import annotations
 
@@ -32,7 +32,7 @@ from stage3_adapters import (
     default_participant_registry,
 )
 
-ADMITTED_DRY_RUN_SURFACES = ("gm-dot", "grokbot", "gemini", "officepc", "raft-cindy")
+ADMITTED_DRY_RUN_SURFACES = ("gm-dot", "grokbot", "gemini", "officepc", "raft-cindy", "codex", "muse", "vesper")
 
 
 @dataclass(frozen=True)
@@ -72,6 +72,24 @@ DEFAULT_SURFACE_SPECS: dict[str, SurfaceContractSpec] = {
         principal_id="raft-cindy",
         channel_ref="raft:free-deferred-bridge",
         attribution_kind="external_deferred_non_canonical",
+        live_wake_proven=False,
+    ),
+    "codex": SurfaceContractSpec(
+        principal_id="codex",
+        channel_ref="github:actions-and-codex-poll",
+        attribution_kind="ci_workflow_non_wake",
+        live_wake_proven=False,
+    ),
+    "muse": SurfaceContractSpec(
+        principal_id="muse",
+        channel_ref="mcp:streamable-http-frontdoor",
+        attribution_kind="lifted_poll_only_bo458",
+        live_wake_proven=False,
+    ),
+    "vesper": SurfaceContractSpec(
+        principal_id="vesper",
+        channel_ref="mcp:streamable-http-frontdoor",
+        attribution_kind="lifted_poll_only_bo458",
         live_wake_proven=False,
     ),
 }
@@ -163,12 +181,12 @@ def run_surface_dry_run_contract(principal_id: str) -> dict:
                 harness.get_entry(mid_cancel)["state"] == STATE_TERMINATED
             )
 
-            # 6) Muse/Vesper excluded
+            # 6) Unregistered principal rejected fail-closed
             try:
-                harness.submit_envelope(token, {**env, "message_id": "00000000-0000-4000-8003-000000000001", "attempt_id": f"attempt-muse-{idx}", "target": "muse"})
-                checks["muse_excluded"] = False
+                harness.submit_envelope(token, {**env, "message_id": "00000000-0000-4000-8003-000000000001", "attempt_id": f"attempt-unknown-{idx}", "target": "unregistered-bot"})
+                checks["unknown_principal_rejected"] = False
             except RelayError:
-                checks["muse_excluded"] = True
+                checks["unknown_principal_rejected"] = True
         finally:
             messenger.close()
 
