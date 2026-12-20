@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import unittest
 
 from relay_common import RelayError
 from webhook_verify import (
     parse_whsec_key,
     sign_standard_webhook,
+    verify_bearer_webhook,
     verify_standard_webhook,
 )
 
@@ -136,6 +138,76 @@ class WebhookVerifyTests(unittest.TestCase):
         r2 = verify_standard_webhook(headers=hdrs, raw_body=self.body, secret=self.secret, now=1700000000, dedupe_check=check)
         self.assertFalse(r1["duplicate"])
         self.assertTrue(r2["duplicate"])
+
+    def test_bearer_webhook_valid_rotated_and_dedupe(self) -> None:
+        old_tok = "old-synthetic-bearer-token"
+        new_tok = "new-synthetic-bearer-token"
+        old_dig = hashlib.sha256(old_tok.encode("utf-8")).hexdigest()
+        new_dig = hashlib.sha256(new_tok.encode("utf-8")).hexdigest()
+        seen: set[str] = set()
+
+        def check(eid: str) -> bool:
+            if eid in seen:
+                return True
+            seen.add(eid)
+            return False
+
+        hdrs = {"Authorization": f"Bearer {new_tok}", "X-Event-Id": "evt_1"}
+        r1 = verify_bearer_webhook(
+            headers=hdrs,
+            raw_body=self.body,
+            expected_token_sha256s=[old_dig, new_dig],
+            dedupe_check=check,
+        )
+        self.assertTrue(r1["verified"])
+        self.assertEqual(r1["scheme"], "bearer_sha256")
+        self.assertEqual(r1["checked_digests"], 2)
+        self.assertEqual(r1["wake_authority"], "NONE")
+        self.assertFalse(r1["duplicate"])
+
+        r2 = verify_bearer_webhook(
+            headers=hdrs,
+            raw_body=self.body,
+            expected_token_sha256s=[old_dig, new_dig],
+            dedupe_check=check,
+        )
+        self.assertTrue(r2["duplicate"])
+
+    def test_bearer_webhook_rejects_bad_auth_oversize_and_invalid_config(self) -> None:
+        valid_tok = "synthetic-bearer-ok"
+        valid_dig = hashlib.sha256(valid_tok.encode("utf-8")).hexdigest()
+        for hdrs in (
+            {},
+            {"Authorization": "Basic abc"},
+            {"Authorization": "Bearer "},
+            {"Authorization": "Bearer wrong-token"},
+        ):
+            with self.assertRaises(RelayError) as ctx:
+                verify_bearer_webhook(
+                    headers=hdrs,
+                    raw_body=self.body,
+                    expected_token_sha256s=[valid_dig],
+                )
+            self.assertEqual(ctx.exception.status, 401)
+            self.assertNotIn(valid_tok, str(ctx.exception))
+
+        with self.assertRaises(RelayError) as ctx:
+            verify_bearer_webhook(
+                headers={"Authorization": f"Bearer {valid_tok}"},
+                raw_body=b"x" * 64,
+                expected_token_sha256s=[valid_dig],
+                max_body_bytes=32,
+            )
+        self.assertEqual(ctx.exception.status, 413)
+
+        for bad_digests in ([], ["not-hex"]):
+            with self.assertRaises(RelayError) as ctx:
+                verify_bearer_webhook(
+                    headers={"Authorization": f"Bearer {valid_tok}"},
+                    raw_body=self.body,
+                    expected_token_sha256s=bad_digests,
+                )
+            self.assertEqual(ctx.exception.status, 400)
 
 
 if __name__ == "__main__":

@@ -84,7 +84,6 @@ def run_stage5_pilot_smoke() -> dict[str, Any]:
     return {"ok": all(checks.values()), "checks": checks}
 
 
-
 def run_signal_and_frontdoor_smoke() -> dict[str, Any]:
     checks: dict[str, bool] = {}
 
@@ -123,16 +122,15 @@ def run_signal_and_frontdoor_smoke() -> dict[str, Any]:
     return {"ok": all(checks.values()), "checks": checks}
 
 
-
 def run_hardening_smoke() -> dict[str, Any]:
-    """Synthetic offline smoke check for Release P/Q hardening primitives."""
+    """Synthetic offline smoke check for Release P/Q/R hardening primitives."""
     import base64
     import tempfile
     from pathlib import Path
     from audit_export import AuditSection, export_audit_bundle_file, verify_audit_bundle_file
     from posix_open_safe import advisory_file_lock
     from unified_store import UNIFIED_STORE_OPT_IN, UnifiedRelayStore, verify_backup_restore_drill
-    from webhook_verify import sign_standard_webhook, verify_standard_webhook
+    from webhook_verify import sign_standard_webhook, verify_bearer_webhook, verify_standard_webhook
 
     checks: dict[str, bool] = {}
 
@@ -216,6 +214,34 @@ def run_hardening_smoke() -> dict[str, Any]:
             verified = verify_audit_bundle_file(bundle_path)
             checks["audit_bundle_roundtrip"] = verified["bundle_id"] == "pilot-hardening-check"
 
+            # 3b. Cursor-hosted Bearer webhook verifier (rotated digest + wrong token 401)
+            import hashlib as _hashlib
+            old_b_dig = _hashlib.sha256(b"old-pilot-token").hexdigest()
+            new_b_dig = _hashlib.sha256(b"new-pilot-token").hexdigest()
+            br = verify_bearer_webhook(
+                headers={"Authorization": "Bearer new-pilot-token", "X-Event-Id": "evt_pilot"},
+                raw_body=body,
+                expected_token_sha256s=[old_b_dig, new_b_dig],
+            )
+            checks["bearer_webhook_valid_rotated"] = br["verified"] is True and br["wake_authority"] == "NONE"
+            try:
+                verify_bearer_webhook(
+                    headers={"Authorization": "Bearer bad-pilot-token"},
+                    raw_body=body,
+                    expected_token_sha256s=[new_b_dig],
+                )
+                checks["bearer_webhook_rejects_wrong"] = False
+            except RelayError as exc:
+                checks["bearer_webhook_rejects_wrong"] = exc.status == 401
+
+            # 3c. UnifiedRelayStore composite index EXPLAIN QUERY PLAN check
+            plans = store.explain_query_plans()
+            checks["unified_store_index_plan_ok"] = bool(plans) and all(
+                any("USING INDEX" in step for step in steps)
+                and not any("TEMP B-TREE FOR ORDER BY" in step for step in steps)
+                for steps in plans.values()
+            )
+
             # 4. Isolated SQLite backup + restore drill
             backup_path = root / "backup.sqlite"
             store.backup_to(backup_path)
@@ -229,6 +255,7 @@ def run_hardening_smoke() -> dict[str, Any]:
         checks["backup_restore_drill"] = drill["ok"] is True
 
     return {"ok": all(checks.values()), "checks": checks}
+
 
 def run_pilot_check(surface: str = "pilot") -> dict[str, Any]:
     if surface == "pilot":
