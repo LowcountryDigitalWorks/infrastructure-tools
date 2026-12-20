@@ -96,9 +96,9 @@ class OAuthServer:
     def _save_json(self, name: str, data: dict) -> None:
         write_private_file(self.config.path(name), json.dumps(data, indent=2, sort_keys=True) + "\n")
 
-    def protected_resource_metadata(self) -> dict:
+    def protected_resource_metadata(self, *, mcp_resource: bool = False) -> dict:
         return {
-            "resource": self.config.resource,
+            "resource": self.config.mcp_resource if mcp_resource else self.config.resource,
             "authorization_servers": [self.config.issuer],
             "bearer_methods_supported": ["header"],
             "scopes_supported": ["mcp"],
@@ -123,7 +123,7 @@ class OAuthServer:
 
     def www_authenticate(self) -> str:
         metadata = self.config.issuer + "/.well-known/oauth-protected-resource"
-        return f'Bearer resource_metadata="{metadata}"'
+        return f'Bearer resource_metadata="{metadata}", scope="mcp"'
 
     def register_client(self, body: dict) -> dict:
         redirect_uris = body.get("redirect_uris")
@@ -221,11 +221,16 @@ class OAuthServer:
         if _now() < self._locked_until:
             raise HubError("OWNER_LOGIN_LOCKED", status=429)
 
-    def complete_authorization(self, form: dict[str, str]) -> str:
+    def complete_authorization(self, form: dict[str, str], *, session_ok: bool = False) -> str:
         self._check_login_lock()
-        request = self.authorize_form({key: [value] for key, value in form.items() if key != "passphrase"})
+        request = self.authorize_form({
+            key: [value] for key, value in form.items()
+            if key not in {"passphrase", "remember", "approve", "username"}
+        })
         passphrase = form.get("passphrase", "")
-        if not verify_passphrase(passphrase, self.config.owner):
+        approved = session_ok and form.get("approve") == "1"
+        owner = json.loads(self.config.path("owner.json").read_text(encoding="utf-8"))
+        if not approved and not verify_passphrase(passphrase, owner):
             with self._lock:
                 self._login_failures += 1
                 if self._login_failures >= MAX_LOGIN_FAILURES:

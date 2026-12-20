@@ -1,7 +1,8 @@
-"""deskpilot-hub CLI: init-owner and serve."""
+"""deskpilot-hub CLI: owner setup, hub serve, and Linux target agent."""
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
 import os
 import sys
@@ -26,6 +27,8 @@ from deskpilot_hub.crypto_util import (
 )
 from deskpilot_hub.errors import HubError
 from deskpilot_hub.http_server import serve
+from deskpilot_hub.owner_auth import mint_setup_link, set_passphrase_from_cli
+from deskpilot_hub.target_agent import init_target, serve_target
 
 STARTER_TARGETS = {
     "targets": [
@@ -83,6 +86,14 @@ def init_owner(config_dir: Path, issuer: str, passphrase_out: Path | None) -> di
     }
 
 
+def _read_passphrase(passphrase_file: str | None) -> str:
+    if passphrase_file:
+        return Path(passphrase_file).expanduser().read_text(encoding="utf-8").strip()
+    if sys.stdin.isatty():
+        return getpass.getpass("New owner passphrase: ")
+    return sys.stdin.read().strip()
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="deskpilot-hub", description="DeskPilot Remote MCP Hub")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -96,6 +107,25 @@ def build_parser() -> argparse.ArgumentParser:
     serve_cmd.add_argument("--config-dir", default=os.environ.get("DESKPILOT_HUB_CONFIG_DIR"))
     serve_cmd.add_argument("--host", default=os.environ.get("DESKPILOT_HUB_HOST", DEFAULT_HOST))
     serve_cmd.add_argument("--port", type=int, default=int(os.environ.get("DESKPILOT_HUB_PORT", DEFAULT_PORT)))
+
+    mint_cmd = sub.add_parser("mint-setup-link", help="print a one-time owner passphrase setup URL")
+    mint_cmd.add_argument("--config-dir", required=True)
+    mint_cmd.add_argument("--ttl-minutes", type=int, default=60)
+
+    set_cmd = sub.add_parser("set-passphrase", help="set the owner passphrase from stdin or a file")
+    set_cmd.add_argument("--config-dir", required=True)
+    set_cmd.add_argument("--passphrase-file")
+
+    init_target_cmd = sub.add_parser("init-target", help="create a local Linux target token and sandbox")
+    init_target_cmd.add_argument("--config-dir", required=True)
+    init_target_cmd.add_argument("--sandbox-dir", required=True)
+    init_target_cmd.add_argument("--token-out", required=True)
+
+    target_serve = sub.add_parser("target-serve", help="serve the loopback Linux target agent")
+    target_serve.add_argument("--host", default="127.0.0.1")
+    target_serve.add_argument("--port", type=int, default=8741)
+    target_serve.add_argument("--token-file", required=True)
+    target_serve.add_argument("--sandbox-dir", required=True)
     return parser
 
 
@@ -123,10 +153,37 @@ def main(argv: list[str] | None = None) -> int:
             config = load_config(args.config_dir, host=args.host, port=args.port)
             serve(config)
             return 0
+        if args.command == "mint-setup-link":
+            print(mint_setup_link(Path(args.config_dir).expanduser(), args.ttl_minutes))
+            return 0
+        if args.command == "set-passphrase":
+            passphrase = _read_passphrase(args.passphrase_file)
+            set_passphrase_from_cli(Path(args.config_dir).expanduser(), passphrase)
+            print(json.dumps({"state": "PASSPHRASE_UPDATED"}, sort_keys=True))
+            return 0
+        if args.command == "init-target":
+            result = init_target(
+                Path(args.config_dir).expanduser(),
+                Path(args.sandbox_dir).expanduser(),
+                Path(args.token_out).expanduser(),
+            )
+            print(json.dumps({"state": "TARGET_INITIALIZED", **result}, sort_keys=True))
+            return 0
+        if args.command == "target-serve":
+            serve_target(
+                args.host,
+                args.port,
+                Path(args.token_file).expanduser(),
+                Path(args.sandbox_dir).expanduser(),
+            )
+            return 0
         parser.error("unknown command")
         return 2
     except HubError as exc:
         print(json.dumps({"error": exc.code, "message": exc.message}, sort_keys=True), file=sys.stderr)
+        return 1
+    except ValueError as exc:
+        print(json.dumps({"error": str(exc)}, sort_keys=True), file=sys.stderr)
         return 1
 
 

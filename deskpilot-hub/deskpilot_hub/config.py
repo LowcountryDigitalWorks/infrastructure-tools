@@ -17,6 +17,9 @@ TARGETS_FILE = "targets.json"
 CLIENTS_FILE = "clients.json"
 REFRESH_FILE = "refresh_tokens.json"
 AUDIT_FILE = "audit.jsonl"
+SESSIONS_FILE = "sessions.json"
+SETUP_TOKENS_FILE = "setup_tokens.json"
+LEGACY_PASSPHRASE_FILE = "owner.passphrase"
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8787
@@ -41,6 +44,10 @@ class HubConfig:
 
     def path(self, name: str) -> Path:
         return self.config_dir / name
+
+    @property
+    def cookie_secure(self) -> bool:
+        return self.issuer.startswith("https://")
 
 
 def _read_json(path: Path) -> dict:

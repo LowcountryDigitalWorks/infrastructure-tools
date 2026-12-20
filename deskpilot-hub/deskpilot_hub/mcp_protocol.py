@@ -14,11 +14,32 @@ from deskpilot_hub.targets import COMMANDER_OPERATIONS, TargetRegistry, dispatch
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26")
 MAX_FRAME = 65536
 
+READ_ONLY_ANNOTATIONS = {
+    "readOnlyHint": True,
+    "destructiveHint": False,
+    "idempotentHint": True,
+    "openWorldHint": False,
+}
+MUTATING_ANNOTATIONS = {
+    "readOnlyHint": False,
+    "destructiveHint": False,
+    "openWorldHint": False,
+}
+READ_ONLY_TOOLS = frozenset({
+    "deskpilot_list_targets",
+    "deskpilot_target_health",
+    "deskpilot_hosts_list",
+    "deskpilot_process_read",
+    "deskpilot_fs_read",
+    "deskpilot_run_fixed_canary",
+})
+
 HUB_TOOLS = (
     {
         "name": "deskpilot_list_targets",
         "description": "List configured DeskPilot targets and live Tailscale reachability.",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+        "annotations": READ_ONLY_ANNOTATIONS,
     },
     {
         "name": "deskpilot_target_health",
@@ -29,13 +50,14 @@ HUB_TOOLS = (
             "required": ["target"],
             "additionalProperties": False,
         },
+        "annotations": READ_ONLY_ANNOTATIONS,
     },
     {
         "name": "deskpilot_call",
         "description": (
             "Dispatch a closed Commander/DeskPilot operation to a named target. "
             "Allowed operations: hosts_list, session_open, session_close, fs_read, "
-            "fs_write, run_fixed_canary, process_read."
+            "fs_write, run_fixed_canary, process_read. File operations use rel_path."
         ),
         "inputSchema": {
             "type": "object",
@@ -47,23 +69,35 @@ HUB_TOOLS = (
             "required": ["target", "operation"],
             "additionalProperties": False,
         },
+        "annotations": MUTATING_ANNOTATIONS,
     },
 )
 
 
 def _proxy_tool(operation: str) -> dict[str, Any]:
+    name = f"deskpilot_{operation}"
+    properties: dict[str, Any] = {
+        "target": {"type": "string"},
+        "arguments": {"type": "object"},
+    }
+    if operation in {"fs_read", "fs_write"}:
+        properties["arguments"] = {
+            "type": "object",
+            "properties": {
+                "rel_path": {"type": "string"},
+                "value": {"type": "string"},
+            },
+        }
     return {
-        "name": f"deskpilot_{operation}",
+        "name": name,
         "description": f"Proxy Commander operation {operation} to a named target over Tailscale.",
         "inputSchema": {
             "type": "object",
-            "properties": {
-                "target": {"type": "string"},
-                "arguments": {"type": "object"},
-            },
+            "properties": properties,
             "required": ["target"],
             "additionalProperties": False,
         },
+        "annotations": READ_ONLY_ANNOTATIONS if name in READ_ONLY_TOOLS else MUTATING_ANNOTATIONS,
     }
 
 
@@ -121,7 +155,7 @@ class McpDispatcher:
             return result, new_session, 200
         session = self.sessions.get(session_id)
         if session is None:
-            return {"jsonrpc": "2.0", "id": message.get("id"), "error": {"code": -32000, "message": "SESSION_REQUIRED"}}, session_id, 400
+            return {"jsonrpc": "2.0", "id": message.get("id"), "error": {"code": -32000, "message": "SESSION_REQUIRED"}}, session_id, 404
         if method == "notifications/initialized":
             self.sessions.mark_initialized(session_id or "")
             return None, session_id, 202

@@ -29,7 +29,12 @@ class HubClient:
             conn.request(method, path, body=body, headers=headers or {})
             response = conn.getresponse()
             raw = response.read()
-            return response.status, {key.lower(): value for key, value in response.getheaders()}, raw
+            headers_out = {key.lower(): value for key, value in response.getheaders()}
+            cookies = response.headers.get_all("Set-Cookie") if hasattr(response.headers, "get_all") else None
+            if cookies:
+                headers_out["set-cookie"] = cookies[0]
+                headers_out["set-cookie-all"] = "\n".join(cookies)
+            return response.status, headers_out, raw
         finally:
             conn.close()
 

@@ -23,12 +23,18 @@ def test_protected_resource_and_authorization_server_metadata(hub):
     assert status == 200
     assert body["resource"] == ISSUER
     assert body["authorization_servers"] == [ISSUER]
+    status, _, mcp_body = hub["client"].json("GET", "/.well-known/oauth-protected-resource/mcp")
+    assert status == 200
+    assert mcp_body["resource"] == ISSUER + "/mcp"
     status, _, as_body = hub["client"].json("GET", "/.well-known/oauth-authorization-server")
     assert status == 200
     assert as_body["issuer"] == ISSUER
     assert as_body["code_challenge_methods_supported"] == ["S256"]
     assert as_body["registration_endpoint"].endswith("/oauth/register")
     assert as_body["authorization_response_iss_parameter_supported"] is True
+    status, _, oidc = hub["client"].json("GET", "/.well-known/openid-configuration")
+    assert status == 200
+    assert oidc["issuer"] == ISSUER
 
 
 def test_unauthenticated_mcp_returns_www_authenticate(hub):
@@ -37,6 +43,8 @@ def test_unauthenticated_mcp_returns_www_authenticate(hub):
     assert body["error"] == "unauthorized"
     challenge = headers["www-authenticate"]
     assert 'resource_metadata="' + ISSUER + '/.well-known/oauth-protected-resource"' in challenge
+    assert 'scope="mcp"' in challenge
+    assert headers["access-control-allow-origin"] == "*"
 
 
 def test_dynamic_client_registration_rejects_invalid_redirect(hub):

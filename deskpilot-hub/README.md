@@ -15,13 +15,17 @@ passphrases stay in local config, never in Git.
 
 | Path | Auth | Purpose |
 | --- | --- | --- |
+| `GET /` | none | Owner landing page with MCP URL and enabled target status |
 | `GET /healthz` | none | Liveness JSON only |
 | `POST/GET/DELETE /mcp` | OAuth bearer | MCP Streamable HTTP |
 | `GET /.well-known/oauth-protected-resource` | none | RFC 9728 |
+| `GET /.well-known/oauth-protected-resource/mcp` | none | RFC 9728 resource `<issuer>/mcp` |
 | `GET /.well-known/oauth-authorization-server` | none | RFC 8414 |
 | `POST /oauth/register` | none | RFC 7591 DCR |
-| `GET/POST /oauth/authorize` | owner passphrase | consent + PKCE S256 |
+| `GET/POST /oauth/authorize` | owner passphrase or remembered session | consent + PKCE S256 |
 | `POST /oauth/token` | client + PKCE / refresh | access + rotating refresh |
+| `GET/POST /setup/<token>` | one-time setup token | set owner passphrase |
+| `GET /account` | owner session or passphrase | change passphrase / sign out |
 
 Default bind is `127.0.0.1:8787`. Public HTTPS is expected to terminate on the
 already-live Cloudflare Tunnel and forward to that loopback port.
@@ -44,7 +48,8 @@ Remote targets must expose:
 The hub sends `Authorization: Bearer <target token>` from `auth_token_env` or
 `auth_token_file`. Offline, disabled, or unauthorized targets return structured
 errors. Identity fields (`grant`, `operator`, `host`, `shell`, `command`,
-`path`, tokens) in tool arguments are refused.
+`path`, tokens) in tool arguments are refused. Built-in Linux file tools use
+`rel_path` inside the target sandbox.
 
 ## Local development
 
@@ -53,6 +58,9 @@ python3 -m venv .venv
 .venv/bin/pip install -e '.[dev]'
 .venv/bin/deskpilot-hub init-owner --config-dir ./config --issuer https://deskpilot.lowcountrydigitalworks.com --passphrase-out ./config/owner.passphrase
 .venv/bin/deskpilot-hub serve --config-dir ./config --host 127.0.0.1 --port 8787
+.venv/bin/deskpilot-hub mint-setup-link --config-dir ./config --ttl-minutes 60
+.venv/bin/deskpilot-hub init-target --config-dir ./target --sandbox-dir ./target/sandbox --token-out ./target/token
+.venv/bin/deskpilot-hub target-serve --host 127.0.0.1 --port 8741 --token-file ./target/token --sandbox-dir ./target/sandbox
 .venv/bin/python -m pytest -q
 ```
 

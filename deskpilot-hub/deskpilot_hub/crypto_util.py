@@ -16,6 +16,7 @@ SCRYPT_P = 1
 SCRYPT_DKLEN = 32
 SIGNING_KEY_BYTES = 32
 PASSPHRASE_BYTES = 32
+MIN_PASSPHRASE_CHARS = 12
 
 
 def b64url_encode(data: bytes) -> str:
@@ -36,7 +37,7 @@ def generate_signing_key() -> bytes:
 
 
 def hash_passphrase(passphrase: str, salt: bytes | None = None) -> dict[str, str | int]:
-    if not isinstance(passphrase, str) or len(passphrase) < 16:
+    if not isinstance(passphrase, str) or len(passphrase) < MIN_PASSPHRASE_CHARS:
         raise ValueError("PASSPHRASE_TOO_SHORT")
     salt = salt if salt is not None else secrets.token_bytes(16)
     digest = hashlib.scrypt(
