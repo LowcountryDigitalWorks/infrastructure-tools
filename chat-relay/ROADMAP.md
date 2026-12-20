@@ -114,3 +114,26 @@ Delivery into `IN_MAILBOX` is never promoted to `CHAT_STARTED`, `IR_PASS`, or ta
 3. **Optional `$0` Cloudflare Worker / Durable Object poke layer:** Evaluated as future off-host transport for payload-free `signal.json` / ETag pokes if cross-network triggers are admitted later.
 4. **Optional SQLite consolidation decision:** Keep separate `journal.sqlite` + `stage2_messenger.sqlite` or opt into `UnifiedRelayStore` (`LDW_UNIFIED_STORE_OPT_IN_V1`) after read-only parity verification (`#207` comment `7884330329`).
 5. **Independent release review & live listener gate:** Source merges and BEATS CI proofs do not authorize enabling the disabled `systemd --user` template or standing listener; Rerun & Tailscale ACL remain deferred.
+
+
+## Release O — Persisted Dedupe Cache, Rotating JSONL Sink, DLQ Triage & Store CLI (2026-12-20)
+
+### Deep-Dive Research Findings & Trade-Offs
+- **Idempotency key TTL & bounded storage:** Keeping idempotency records forever grows memory/disk unbounded, while pruning too early opens replay windows (`sqliteforum.com`, `nageshdhope.me`). Persisting **digest-only** SHA-256 event fingerprints (`stage4-dedupe-v1`) via `atomic_write_bytes(..., mode=0o600)` preserves `409 EVENT_ID_CONFLICT` protection across restarts with zero message bodies on disk, paired with explicit `event_ttl_s` expiry pruning and `max_events` bounded eviction.
+- **Poison-message quarantine & safe replay:** Dead-letter queues replace immediate silent loss with delayed silent loss unless operators can inspect oldest items and reclaim resolved slots (`dlthub.com`, `kestra.io`). Added FIFO `list_items()`, `quarantine_summary()` (utilization + oldest dead-letter age), and `prune_resolved()` that strictly refuses to drop `RETRY_WAIT`, `DEAD_LETTERED`, or `REPLAY_APPROVED` items.
+- **Bounded, symlink-safe rotating JSONL logs:** Stdlib `RotatingFileHandler` alone does not enforce `O_NOFOLLOW` or `0600` fd-based permissions (`docs.python.org`). `RotatingJsonlFileSink` combines `open_safe_dir()`, `O_NOFOLLOW | O_APPEND | O_CLOEXEC`, `os.fchmod(fd, 0o600)`, `os.fsync(fd)`, parent-dir `fsync`, and size-capped rollover (`backup_count` bounded 1–20).
+- **Operator compaction & backup CLI:** Exposed Release N's `compact_and_verify()` and `backup_to()` (`VACUUM INTO ?`) directly through `unified_store_cli.py` with `correlation_id` tracking on every JSON response.
+
+### Changes Landed in Release O
+- **`chat-relay/stage4_triggers.py`:** Added optional `event_ttl_s`, `max_events`, `prune_expired_events()`, `save_dedupe_state()`, and `load_dedupe_state()` (digest-only, `0600`, atomic write, symlink refusal).
+- **`chat-relay/relay_observability.py`:** Added bounded, symlink-safe `RotatingJsonlFileSink` (`O_NOFOLLOW | O_APPEND | O_CLOEXEC`, `0600`, `fsync`, bounded rotation).
+- **`chat-relay/dead_letter.py`:** Added `list_items()`, `prune_resolved()` (never prunes active/dead-lettered items), and `quarantine_summary()`.
+- **`chat-relay/unified_store_cli.py`:** Added `compact` and `backup --dest <path>` subcommands plus `correlation_id` in structured JSON output.
+- **Tests:** Added regression tests in `test_relay_observability.py`, `test_dead_letter.py`, `test_stage4_triggers.py`, and `test_unified_store_cli.py`.
+
+### Next Concrete Owner Gates (Post-Release O)
+1. **Grokbot webhook variant confirmation (Eddie):** Confirm `whsec_` base64 HMAC-SHA256 vs. Cursor-hosted `Authorization: Bearer` before admitting live wakes.
+2. **Stage 3 real-surface pilot admission:** First real pilot candidate remains `gm-dot` (Slack DM `D0CSVRFFMJ4`) + `gemini` poll-only with synthetic/public payloads only; Muse-Vesper stays at 5-min `poll_only` under `BO#458` admission hold.
+3. **Optional `$0` Cloudflare Worker / Durable Object poke layer:** Evaluated as future off-host transport for payload-free `signal.json` / ETag pokes if cross-network triggers are admitted later.
+4. **Optional SQLite consolidation decision:** Keep separate `journal.sqlite` + `stage2_messenger.sqlite` or opt into `UnifiedRelayStore` (`LDW_UNIFIED_STORE_OPT_IN_V1`) after read-only parity verification (`#207` comment `7884330329`).
+5. **Independent release review & live listener gate:** Source merges and BEATS CI proofs do not authorize enabling the disabled `systemd --user` template or standing listener; Rerun & Tailscale ACL remain deferred.
