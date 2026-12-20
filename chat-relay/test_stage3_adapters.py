@@ -96,15 +96,12 @@ class Stage3AdapterHarnessTests(unittest.TestCase):
 
     def test_default_registry_poll_only_and_exclusions(self) -> None:
         reg = default_participant_registry()
-        for pid in ("gm-dot", "grokbot", "gemini", "officepc", "raft-cindy"):
+        for pid in ("gm-dot", "grokbot", "gemini", "officepc", "raft-cindy", "codex", "muse", "vesper"):
             binding = reg[pid]
             self.assertEqual(binding.adapter_mode, "poll_only")
             self.assertEqual(binding.wake_authority, "NONE")
             self.assertEqual(binding.delivery_status, STATUS_NOTICE)
             self.assertFalse(binding.excluded)
-        for excluded in ("muse", "vesper"):
-            self.assertTrue(reg[excluded].excluded)
-            self.assertEqual(reg[excluded].wake_authority, "NONE")
 
     def test_alias_cannot_grant_identity_or_wake(self) -> None:
         with self.assertRaises(RelayError) as ctx:
@@ -130,14 +127,16 @@ class Stage3AdapterHarnessTests(unittest.TestCase):
             )
         self.assertEqual(ctx2.exception.code, "POLL_ONLY_CANNOT_ADMIT_WAKE")
 
-    def test_muse_and_vesper_excluded(self) -> None:
-        for blocked in ("muse", "vesper"):
-            with self.assertRaises(RelayError) as ctx_sender:
-                self._submit(sender=blocked, token="irrelevant")
-            self.assertEqual(ctx_sender.exception.code, "PRINCIPAL_EXCLUDED")
-            with self.assertRaises(RelayError) as ctx_target:
-                self._submit(target=blocked)
-            self.assertEqual(ctx_target.exception.code, "PRINCIPAL_EXCLUDED")
+    def test_muse_and_vesper_admitted_poll_only_and_unknown_rejected(self) -> None:
+        reg = default_participant_registry()
+        for lifted in ("muse", "vesper", "codex"):
+            self.assertFalse(reg[lifted].excluded)
+            self.assertEqual(reg[lifted].adapter_mode, "poll_only")
+            self.assertEqual(reg[lifted].wake_authority, "NONE")
+        with self.assertRaises(RelayError):
+            self._submit(sender="unregistered-bot", token="irrelevant")
+        with self.assertRaises(RelayError):
+            self._submit(target="unregistered-bot")
 
     def test_denied_sender_and_bad_token(self) -> None:
         restricted = Stage3AdapterHarness(

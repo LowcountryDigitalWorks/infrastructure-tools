@@ -79,10 +79,9 @@ class EndToEndRelayFlowTests(unittest.TestCase):
             self.assertEqual(occs[0]["dst_adjustment"], "SPRING_FORWARD_SHIFTED")
             self.assertEqual(occs[0]["delivery_status"], STATUS_NOTICE)
 
-            # Verify Muse/Vesper excluded at Stage 4
-            with self.assertRaises(RelayError) as ctx_s4_excl:
-                triggers.claim_owner("muse-job", "muse")
-            self.assertEqual(ctx_s4_excl.exception.code, "PRINCIPAL_EXCLUDED")
+            # Verify unregistered principal refused at Stage 4 (Muse/Vesper lifted Dec 20, 2026)
+            with self.assertRaises(RelayError):
+                triggers.claim_owner("unk-job", "unregistered-bot")
 
             s4_snap = triggers.snapshot()
             s4_mac = triggers.seal_snapshot(s4_snap)
@@ -119,20 +118,19 @@ class EndToEndRelayFlowTests(unittest.TestCase):
             self.assertEqual(submitted["wake_decision"], "SUPPRESSED_NO_WAKE_AUTHORITY")
             self.assertEqual(submitted["poll_notice"], STATUS_NOTICE)
 
-            # Verify Muse/Vesper excluded at Stage 3
-            with self.assertRaises(RelayError) as ctx_s3_excl:
+            # Verify unregistered principal refused at Stage 3 (Muse/Vesper lifted Dec 20, 2026)
+            with self.assertRaises(RelayError):
                 adapters.submit_envelope(
                     messenger.token_for_role("gm-dot"),
                     {
                         "message_id": str(uuid4()),
-                        "attempt_id": "att-e2e-vesper",
+                        "attempt_id": "att-e2e-unknown",
                         "room_id": "ops-e2e",
                         "sender": "gm-dot",
-                        "target": "vesper",
+                        "target": "unregistered-bot",
                         "body": "should fail",
                     },
                 )
-            self.assertEqual(ctx_s3_excl.exception.code, "PRINCIPAL_EXCLUDED")
 
             # Restart Stage 2 store and verify unread cursor survives restart
             messenger.close()
@@ -196,9 +194,9 @@ class EndToEndRelayFlowTests(unittest.TestCase):
             self.assertEqual(handed["continuity_state"], CONTINUITY_HANDED_OFF)
             self.assertEqual(handed["active_writer"], "officepc")
 
-            # Verify Muse/Vesper excluded at Stage 5
+            # Verify unregistered principal refused at Stage 5 (Muse/Vesper lifted Dec 20, 2026)
             with self.assertRaises(RelayError):
-                continuity.open_task("task-e2e-muse", "cand-1", "scope-1", "muse")
+                continuity.open_task("task-e2e-unk", "cand-1", "scope-1", "unregistered-bot")
 
             # Single terminal result recorded; old writer refused
             done = continuity.record_terminal_result("task-e2e-1", "officepc", "res-e2e-ok")

@@ -47,11 +47,12 @@ class Stage4TriggerTests(unittest.TestCase):
         self.assertEqual(ctx.exception.status, 409)
         self.assertEqual(ctx.exception.code, "TRIGGER_OWNER_CONFLICT")
 
-        # Excluded principals refused
-        for excluded in ("muse", "vesper"):
-            with self.assertRaises(RelayError) as ctx_excl:
-                self._coord.claim_owner("other-job", excluded)
-            self.assertEqual(ctx_excl.exception.code, "PRINCIPAL_EXCLUDED")
+        # Lifted principals admitted as poll-only; unregistered refused
+        for lifted in ("muse", "vesper", "codex"):
+            rec = self._coord.claim_owner(f"lifted-{lifted}-job", lifted)
+            self.assertTrue(rec["active"])
+        with self.assertRaises(RelayError):
+            self._coord.claim_owner("other-job", "unregistered-bot")
 
         # Release allows handoff to a new single owner
         self._coord.release_owner("daily-digest", "gm-dot", reason="handoff")
@@ -152,18 +153,18 @@ class Stage4TriggerTests(unittest.TestCase):
         self.assertEqual(ctx_type.exception.code, "INGRESS_EVENT_DENIED")
 
         # Excluded principal
-        with self.assertRaises(RelayError) as ctx_excl:
+        with self.assertRaises(RelayError) as ctx_unk:
             coord.ingest_event(
                 {
                     "event_id": "evt-3",
                     "event_type": "webhook",
-                    "sender": "muse",
+                    "sender": "unregistered-bot",
                     "target": "gemini",
                     "responsibility_id": "ops-inbox",
                     "body": "hello",
                 }
             )
-        self.assertEqual(ctx_excl.exception.code, "PRINCIPAL_EXCLUDED")
+        self.assertEqual(ctx_unk.exception.status, 403)
 
         # Valid event + duplicate + conflict
         ev = {

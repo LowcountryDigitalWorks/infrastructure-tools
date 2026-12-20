@@ -35,13 +35,12 @@ class PolicyEngineTests(unittest.TestCase):
         )
         eng = PolicyEngine(rule, master_secret=b"synthetic-policy-secret-00001")
 
-        with self.assertRaises(RelayError) as ctx_m:
-            eng.evaluate(principal_id="muse", room_id="ops-room", payload_bytes=4)
-        self.assertEqual(ctx_m.exception.code, "PRINCIPAL_EXCLUDED")
-
-        with self.assertRaises(RelayError) as ctx_v:
-            eng.grant_capabilities("vesper", {"continuity:write"})
-        self.assertEqual(ctx_v.exception.code, "PRINCIPAL_EXCLUDED")
+        # Muse/Vesper exclusion lifted Dec 20, 2026; allowlist still enforces per-rule admission.
+        self.assertEqual(
+            eng.evaluate(principal_id="muse", room_id="ops-room", payload_bytes=4)["decision"],
+            DECISION_DENY,
+        )
+        eng.grant_capabilities("vesper", {"continuity:write"})
 
         self.assertEqual(
             eng.evaluate(principal_id="grokbot", room_id="ops-room", payload_bytes=4)["decision"],

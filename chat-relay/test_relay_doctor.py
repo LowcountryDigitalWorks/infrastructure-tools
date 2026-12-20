@@ -23,8 +23,8 @@ class RelayDoctorTests(unittest.TestCase):
         self.assertTrue(report["imports"]["ok"])
         self.assertEqual(report["imports"]["loaded_count"], len(relay_doctor.CORE_MODULES))
         self.assertTrue(report["registry"]["ok"])
-        self.assertIn("muse", report["registry"]["excluded_principals"])
-        self.assertIn("vesper", report["registry"]["excluded_principals"])
+        self.assertEqual(report["registry"]["excluded_principals"], [])
+        self.assertEqual(report["registry"]["participant_count"], 8)
 
     def test_store_dir_inspection_warns_on_sidecar_and_open_perms(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
