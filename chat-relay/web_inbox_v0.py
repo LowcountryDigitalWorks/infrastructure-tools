@@ -76,13 +76,15 @@ def render_inbox_html(
         title = str(room.get("title", rid))
         unread = int(room.get("unread_count", 0))
         kind = str(room.get("room_kind", "UNKNOWN"))
+        selected_cls = " class='room active'" if selected_room == rid else " class='room'"
+        unread_cls = "badge badge-unread" if unread > 0 else "badge"
         room_items.append(
-            f"<li><strong>{html.escape(title, quote=True)}</strong> "
-            f"(<code>{html.escape(rid, quote=True)}</code>, "
-            f"{html.escape(kind, quote=True)}) "
-            f"&mdash; unread: {unread}</li>"
+            f"<li{selected_cls}><div><strong>{html.escape(title, quote=True)}</strong> "
+            f"<span class='muted'><code>{html.escape(rid, quote=True)}</code> &middot; "
+            f"{html.escape(kind, quote=True)}</span></div>"
+            f"<span class='{unread_cls}'>unread: {unread}</span></li>"
         )
-    rooms_html = "\n".join(room_items) if room_items else "<li>No rooms</li>"
+    rooms_html = "\n".join(room_items) if room_items else "<li class='room muted'>No rooms</li>"
 
     rows_html = ""
     if selected_room is not None:
@@ -94,33 +96,51 @@ def render_inbox_html(
             status = html.escape(str(row.get("delivery_status", STATUS_NOTICE)), quote=True)
             row_items.append(
                 f"<tr><td><code>{mid}</code></td><td>{sender}</td>"
-                f"<td>{preview}</td><td>{status}</td></tr>"
+                f"<td>{preview}</td><td><span class='badge'>{status}</span></td></tr>"
             )
-        body_rows = "\n".join(row_items) or "<tr><td colspan='4'>No messages</td></tr>"
+        body_rows = "\n".join(row_items) or "<tr><td colspan='4' class='muted'>No messages</td></tr>"
         rows_html = (
             f"<h2>Room: {html.escape(selected_room, quote=True)}</h2>"
-            "<table><thead><tr><th>Message ID</th><th>Sender</th>"
+            "<div class='table-wrap'><table><thead><tr><th>Message ID</th><th>Sender</th>"
             "<th>Preview</th><th>Status</th></tr></thead>"
-            f"<tbody>{body_rows}</tbody></table>"
+            f"<tbody>{body_rows}</tbody></table></div>"
         )
 
     return (
         "<!doctype html>"
         "<html lang='en'><head><meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
         "<title>LDW Relay Local Inbox (v0)</title>"
         "<style>"
-        "body{font-family:system-ui,sans-serif;max-width:960px;margin:24px auto;padding:0 16px;color:#111}"
-        "table{border-collapse:collapse;width:100%;margin-top:12px}"
-        "th,td{border:1px solid #ccc;padding:6px 8px;text-align:left;font-size:14px}"
-        ".meta{color:#444;font-size:13px}"
+        ":root{color-scheme:light dark;--bg:#faf9f9;--card:#fff;--fg:#111;--muted:#555;--line:#ddd;--badge:#eef2f6;--accent:#e8f1fb}"
+        "@media (prefers-color-scheme:dark){:root{--bg:#111;--card:#1b1b1b;--fg:#eee;--muted:#aaa;--line:#333;--badge:#262c34;--accent:#1e2b3a}}"
+        "*{box-sizing:border-box}"
+        "body{font-family:system-ui,-apple-system,sans-serif;max-width:960px;margin:24px auto;padding:0 16px;background:var(--bg);color:var(--fg);line-height:1.45}"
+        "h1{font-size:22px;margin:0 0 8px}h2{font-size:17px;margin:24px 0 10px}"
+        ".meta{color:var(--muted);font-size:13px;margin:0 0 16px}"
+        ".pill-row{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 16px}"
+        ".badge{display:inline-block;padding:2px 8px;border-radius:999px;background:var(--badge);font-size:12px;color:var(--fg)}"
+        ".badge-unread{background:var(--accent);font-weight:600}"
+        ".rooms{list-style:none;padding:0;margin:0;display:flex;flex-direction:column;gap:8px}"
+        ".room{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px 12px;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}"
+        ".room.active{background:var(--accent)}"
+        ".muted{color:var(--muted);font-size:13px}"
+        ".table-wrap{overflow-x:auto;background:var(--card);border:1px solid var(--line);border-radius:10px}"
+        "table{border-collapse:collapse;width:100%;font-size:13px}"
+        "th,td{border-bottom:1px solid var(--line);padding:8px 10px;text-align:left;vertical-align:top}"
+        "tr:last-child td{border-bottom:none}"
         "</style></head><body>"
         "<h1>LDW Relay Local Inbox (v0 &mdash; Poll-Only)</h1>"
-        f"<p class='meta'>Role: <strong>{esc_role}</strong> | "
-        f"Presence: <strong>{esc_presence}</strong> | "
-        "Allowance: <strong>UNKNOWN</strong> | "
-        f"Delivery note: {esc_notice}</p>"
+        "<div class='pill-row'>"
+        f"<span class='badge'>Role: {esc_role}</span>"
+        f"<span class='badge'>Presence: {esc_presence}</span>"
+        "<span class='badge'>Allowance: UNKNOWN</span>"
+        "<span class='badge'>wake_authority: NONE</span>"
+        f"<span class='badge'>Rooms: {len(rooms)}</span>"
+        "</div>"
+        f"<p class='meta'>Delivery note: {esc_notice}</p>"
         "<h2>Rooms</h2>"
-        f"<ul>{rooms_html}</ul>"
+        f"<ul class='rooms'>{rooms_html}</ul>"
         f"{rows_html}"
         "</body></html>"
     )
