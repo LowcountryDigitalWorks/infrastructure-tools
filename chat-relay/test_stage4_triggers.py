@@ -221,3 +221,49 @@ class Stage4TriggerTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestStage4DedupeReleaseO(unittest.TestCase):
+    def test_dedupe_persistence_and_ttl_pruning(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        from relay import RelayError
+
+        now = [1000.0]
+        c1 = Stage4TriggerCoordinator(clock=lambda: now[0], event_ttl_s=60.0, max_events=5)
+        evt = {
+            "event_id": "evt-persist-1",
+            "event_type": "webhook",
+            "sender": "gm-dot",
+            "target": "gemini",
+            "responsibility_id": "resp-o",
+            "body": "synthetic event body",
+        }
+        r1 = c1.ingest_event(evt)
+        self.assertFalse(r1["duplicate"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "dedupe.json"
+            saved = c1.save_dedupe_state(state_path)
+            self.assertEqual(saved["saved"], 1)
+            raw = state_path.read_text(encoding="ascii")
+            self.assertNotIn("synthetic event body", raw)
+            parsed = json.loads(raw)
+            self.assertEqual(parsed["schema"], "stage4-dedupe-v1")
+
+            c2 = Stage4TriggerCoordinator(clock=lambda: now[0], event_ttl_s=60.0, max_events=5)
+            loaded = c2.load_dedupe_state(state_path)
+            self.assertEqual(loaded["loaded"], 1)
+            r2 = c2.ingest_event(evt)
+            self.assertTrue(r2["duplicate"])
+
+            tampered = dict(evt, body="different body")
+            with self.assertRaises(RelayError) as ctx:
+                c2.ingest_event(tampered)
+            self.assertEqual(ctx.exception.status, 409)
+
+            now[0] = 1070.0
+            pruned = c2.prune_expired_events()
+            self.assertEqual(pruned["pruned"], 1)
+            self.assertEqual(pruned["remaining"], 0)

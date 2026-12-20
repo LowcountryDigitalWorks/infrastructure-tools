@@ -20,6 +20,7 @@ import re
 import secrets
 import time
 from collections import deque
+from pathlib import Path
 from threading import RLock
 from typing import Any, Callable
 
@@ -201,3 +202,103 @@ class JsonlEventSink:
     def clear(self) -> None:
         with self._lock:
             self._buf.clear()
+
+
+class RotatingJsonlFileSink:
+    """Bounded, symlink-safe rotating JSONL file sink (zero external deps).
+
+    Uses POSIX `O_NOFOLLOW | O_CLOEXEC` anchored via `open_safe_dir()` when
+    available, enforces `0600` permissions via `os.fchmod()`, and rotates
+    `path` -> `path.1` -> ... -> `path.<backup_count>` before exceeding
+    `max_bytes`.
+    """
+
+    def __init__(
+        self,
+        path: str | Path,
+        *,
+        max_bytes: int = 262_144,
+        backup_count: int = 3,
+        extra_secrets: tuple[str, ...] = (),
+        clock: Callable[[], float] | None = None,
+    ):
+        if type(max_bytes) is not int or max_bytes < 256:
+            raise ValueError("max_bytes must be an int >= 256")
+        if type(backup_count) is not int or not 1 <= backup_count <= 20:
+            raise ValueError("backup_count must be an int between 1 and 20")
+        self._path = Path(path)
+        self._max_bytes = max_bytes
+        self._backup_count = backup_count
+        self._extra_secrets = tuple(s for s in extra_secrets if s)
+        self._clock = clock
+        self._lock = RLock()
+
+    def _rotate_locked(self) -> None:
+        oldest = self._path.with_name(f"{self._path.name}.{self._backup_count}")
+        if oldest.exists() or oldest.is_symlink():
+            oldest.unlink()
+        for idx in range(self._backup_count - 1, 0, -1):
+            src = self._path.with_name(f"{self._path.name}.{idx}")
+            dst = self._path.with_name(f"{self._path.name}.{idx + 1}")
+            if src.exists():
+                src.replace(dst)
+        if self._path.exists() and not self._path.is_symlink():
+            first = self._path.with_name(f"{self._path.name}.1")
+            self._path.replace(first)
+
+    def emit(
+        self,
+        event: str,
+        *,
+        correlation_id: str | None = None,
+        level: str = "INFO",
+        component: str = "relay",
+        fields: dict[str, Any] | None = None,
+    ) -> str:
+        import os
+        import stat
+        from posix_open_safe import fsync_directory, open_safe_dir, supports_posix_nofollow
+
+        line = format_event_jsonl(
+            event,
+            correlation_id=correlation_id,
+            level=level,
+            component=component,
+            fields=fields,
+            extra_secrets=self._extra_secrets,
+            clock=self._clock,
+        )
+        encoded = (line + "\n").encode("ascii")
+
+        with self._lock:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            if self._path.is_symlink():
+                raise ValueError("refusing symlink log target")
+            if self._path.exists():
+                st = os.lstat(self._path)
+                if not stat.S_ISREG(st.st_mode):
+                    raise ValueError("refusing non-regular log target")
+                if st.st_size + len(encoded) > self._max_bytes and st.st_size > 0:
+                    self._rotate_locked()
+
+            if supports_posix_nofollow():
+                flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC
+                with open_safe_dir(self._path.parent) as dir_fd:
+                    fd = os.open(self._path.name, flags, 0o600, dir_fd=dir_fd)
+                    try:
+                        os.fchmod(fd, 0o600)
+                        view = memoryview(encoded)
+                        while view:
+                            written = os.write(fd, view)
+                            if written <= 0:
+                                raise OSError("short write to JSONL sink")
+                            view = view[written:]
+                        os.fsync(fd)
+                    finally:
+                        os.close(fd)
+                    fsync_directory(self._path.parent)
+            else:
+                with self._path.open("ab") as fh:
+                    fh.write(encoded)
+                    fh.flush()
+        return line

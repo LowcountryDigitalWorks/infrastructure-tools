@@ -159,6 +159,8 @@ class Stage4TriggerCoordinator:
         ingress_event_allowlist: frozenset[str] | set[str] | None = None,
         master_secret: bytes | None = None,
         clock=None,
+        event_ttl_s: float | None = None,
+        max_events: int | None = None,
     ):
         self._registry = dict(
             registry if registry is not None else default_participant_registry()
@@ -181,6 +183,12 @@ class Stage4TriggerCoordinator:
         self._schedules: dict[str, dict] = {}
         self._occurrences: dict[str, dict] = {}
         self._events: dict[str, dict] = {}
+        if event_ttl_s is not None and (isinstance(event_ttl_s, bool) or event_ttl_s <= 0):
+            raise RelayError(400, "INVALID_EVENT_TTL")
+        if max_events is not None and (type(max_events) is not int or max_events < 1):
+            raise RelayError(400, "INVALID_MAX_EVENTS")
+        self._event_ttl_s = float(event_ttl_s) if event_ttl_s is not None else None
+        self._max_events = max_events
 
     # --- Single Trigger-Owner Registry ---
 
@@ -430,11 +438,24 @@ class Stage4TriggerCoordinator:
         }
 
         with self._lock:
+            now_ts = float(self._clock())
+            fp_digest = hashlib.sha256(
+                json.dumps(fingerprint, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+            ).hexdigest()
             existing = self._events.get(event_id)
             if existing is not None:
-                if existing["fingerprint"] != fingerprint:
+                same = existing.get("fingerprint_digest") == fp_digest
+                if not same and "fingerprint" in existing:
+                    same = existing["fingerprint"] == fingerprint
+                if not same:
                     raise RelayError(409, "EVENT_ID_CONFLICT")
                 return {**self._public_event(existing), "duplicate": True}
+
+            if self._max_events is not None and len(self._events) >= self._max_events:
+                self._prune_expired_events_locked(now_ts)
+                while len(self._events) >= self._max_events:
+                    oldest_id = min(self._events, key=lambda k: (self._events[k]["ingested_at"], k))
+                    del self._events[oldest_id]
 
             recursive_reason = _detect_recursive_wake_reason(
                 sender=sender_norm,
@@ -460,12 +481,108 @@ class Stage4TriggerCoordinator:
                 "target": target,
                 "responsibility_id": rid,
                 "fingerprint": fingerprint,
+                "fingerprint_digest": fp_digest,
                 "wake_decision": wake_decision,
                 "delivery_status": STATUS_NOTICE,
-                "ingested_at": float(self._clock()),
+                "ingested_at": now_ts,
             }
             self._events[event_id] = record
             return {**self._public_event(record), "duplicate": False}
+
+    def _prune_expired_events_locked(self, now_ts: float) -> int:
+        if self._event_ttl_s is None:
+            return 0
+        cutoff = now_ts - self._event_ttl_s
+        expired = [k for k, v in self._events.items() if v["ingested_at"] <= cutoff]
+        for k in expired:
+            del self._events[k]
+        return len(expired)
+
+    def prune_expired_events(self, *, now_ts: float | None = None) -> dict:
+        """Drop dedupe entries strictly older than `event_ttl_s`."""
+        with self._lock:
+            now = float(self._clock()) if now_ts is None else float(now_ts)
+            pruned = self._prune_expired_events_locked(now)
+            return {"pruned": pruned, "remaining": len(self._events)}
+
+    def save_dedupe_state(self, path) -> dict:
+        """Atomically persist digest-only event dedupe state (zero bodies/secrets)."""
+        from pathlib import Path
+        from posix_open_safe import atomic_write_bytes
+
+        target = Path(path)
+        with self._lock:
+            now = float(self._clock())
+            self._prune_expired_events_locked(now)
+            entries = {
+                eid: {
+                    "event_id": rec["event_id"],
+                    "event_type": rec["event_type"],
+                    "sender": rec["sender"],
+                    "target": rec["target"],
+                    "responsibility_id": rec["responsibility_id"],
+                    "fingerprint_digest": rec["fingerprint_digest"],
+                    "wake_decision": rec["wake_decision"],
+                    "delivery_status": rec["delivery_status"],
+                    "ingested_at": rec["ingested_at"],
+                }
+                for eid, rec in sorted(self._events.items())
+            }
+            payload = json.dumps(
+                {
+                    "schema": "stage4-dedupe-v1",
+                    "saved_at": now,
+                    "entries": entries,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=True,
+            ) + "\n"
+        atomic_write_bytes(
+            target,
+            payload.encode("ascii"),
+            mode=0o600,
+            refuse_symlink=True,
+            fsync_dir_after=True,
+        )
+        return {"saved": len(entries), "path": str(target)}
+
+    def load_dedupe_state(self, path) -> dict:
+        """Load digest-only event dedupe state from a `0600` regular file."""
+        import os
+        import stat
+        from pathlib import Path
+
+        target = Path(path)
+        if not target.exists() and not target.is_symlink():
+            return {"loaded": 0, "skipped_expired": 0}
+        info = os.lstat(target)
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+            raise RelayError(400, "DEDUPE_PATH_REFUSED")
+        data = json.loads(target.read_text(encoding="ascii"))
+        if not isinstance(data, dict) or data.get("schema") != "stage4-dedupe-v1":
+            raise RelayError(400, "INVALID_DEDUPE_STATE")
+        entries = data.get("entries")
+        if not isinstance(entries, dict):
+            raise RelayError(400, "INVALID_DEDUPE_STATE")
+        loaded = 0
+        skipped_expired = 0
+        with self._lock:
+            now = float(self._clock())
+            cutoff = (now - self._event_ttl_s) if self._event_ttl_s is not None else None
+            for eid, rec in entries.items():
+                if not isinstance(rec, dict) or rec.get("event_id") != eid:
+                    raise RelayError(400, "INVALID_DEDUPE_STATE")
+                if cutoff is not None and float(rec["ingested_at"]) <= cutoff:
+                    skipped_expired += 1
+                    continue
+                self._events[eid] = dict(rec)
+                loaded += 1
+            if self._max_events is not None:
+                while len(self._events) > self._max_events:
+                    oldest_id = min(self._events, key=lambda k: (self._events[k]["ingested_at"], k))
+                    del self._events[oldest_id]
+        return {"loaded": loaded, "skipped_expired": skipped_expired}
 
     # --- HMAC-SHA256 Snapshot Seal ---
 

@@ -6,6 +6,8 @@ Subcommands:
                     mutates or deletes legacy files).
   verify-integrity  Verify HMAC-SHA256 snapshot seal (and optional witness file).
   status            Print unified store sequence number and per-table counts.
+  compact           Run VACUUM + integrity_check + sidecar/HMAC/witness checks.
+  backup            Create a compacted 0600 backup via SQLite VACUUM INTO ?.
 
 Safety:
 - Requires explicit `--opt-in LDW_UNIFIED_STORE_OPT_IN_V1`.
@@ -21,6 +23,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from relay_observability import new_correlation_id
 from snapshot_witness import FileBackedSnapshotWitness
 from unified_store import (
     UNIFIED_STORE_OPT_IN,
@@ -42,8 +45,10 @@ def _resolve_secret(args: argparse.Namespace) -> bytes:
     )
 
 
-def _emit(payload: dict[str, Any]) -> None:
-    print(json.dumps(payload, sort_keys=True, ensure_ascii=True))
+def _emit(payload: dict[str, Any], correlation_id: str | None = None) -> None:
+    out = dict(payload)
+    out.setdefault('correlation_id', correlation_id or new_correlation_id())
+    print(json.dumps(out, sort_keys=True, ensure_ascii=True))
 
 
 def _open_store(args: argparse.Namespace) -> UnifiedRelayStore:
@@ -101,6 +106,28 @@ def _cmd_status(args: argparse.Namespace) -> int:
     return 0
 
 
+
+
+def _cmd_compact(args: argparse.Namespace) -> int:
+    store = _open_store(args)
+    try:
+        result = store.compact_and_verify()
+    finally:
+        store.close()
+    _emit({"ok": bool(result["integrity_ok"] and result["verified"]), "compact": result})
+    return 0 if result["integrity_ok"] and result["verified"] else 1
+
+
+def _cmd_backup(args: argparse.Namespace) -> int:
+    store = _open_store(args)
+    try:
+        result = store.backup_to(Path(args.dest))
+    finally:
+        store.close()
+    _emit({"ok": bool(result["integrity_ok"]), "backup": result})
+    return 0 if result["integrity_ok"] else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="unified_store_cli",
@@ -124,6 +151,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_stat = sub.add_parser("status", help="Show schema version, seq, and per-table record counts")
     p_stat.set_defaults(func=_cmd_status)
+
+    p_compact = sub.add_parser("compact", help="Compact and verify UnifiedRelayStore")
+    p_compact.set_defaults(func=_cmd_compact)
+
+    p_backup = sub.add_parser("backup", help="Create compacted 0600 backup via VACUUM INTO")
+    p_backup.add_argument("--dest", required=True)
+    p_backup.set_defaults(func=_cmd_backup)
 
     return parser
 

@@ -130,3 +130,48 @@ class UnifiedStoreCliTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestUnifiedStoreCliReleaseO(unittest.TestCase):
+    def test_compact_and_backup_cli(self):
+        import io
+        import json
+        import tempfile
+        from contextlib import redirect_stdout
+        from pathlib import Path
+        from unified_store import UNIFIED_STORE_OPT_IN
+        from unified_store_cli import main as cli_main
+
+        with tempfile.TemporaryDirectory() as tmp:
+            udir = Path(tmp) / "u"
+            bpath = Path(tmp) / "backup.sqlite"
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cli_main([
+                    "--opt-in", UNIFIED_STORE_OPT_IN,
+                    "--synthetic-dev-key",
+                    "--unified-dir", str(udir),
+                    "compact",
+                ])
+            self.assertEqual(rc, 0)
+            out = json.loads(buf.getvalue())
+            self.assertTrue(out["ok"])
+            self.assertTrue(out["compact"]["integrity_ok"])
+            self.assertEqual(out["compact"]["sidecars_present"], [])
+            self.assertEqual(len(out["correlation_id"]), 32)
+
+            buf2 = io.StringIO()
+            with redirect_stdout(buf2):
+                rc2 = cli_main([
+                    "--opt-in", UNIFIED_STORE_OPT_IN,
+                    "--synthetic-dev-key",
+                    "--unified-dir", str(udir),
+                    "backup",
+                    "--dest", str(bpath),
+                ])
+            self.assertEqual(rc2, 0)
+            out2 = json.loads(buf2.getvalue())
+            self.assertTrue(out2["ok"])
+            self.assertTrue(out2["backup"]["integrity_ok"])
+            self.assertTrue(bpath.exists())
