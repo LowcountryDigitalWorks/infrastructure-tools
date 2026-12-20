@@ -4,6 +4,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import sqlite3
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -14,32 +15,49 @@ import relay_doctor
 
 
 class RelayDoctorTests(unittest.TestCase):
-    def test_doctor_reports_healthy_runtime_and_registry(self) -> None:
+    def test_doctor_reports_healthy_runtime_config_and_registry(self) -> None:
         report = relay_doctor.run_doctor()
         self.assertTrue(report["ok"])
         self.assertFalse(report["standing_listener_started"])
         self.assertEqual(report["mode"], "read_only_doctor")
+        self.assertTrue(report["correlation_id"])
         self.assertTrue(report["runtime"]["ok"])
         self.assertTrue(report["imports"]["ok"])
         self.assertEqual(report["imports"]["loaded_count"], len(relay_doctor.CORE_MODULES))
+        self.assertTrue(report["config"]["ok"])
         self.assertTrue(report["registry"]["ok"])
         self.assertEqual(report["registry"]["excluded_principals"], [])
         self.assertEqual(report["registry"]["participant_count"], 8)
 
-    def test_store_dir_inspection_warns_on_sidecar_and_open_perms(self) -> None:
+    def test_store_dir_inspection_warns_on_sidecar_open_perms_and_signal(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             sdir = Path(tmp) / "store"
             sdir.mkdir(mode=0o755)
             if os.name == "posix":
                 os.chmod(sdir, 0o755)
-            (sdir / "journal.sqlite").write_bytes(b"")
+            db_path = sdir / "journal.sqlite"
+            conn = sqlite3.connect(str(db_path))
+            try:
+                conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY)")
+                conn.commit()
+            finally:
+                conn.close()
             (sdir / "journal.sqlite-wal").write_bytes(b"")
+            (sdir / "signal.json.lock").write_bytes(b"")
+            sig_path = sdir / "signal.json"
+            sig_path.write_text("{}", encoding="utf-8")
+            if os.name == "posix":
+                os.chmod(sig_path, 0o666)
             report = relay_doctor.run_doctor(store_dir=sdir)
             self.assertTrue(report["ok"])
             self.assertFalse(report["strict_ok"])
             self.assertIn("journal.sqlite", report["store_dir"]["sqlite_files"])
             self.assertIn("journal.sqlite-wal", report["store_dir"]["sqlite_files"])
+            self.assertEqual(report["store_dir"]["sqlite_quick_check"]["journal.sqlite"], "ok")
+            self.assertEqual(report["store_dir"]["lock_files"], ["signal.json.lock"])
             self.assertTrue(any("sidecar" in w for w in report["warnings"]))
+            if os.name == "posix":
+                self.assertTrue(any("world-writable" in w for w in report["warnings"]))
 
     def test_store_dir_flags_missing_and_symlink(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -65,6 +83,8 @@ class RelayDoctorTests(unittest.TestCase):
         parsed = json.loads(buf.getvalue())
         self.assertTrue(parsed["ok"])
         self.assertTrue(parsed["strict_ok"])
+        self.assertIn("correlation_id", parsed)
+        self.assertIn("config", parsed)
 
         with tempfile.TemporaryDirectory() as tmp:
             sdir = Path(tmp) / "dirty"
