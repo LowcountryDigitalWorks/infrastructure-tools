@@ -1,6 +1,6 @@
 # LDW Chat Relay — Operator Runbook & Pre-Admission Checklist
 
-**Status:** Internal development baseline (**Releases A–T**, zero external deps, `$0` spend, **no standing listener**).
+**Status:** Internal development baseline (**Releases A–U**, zero external deps, `$0` spend, **no standing listener**).
 
 Use this runbook when verifying `chat-relay/` locally, on `ldw-beats-01`, or before admitting a Stage 3 pilot surface.
 
@@ -12,7 +12,7 @@ Run from repo root without setting real credentials or enabling any listener:
 # 1. Full zero-dependency stdlib unit + soak + multiprocess suite (zero ResourceWarnings)
 env -u PYTHONPATH python3 -W error::ResourceWarning -m unittest discover -s chat-relay -p 'test_*.py' -q
 
-# 2. Read-only runtime, config, module (22/22), and SQLite quick_check diagnostics
+# 2. Read-only runtime, config, module (23/23), and SQLite quick_check diagnostics
 PYTHONPATH=chat-relay python3 chat-relay/relay_doctor.py --strict
 
 # 3. Synthetic end-to-end pilot & hardening smoke (8/8 surfaces + Stage 4/5 + Hardening 9/9)
@@ -29,6 +29,7 @@ Generate a deterministic SHA-256 baseline before staging, then verify exact dire
 ```bash
 PYTHONPATH=chat-relay python3 chat-relay/release_manifest.py generate --root chat-relay --out /tmp/chat-relay-manifest.json
 PYTHONPATH=chat-relay python3 chat-relay/release_manifest.py verify --root chat-relay --manifest /tmp/chat-relay-manifest.json
+PYTHONPATH=chat-relay python3 chat-relay/relay_doctor.py --strict --manifest /tmp/chat-relay-manifest.json
 ```
 
 Use `--allow-extra` only when inspecting a working directory that intentionally holds scratch outputs outside `__pycache__` / `*.pyc` / `*.lock`.
@@ -49,12 +50,12 @@ PYTHONPATH=chat-relay python3 chat-relay/unified_store_cli.py verify-restore --b
 
 Before lifting any `poll_only` / `wake_authority="NONE"` guardrail or admitting a live surface:
 
-1. **Author-excluded review:** Record independent approving review on the exact release PRs (`#379`–`#382+`) — CI host proofs on `ldw-beats-01` do not replace approving review.
+1. **Author-excluded review:** Record independent approving review on the exact release PRs (`#379`–`#383+`) — CI host proofs on `ldw-beats-01` do not replace approving review.
 2. **Grokbot webhook variant (Eddie decision):** Confirm whether Grokbot sends:
    - **Standard Webhooks v1** (`whsec_` base64 HMAC-SHA256 + `webhook-id` / `webhook-timestamp` / `webhook-signature`, `+/- 300s` skew), OR
    - **Cursor-hosted Bearer** (`Authorization: Bearer` verified via SHA-256 constant-time digest compare + `body_sha256` + `dedupe_check`).
    - Both verifiers are ready offline in `webhook_verify.py` (no port bound, no real secret stored).
-3. **Cloudflare Worker poke option (optional):** If later approved under `$0` quota budget, emit payload-free monotonic `{room_id, seq}` `signal.json` updates (`ETag`/`If-None-Match` `304`). Never include message bodies, credentials, or dispatch authority in pokes.
+3. **Cloudflare Worker poke option (optional, NOT deployed):** See `chat-relay/docs/cloudflare-worker-signal-blueprint.md` (Dec 2026 `$0` free limits + `ETag`/`304`). If later approved under `$0` quota budget, emit payload-free monotonic `{room_id, seq}` `signal.json` updates (`ETag`/`If-None-Match` `304`). Never include message bodies, credentials, or dispatch authority in pokes.
 4. **Muse-Vesper (`BO#458` hold):** Keep strictly `poll_only` at **5-min** floor (`300s`). Separate `BO#458` admission hold governs any change.
 5. **No standing listener by default:** `LDW_RELAY_STANDING_LISTENER_ENABLED=true` is hard-blocked by `relay_config.py`, and `deploy/ldw-relay-beats01.service.template` stays disabled unless separately approved.
 
