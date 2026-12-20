@@ -9,6 +9,8 @@ Commands:
   export-audit    Emit a SHA-256-verified JSON audit bundle (no secrets)
   verify-witness  Verify/initialize a FileBackedSnapshotWitness checkpoint
   dead-letter     Record/inspect/approve synthetic DeadLetterQueue items
+  signal-emit     Emit a payload-free atomic signal.json poke (no daemon)
+  signal-check    Check signal.json + ETag to gate lightweight poll hooks
 
 All operations are local/synthetic by default, never start a standing listener,
 and never print master secrets or role tokens.
@@ -23,6 +25,7 @@ from pathlib import Path
 
 from audit_export import AuditSection, dumps_audit_bundle, export_audit_bundle
 from dead_letter import DeadLetterQueue
+from event_signal import EventSignaler, should_wake_from_signal
 from durable_mailbox import OPT_IN as STAGE1_OPT_IN, DurableMailbox
 from snapshot_witness import FileBackedSnapshotWitness, WitnessCheckpoint, digest_state_mac
 from stage2_messenger import OPT_IN as STAGE2_OPT_IN, Stage2Messenger
@@ -80,7 +83,8 @@ def _cmd_send_dm(args: argparse.Namespace) -> int:
             args.sender,
             {
                 "message_id": args.message_id,
-                "to": args.recipient,
+                "sender": args.sender,
+                "recipient": args.recipient,
                 "body": args.body,
             },
         )
@@ -112,7 +116,19 @@ def _cmd_room(args: argparse.Namespace) -> int:
                     "body": args.body,
                 },
             )
-            _emit({"ok": True, "posted": res})
+            signal_info = None
+            if getattr(args, "signal_file", None):
+                signaler = EventSignaler()
+                sig_res = signaler.emit(
+                    args.actor,
+                    room_id=args.room_id,
+                    seq=int(res["seq"]),
+                    event_type="message_persisted",
+                    min_interval_override_s=0,
+                )
+                snap = signaler.write_signal_snapshot(args.signal_file, room_id=args.room_id)
+                signal_info = {"decision": sig_res["decision"], "etag": snap["etag"], "signal_file": args.signal_file}
+            _emit({"ok": True, "posted": res, **({"signal": signal_info} if signal_info else {})})
         elif args.action == "read":
             page = messenger.read_room_page(args.actor, args.room_id)
             _emit({"ok": True, "page": page})
@@ -211,6 +227,42 @@ def _cmd_dead_letter(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_signal_emit(args: argparse.Namespace) -> int:
+    signaler = EventSignaler()
+    res = signaler.emit(
+        args.principal,
+        room_id=args.room_id,
+        seq=args.seq,
+        event_type=args.event_type,
+        min_interval_override_s=0,
+    )
+    snap = signaler.write_signal_snapshot(args.signal_file, room_id=args.room_id)
+    _emit({
+        "ok": True,
+        "signal_file": args.signal_file,
+        "decision": res["decision"],
+        "etag": snap["etag"],
+        "room_id": args.room_id,
+        "seq": args.seq,
+        "wake_authority": "NONE",
+    })
+    return 0
+
+
+def _cmd_signal_check(args: argparse.Namespace) -> int:
+    snap = json.loads(Path(args.signal_file).read_text(encoding="utf-8"))
+    etag_changed = (args.last_seen_etag is None) or (snap.get("etag") != args.last_seen_etag)
+    should_poll = should_wake_from_signal(args.last_seen_seq, snap, args.room_id) and etag_changed
+    _emit({
+        "ok": True,
+        "room_id": args.room_id,
+        "etag": snap.get("etag"),
+        "should_poll": should_poll,
+        "wake_authority": "NONE",
+    })
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="relay_cli",
@@ -241,6 +293,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_room.add_argument("--members", default="codex,gemini")
     p_room.add_argument("--message-id", default="room-msg-1")
     p_room.add_argument("--body", default="synthetic message")
+    p_room.add_argument("--signal-file", default=None, help="Optional path to write atomic payload-free signal.json")
     p_room.set_defaults(func=_cmd_room)
 
     p_poll = sub.add_parser("poll", help="Inspect Stage 3 poll-only registry and exclusions")
@@ -273,6 +326,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_dlq.add_argument("--max-retries", type=int, default=2)
     p_dlq.add_argument("--approve-by", default=None)
     p_dlq.set_defaults(func=_cmd_dead_letter)
+
+    p_sig_emit = sub.add_parser("signal-emit", help="Emit payload-free atomic signal.json poke")
+    p_sig_emit.add_argument("--signal-file", required=True)
+    p_sig_emit.add_argument("--principal", default="codex")
+    p_sig_emit.add_argument("--room-id", required=True)
+    p_sig_emit.add_argument("--seq", type=int, required=True)
+    p_sig_emit.add_argument("--event-type", default="message_persisted")
+    p_sig_emit.set_defaults(func=_cmd_signal_emit)
+
+    p_sig_check = sub.add_parser("signal-check", help="Check signal.json + ETag to gate poll hooks")
+    p_sig_check.add_argument("--signal-file", required=True)
+    p_sig_check.add_argument("--room-id", required=True)
+    p_sig_check.add_argument("--last-seen-seq", type=int, default=0)
+    p_sig_check.add_argument("--last-seen-etag", default=None)
+    p_sig_check.set_defaults(func=_cmd_signal_check)
 
     return parser
 

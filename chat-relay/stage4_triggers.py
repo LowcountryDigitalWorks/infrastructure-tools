@@ -523,3 +523,34 @@ class Stage4TriggerCoordinator:
             "delivery_status": record["delivery_status"],
             "ingested_at": record["ingested_at"],
         }
+
+
+def evaluate_signal_hook_hint(
+    snapshot: dict,
+    *,
+    room_id: str,
+    last_seen_seq: int = 0,
+    last_seen_etag: str | None = None,
+) -> dict:
+    """Evaluate a payload-free `signal.json` snapshot for a lightweight hook.
+
+    Never starts a standing listener and never grants wake authority; callers
+    use `should_poll` to decide whether to invoke a poll-only read turn.
+    """
+    from event_signal import should_wake_from_signal
+
+    etag_changed = (last_seen_etag is None) or (
+        isinstance(snapshot, dict) and snapshot.get("etag") != last_seen_etag
+    )
+    should_poll = should_wake_from_signal(last_seen_seq, snapshot, room_id) and etag_changed
+    rooms = snapshot.get("rooms", {}) if isinstance(snapshot, dict) else {}
+    room_entry = rooms.get(room_id) if isinstance(rooms, dict) else None
+    seq = int(room_entry["seq"]) if isinstance(room_entry, dict) and "seq" in room_entry else 0
+    return {
+        "room_id": room_id,
+        "seq": seq,
+        "etag": snapshot.get("etag") if isinstance(snapshot, dict) else None,
+        "should_poll": bool(should_poll),
+        "reason": "SEQ_ADVANCED" if should_poll else "UNCHANGED_OR_ABSENT",
+        "wake_authority": "NONE",
+    }
