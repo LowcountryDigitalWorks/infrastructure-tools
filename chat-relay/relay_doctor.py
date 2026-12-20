@@ -47,6 +47,7 @@ CORE_MODULES = (
     "web_inbox_v0",
     "event_signal",
     "frontdoor_bearer",
+    "relay_observability",
 )
 
 SQLITE_SIDECAR_SUFFIXES = (".sqlite", ".sqlite3", ".db", "-journal", "-wal", "-shm")
@@ -80,6 +81,7 @@ def check_runtime() -> dict[str, Any]:
         "sqlite_pragmas": pragmas,
         "os_name": os.name,
         "posix_nofollow_supported": supports_posix_nofollow(),
+        "posix_dir_fsync_available": supports_posix_nofollow(),
     }
 
 
