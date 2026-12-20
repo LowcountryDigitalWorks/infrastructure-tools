@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -68,10 +69,17 @@ class HubHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: object) -> None:
         return
 
+    def _log_access(self, status: int, error: str | None = None) -> None:
+        path = urlsplit(self.path).path
+        line = f"{self.command} {path} {status}"
+        if error:
+            line += f" err={error}"
+        print(line, file=sys.stderr, flush=True)
+
     def _app(self) -> HubApplication:
         return self.server.app
 
-    def _send(self, status: int, body: bytes = b"", headers: dict[str, str] | None = None) -> None:
+    def _send(self, status: int, body: bytes = b"", headers: dict[str, str] | None = None, error: str | None = None) -> None:
         self.send_response(status)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
@@ -81,21 +89,22 @@ class HubHandler(BaseHTTPRequestHandler):
         self.end_headers()
         if body and self.command != "HEAD":
             self.wfile.write(body)
+        self._log_access(status, error)
 
-    def _send_json(self, status: int, payload: object, headers: dict[str, str] | None = None) -> None:
+    def _send_json(self, status: int, payload: object, headers: dict[str, str] | None = None, error: str | None = None) -> None:
         merged = {"Content-Type": "application/json"}
         if headers:
             merged.update(headers)
-        self._send(status, _json_bytes(payload), merged)
+        self._send(status, _json_bytes(payload), merged, error=error)
 
-    def _send_html(self, status: int, page: str, headers: dict[str, str] | None = None) -> None:
+    def _send_html(self, status: int, page: str, headers: dict[str, str] | None = None, error: str | None = None) -> None:
         merged = dict(HTML_HEADERS)
         slide = self._slide_cookie_header()
         if slide:
             merged["Set-Cookie"] = slide
         if headers:
             merged.update(headers)
-        self._send(status, page.encode("utf-8"), merged)
+        self._send(status, page.encode("utf-8"), merged, error=error)
 
     def _wants_html(self) -> bool:
         accept = self.headers.get("Accept", "")
@@ -164,7 +173,7 @@ class HubHandler(BaseHTTPRequestHandler):
     def _unauthorized(self) -> None:
         self._app().audit.write("mcp.unauthorized", path=urlsplit(self.path).path)
         headers = {"WWW-Authenticate": self._app().oauth.www_authenticate(), **MCP_CORS}
-        self._send_json(401, {"error": "unauthorized"}, headers)
+        self._send_json(401, {"error": "unauthorized"}, headers, error="unauthorized")
 
     def _bearer_token(self) -> str | None:
         header = self.headers.get("Authorization", "")
@@ -185,7 +194,7 @@ class HubHandler(BaseHTTPRequestHandler):
             return None
 
     def _html_error(self, exc: HubError) -> None:
-        self._send_html(exc.status, error_page("Request refused", exc.message or exc.code))
+        self._send_html(exc.status, error_page("Request refused", exc.message or exc.code), error=exc.code)
 
     def _parse_json(self, raw: bytes) -> dict:
         try:
@@ -294,7 +303,7 @@ class HubHandler(BaseHTTPRequestHandler):
                     return
                 session_id = self.headers.get("Mcp-Session-Id")
                 if self._app().mcp.sessions.get(session_id) is None:
-                    self._send_json(404, {"error": "SESSION_REQUIRED"}, MCP_CORS)
+                    self._send_json(404, {"error": "SESSION_REQUIRED"}, MCP_CORS, error="SESSION_REQUIRED")
                     return
                 self._send(200, b": deskpilot-hub\n\n", {
                     "Content-Type": "text/event-stream",
@@ -303,7 +312,7 @@ class HubHandler(BaseHTTPRequestHandler):
                     **MCP_CORS,
                 })
                 return
-            self._send_json(404, {"error": "not_found"})
+            self._send_json(404, {"error": "not_found"}, error="not_found")
         except HubError as exc:
             if (
                 path.startswith("/oauth/authorize")
@@ -314,7 +323,7 @@ class HubHandler(BaseHTTPRequestHandler):
             ):
                 self._html_error(exc)
             else:
-                self._send_json(exc.status, exc.as_dict())
+                self._send_json(exc.status, exc.as_dict(), error=exc.code)
 
     def do_POST(self) -> None:  # noqa: N802
         parsed = urlsplit(self.path)
@@ -322,8 +331,16 @@ class HubHandler(BaseHTTPRequestHandler):
         try:
             raw = self._read_body()
             if path == "/oauth/register":
-                body = self._parse_json(raw)
-                self._send_json(201, self._app().oauth.register_client(body))
+                try:
+                    body = self._parse_json(raw)
+                    self._send_json(201, self._app().oauth.register_client(body), {
+                        "Access-Control-Allow-Origin": "*",
+                    })
+                except HubError as exc:
+                    self._app().audit.write("oauth.register_rejected", error=exc.code)
+                    self._send_json(exc.status, exc.as_dict(), {
+                        "Access-Control-Allow-Origin": "*",
+                    }, error=exc.code)
                 return
             if path == "/oauth/authorize":
                 form = self._app().oauth.parse_form(raw)
@@ -337,8 +354,16 @@ class HubHandler(BaseHTTPRequestHandler):
                 self._send(302, b"", headers)
                 return
             if path == "/oauth/token":
-                form = self._app().oauth.parse_form(raw)
-                self._send_json(200, self._app().oauth.token(form))
+                try:
+                    form = self._app().oauth.parse_form(raw)
+                    self._send_json(200, self._app().oauth.token(form, authorization=self.headers.get("Authorization")), {
+                        "Access-Control-Allow-Origin": "*",
+                    })
+                except HubError as exc:
+                    self._app().audit.write("oauth.token_rejected", error=exc.code)
+                    self._send_json(exc.status, exc.as_dict(), {
+                        "Access-Control-Allow-Origin": "*",
+                    }, error=exc.code)
                 return
             if path.startswith("/setup/"):
                 token = path[len("/setup/"):]
@@ -533,10 +558,10 @@ class HubHandler(BaseHTTPRequestHandler):
                     return
                 self._send_json(status, result, headers)
                 return
-            self._send_json(404, {"error": "not_found"})
+            self._send_json(404, {"error": "not_found"}, error="not_found")
         except HubError as exc:
             if path.startswith("/webauthn/"):
-                self._send_json(exc.status, exc.as_dict())
+                self._send_json(exc.status, exc.as_dict(), error=exc.code)
             elif (
                 path.startswith("/oauth/authorize")
                 or path.startswith("/setup/")
@@ -545,18 +570,18 @@ class HubHandler(BaseHTTPRequestHandler):
             ):
                 self._html_error(exc)
             else:
-                self._send_json(exc.status, exc.as_dict())
+                self._send_json(exc.status, exc.as_dict(), error=exc.code)
 
     def do_DELETE(self) -> None:  # noqa: N802
         parsed = urlsplit(self.path)
         if parsed.path != "/mcp":
-            self._send_json(404, {"error": "not_found"})
+            self._send_json(404, {"error": "not_found"}, error="not_found")
             return
         if self._require_mcp_auth() is None:
             return
         session_id = self.headers.get("Mcp-Session-Id")
         if not self._app().mcp.sessions.delete(session_id):
-            self._send_json(404, {"error": "SESSION_NOT_FOUND"}, MCP_CORS)
+            self._send_json(404, {"error": "SESSION_NOT_FOUND"}, MCP_CORS, error="SESSION_NOT_FOUND")
             return
         self._app().audit.write("mcp.session_deleted")
         self._send(204, b"", MCP_CORS)

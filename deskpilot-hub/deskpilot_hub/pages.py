@@ -86,7 +86,7 @@ def _quick_nav() -> str:
 
 def session_duration_fields(*, selected: str = "30d") -> str:
     options = (
-        ("30d", "30 days — Remember this browser for 30 days"),
+        ("30d", "30 days"),
         ("no_expire", "No expire (until revoked)"),
         ("visit", "This visit only"),
     )
@@ -180,7 +180,6 @@ def consent_page(request: dict, *, remembered: bool, passkeys: bool = False) -> 
           <label for="passphrase">Owner passphrase</label>
           <input id="passphrase" name="passphrase" type="password" autocomplete="current-password" required>
           {session_duration_fields()}
-          <label><input type="checkbox" name="remember" value="1" checked> Remember this browser for 30 days</label>
           <button type="submit">Authorize</button>
         </form>
         {passkey_button(visible=passkeys)}
@@ -237,7 +236,6 @@ def sign_in_card(*, action: str, error: str | None = None, notice: str | None = 
           <label for="passphrase">Owner passphrase</label>
           <input id="passphrase" name="passphrase" type="password" autocomplete="current-password" required>
           {session_duration_fields()}
-          <label><input type="checkbox" name="remember" value="1" checked> Remember this browser for 30 days</label>
           <button type="submit">Sign in</button>
         </form>
         {passkey_button(visible=passkeys)}

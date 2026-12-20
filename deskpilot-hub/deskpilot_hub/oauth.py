@@ -1,13 +1,15 @@
 """OAuth 2.1 authorization server with PKCE S256 and dynamic client registration."""
 from __future__ import annotations
 
+import base64
+import hmac
 import json
 import re
 import secrets
 import time
 from dataclasses import dataclass
 from threading import RLock
-from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qs, unquote, urlencode, urlsplit, urlunsplit
 
 from deskpilot_hub.audit import AuditLog
 from deskpilot_hub.config import CLIENTS_FILE, REFRESH_FILE, HubConfig
@@ -30,6 +32,9 @@ LOGIN_LOCK_SECONDS = 30
 CODE_VERIFIER = re.compile(r"^[A-Za-z0-9._~-]{43,128}$")
 FORBIDDEN_SCHEMES = frozenset({"javascript", "data", "file", "vbscript", "about"})
 LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+TOKEN_AUTH_METHODS = frozenset({"none", "client_secret_post", "client_secret_basic"})
+SUPPORTED_GRANT_TYPES = frozenset({"authorization_code", "refresh_token"})
+SUPPORTED_RESPONSE_TYPES = frozenset({"code"})
 
 
 def validate_redirect_uri(uri: object) -> str:
@@ -97,8 +102,9 @@ class OAuthServer:
         write_private_file(self.config.path(name), json.dumps(data, indent=2, sort_keys=True) + "\n")
 
     def protected_resource_metadata(self, *, mcp_resource: bool = False) -> dict:
+        del mcp_resource
         return {
-            "resource": self.config.mcp_resource if mcp_resource else self.config.resource,
+            "resource": self.config.mcp_resource,
             "authorization_servers": [self.config.issuer],
             "bearer_methods_supported": ["header"],
             "scopes_supported": ["mcp"],
@@ -115,14 +121,14 @@ class OAuthServer:
             "response_types_supported": ["code"],
             "grant_types_supported": ["authorization_code", "refresh_token"],
             "code_challenge_methods_supported": ["S256"],
-            "token_endpoint_auth_methods_supported": ["none", "client_secret_post"],
+            "token_endpoint_auth_methods_supported": ["none", "client_secret_post", "client_secret_basic"],
             "scopes_supported": ["mcp"],
             "authorization_response_iss_parameter_supported": True,
             "revocation_endpoint_auth_methods_supported": ["none"],
         }
 
     def www_authenticate(self) -> str:
-        metadata = self.config.issuer + "/.well-known/oauth-protected-resource"
+        metadata = self.config.issuer + "/.well-known/oauth-protected-resource/mcp"
         return f'Bearer resource_metadata="{metadata}", scope="mcp"'
 
     def register_client(self, body: dict) -> dict:
@@ -131,18 +137,24 @@ class OAuthServer:
             raise HubError("INVALID_REDIRECT_URI")
         validated = [validate_redirect_uri(uri) for uri in redirect_uris]
         auth_method = body.get("token_endpoint_auth_method", "none")
-        if auth_method not in {"none", "client_secret_post"}:
+        if auth_method not in TOKEN_AUTH_METHODS:
             raise HubError("INVALID_CLIENT_METADATA")
         grant_types = body.get("grant_types", ["authorization_code", "refresh_token"])
         response_types = body.get("response_types", ["code"])
-        if grant_types != ["authorization_code", "refresh_token"] and set(grant_types) - {
-            "authorization_code", "refresh_token"
-        }:
+        if grant_types in (None, []):
+            grant_types = ["authorization_code", "refresh_token"]
+        if response_types in (None, []):
+            response_types = ["code"]
+        if not isinstance(grant_types, list) or not all(isinstance(item, str) for item in grant_types):
             raise HubError("INVALID_CLIENT_METADATA")
-        if "code" not in response_types:
+        if not isinstance(response_types, list) or not all(isinstance(item, str) for item in response_types):
+            raise HubError("INVALID_CLIENT_METADATA")
+        if set(grant_types) - SUPPORTED_GRANT_TYPES:
+            raise HubError("INVALID_CLIENT_METADATA")
+        if set(response_types) - SUPPORTED_RESPONSE_TYPES or "code" not in response_types:
             raise HubError("INVALID_CLIENT_METADATA")
         client_id = secrets.token_urlsafe(24)
-        client_secret = secrets.token_urlsafe(32) if auth_method == "client_secret_post" else None
+        client_secret = secrets.token_urlsafe(32) if auth_method in {"client_secret_post", "client_secret_basic"} else None
         record = {
             "client_id": client_id,
             "client_id_issued_at": _now(),
@@ -294,19 +306,32 @@ class OAuthServer:
             "scope": scope,
         }
 
-    def _authenticate_client(self, form: dict[str, str]) -> dict:
-        client = self._client(form.get("client_id"))
+    def _authenticate_client(self, form: dict[str, str], authorization: str | None = None) -> dict:
+        basic = parse_basic_authorization(authorization)
+        client_id = basic[0] if basic else form.get("client_id")
+        client = self._client(client_id)
         method = client.get("token_endpoint_auth_method", "none")
-        if method == "client_secret_post":
-            secret = form.get("client_secret", "")
-            expected = client.get("client_secret", "")
-            if not secret or secret != expected:
+        expected = str(client.get("client_secret") or "")
+        if method == "client_secret_basic":
+            if basic is None:
                 raise HubError("INVALID_CLIENT", status=401)
+            presented = basic[1]
+            if not expected or not hmac.compare_digest(presented, expected):
+                raise HubError("INVALID_CLIENT", status=401)
+            form_client_id = form.get("client_id")
+            if form_client_id and form_client_id != client["client_id"]:
+                raise HubError("INVALID_CLIENT", status=401)
+        elif method == "client_secret_post":
+            secret = form.get("client_secret", "")
+            if not secret or not expected or not hmac.compare_digest(secret, expected):
+                raise HubError("INVALID_CLIENT", status=401)
+        elif method != "none":
+            raise HubError("INVALID_CLIENT", status=401)
         return client
 
-    def token(self, form: dict[str, str]) -> dict:
+    def token(self, form: dict[str, str], *, authorization: str | None = None) -> dict:
         grant_type = form.get("grant_type")
-        client = self._authenticate_client(form)
+        client = self._authenticate_client(form, authorization=authorization)
         if grant_type == "authorization_code":
             return self._token_from_code(client, form)
         if grant_type == "refresh_token":
@@ -432,3 +457,19 @@ class OAuthServer:
     def parse_form(raw: bytes) -> dict[str, str]:
         parsed = parse_qs(raw.decode("utf-8"), keep_blank_values=True)
         return {key: values[0] for key, values in parsed.items() if values}
+
+
+def parse_basic_authorization(header: str | None) -> tuple[str, str] | None:
+    if not header:
+        return None
+    scheme, _, remainder = header.partition(" ")
+    if scheme.lower() != "basic" or not remainder.strip():
+        return None
+    try:
+        decoded = base64.b64decode(remainder.strip(), validate=True).decode("utf-8")
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise HubError("INVALID_CLIENT", status=401) from exc
+    if ":" not in decoded:
+        raise HubError("INVALID_CLIENT", status=401)
+    raw_id, raw_secret = decoded.split(":", 1)
+    return unquote(raw_id), unquote(raw_secret)

@@ -63,7 +63,9 @@ def test_session_modes_cookies_revoke_and_signout_all(hub):
     status, headers, page = hub["client"].request("GET", "/oauth/authorize?response_type=code&client_id=missing")
     status, _, account = hub["client"].request("GET", "/account")
     assert status == 200
-    assert b"Remember this browser for 30 days" in account
+    assert b"30 days" in account
+    assert b"Remember this browser for 30 days" not in account
+    assert b'name="remember"' not in account
     assert b"No expire (until revoked)" in account
     assert b"This visit only" in account
 

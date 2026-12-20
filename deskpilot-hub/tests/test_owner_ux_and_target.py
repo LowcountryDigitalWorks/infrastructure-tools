@@ -39,7 +39,9 @@ def test_chatgpt_redirect_uris_register_and_authorize(hub):
             }),
         )
         assert status == 200
-        assert b"Remember this browser for 30 days" in page
+        assert b"30 days" in page
+        assert b"Remember this browser for 30 days" not in page
+        assert b'name="remember"' not in page
         assert headers["x-frame-options"] == "DENY"
         assert headers["referrer-policy"] == "no-referrer"
         assert "content-security-policy" in headers

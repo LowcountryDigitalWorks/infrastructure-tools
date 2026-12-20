@@ -21,7 +21,7 @@ def test_healthz_unauthenticated(hub):
 def test_protected_resource_and_authorization_server_metadata(hub):
     status, headers, body = hub["client"].json("GET", "/.well-known/oauth-protected-resource")
     assert status == 200
-    assert body["resource"] == ISSUER
+    assert body["resource"] == ISSUER + "/mcp"
     assert body["authorization_servers"] == [ISSUER]
     status, _, mcp_body = hub["client"].json("GET", "/.well-known/oauth-protected-resource/mcp")
     assert status == 200
@@ -31,6 +31,7 @@ def test_protected_resource_and_authorization_server_metadata(hub):
     assert as_body["issuer"] == ISSUER
     assert as_body["code_challenge_methods_supported"] == ["S256"]
     assert as_body["registration_endpoint"].endswith("/oauth/register")
+    assert "client_secret_basic" in as_body["token_endpoint_auth_methods_supported"]
     assert as_body["authorization_response_iss_parameter_supported"] is True
     status, _, oidc = hub["client"].json("GET", "/.well-known/openid-configuration")
     assert status == 200
@@ -42,7 +43,7 @@ def test_unauthenticated_mcp_returns_www_authenticate(hub):
     assert status == 401
     assert body["error"] == "unauthorized"
     challenge = headers["www-authenticate"]
-    assert 'resource_metadata="' + ISSUER + '/.well-known/oauth-protected-resource"' in challenge
+    assert 'resource_metadata="' + ISSUER + '/.well-known/oauth-protected-resource/mcp"' in challenge
     assert 'scope="mcp"' in challenge
     assert headers["access-control-allow-origin"] == "*"
 
