@@ -20,6 +20,7 @@ from pathlib import Path
 from threading import RLock
 
 from durable_mailbox import DurableRefused
+from posix_open_safe import atomic_write_bytes
 
 WITNESS_SCHEMA = 1
 
@@ -198,19 +199,10 @@ class FileBackedSnapshotWitness(MonotonicSnapshotWitness):
             separators=(",", ":"),
             ensure_ascii=True,
         )
-        tmp = self._path.with_name(f"{self._path.name}.tmp.{os.getpid()}")
-        fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        try:
-            with os.fdopen(fd, "w", encoding="ascii") as handle:
-                handle.write(payload)
-                handle.flush()
-                os.fsync(handle.fileno())
-            if os.name == "posix":
-                os.chmod(tmp, 0o600)
-            os.replace(tmp, self._path)
-        except Exception:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-            raise
+        atomic_write_bytes(
+            self._path,
+            payload.encode("ascii"),
+            mode=0o600,
+            refuse_symlink=True,
+            fsync_dir_after=True,
+        )

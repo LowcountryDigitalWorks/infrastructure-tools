@@ -91,3 +91,26 @@ Delivery into `IN_MAILBOX` is never promoted to `CHAT_STARTED`, `IR_PASS`, or ta
 2. **Stage 3 real-surface pilot admission:** First real pilot candidate remains `gm-dot` (Slack DM `D0CSVRFFMJ4`) + `gemini` poll-only with synthetic/public payloads only.
 3. **Optional `$0` Cloudflare Worker / Durable Object poke layer:** Evaluated as lowest-latency future off-host transport for payload-free `signal.json` / ETag pokes if cross-network real-time triggers are approved later.
 4. **Optional SQLite consolidation decision:** Keep separate `journal.sqlite` + `stage2_messenger.sqlite` or opt into `UnifiedRelayStore` (`LDW_UNIFIED_STORE_OPT_IN_V1`) after read-only parity verification (`#207` comment `7884330329`).
+
+## Release N — Atomic Write Hardening, SQLite Compaction & Structured Observability (2026-12-20)
+
+### Deep-Dive Research Findings & Trade-Offs
+- **POSIX atomic file-write safety (`O_NOFOLLOW`, `dir_fd`, `fsync`):** Static `lstat()` checks leave a TOCTOU symlink race window (as seen in `GHSA-w853-jp5j-5j7f`). `O_NOFOLLOW` protects only the leaf component, so anchoring parent directory traversal via `open_safe_dir()` (`O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`), using CSPRNG temp names with `O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC`, calling `os.fchmod()` on the open fd instead of path-based `chmod()`, replacing via `os.replace(..., src_dir_fd=..., dst_dir_fd=...)`, and `fsync`ing the parent directory fd closes both leaf-symlink races and post-rename power-loss entry loss.
+- **SQLite compaction & `VACUUM INTO` backup:** Because `UnifiedRelayStore` retains `journal_mode=DELETE` + `synchronous=EXTRA`, `VACUUM` rebuilds the single file without leaving `-wal`/`-shm` sidecars (unlike WAL mode where a trailing `wal_checkpoint(TRUNCATE)` is mandatory or disk usage doubles). Adding explicit `compact_and_verify()` (`VACUUM` + `PRAGMA integrity_check` + sidecar refusal + HMAC seal + witness check) and `backup_to()` (`VACUUM INTO ?` refusing existing/symlink targets, `0600` mode, read-only integrity check) keeps snapshots compact and idempotent.
+- **Zero-dep structured JSONL observability:** `relay_observability.py` standardizes single-line JSONL events (`ldw-relay-event-v1`) using `json.dumps` to block newline log injection, propagates 32-hex CSPRNG `correlation_id` values, recursively redacts sensitive key names and token prefixes (`Bearer`, `ghp_`, `github_pat_`, `xox*`, `whsec_`, `sk-`), preserves `wake_authority="NONE"`, and keeps in-memory buffers bounded (`JsonlEventSink`).
+- **Multi-agent polling & poison-message hygiene:** Combines existing RFC 9110 `ETag`/`If-None-Match` (`304`) conditional reads (`web_inbox_v0.py`), payload-free monotonic `signal.json` hooks (`event_signal.py`), restart-verified cursor recovery (`test_cursor_recovery.py`), and bounded exponential backoff with CSPRNG jitter (`dead_letter.py`).
+
+### Changes Landed in Release N
+- **`chat-relay/posix_open_safe.py`:** Added `fsync_directory()` and `atomic_write_bytes()` (CSPRNG temp name, `O_NOFOLLOW | O_CLOEXEC`, `os.fchmod`, `os.replace` with `dir_fd`, parent dir `os.fsync`, symlink/non-regular target refusal).
+- **`chat-relay/event_signal.py` & `chat-relay/snapshot_witness.py`:** Switched `write_signal_snapshot()` (`0644`) and `FileBackedSnapshotWitness._persist()` (`0600`) to `atomic_write_bytes()`.
+- **`chat-relay/unified_store.py`:** Added `compact_and_verify()` and `backup_to(dest_path)` (`VACUUM INTO ?`, read-only `integrity_check`, sidecar refusal).
+- **`chat-relay/relay_observability.py`:** New stdlib-only JSONL observability helper (`new_correlation_id`, `redact_sensitive`, `format_event_jsonl`, bounded `JsonlEventSink`).
+- **`chat-relay/relay_doctor.py`:** Registered `relay_observability` in `CORE_MODULES` (`19/19`) and added `posix_dir_fsync_available` runtime check.
+- **Tests:** Added `test_relay_observability.py` and targeted regression tests in `test_posix_open_safe.py`, `test_event_signal.py`, `test_snapshot_witness.py`, and `test_unified_store.py` (**269/269 discovery tests OK** under `-W error::ResourceWarning`).
+
+### Next Concrete Owner Gates (Post-Release N)
+1. **Grokbot webhook variant confirmation (Eddie):** Confirm `whsec_` base64 HMAC-SHA256 vs. Cursor-hosted `Authorization: Bearer` before admitting live wakes.
+2. **Stage 3 real-surface pilot admission:** First real pilot candidate remains `gm-dot` (Slack DM `D0CSVRFFMJ4`) + `gemini` poll-only with synthetic/public payloads only; Muse-Vesper stays at 5-min `poll_only` under `BO#458` admission hold.
+3. **Optional `$0` Cloudflare Worker / Durable Object poke layer:** Evaluated as future off-host transport for payload-free `signal.json` / ETag pokes if cross-network triggers are admitted later.
+4. **Optional SQLite consolidation decision:** Keep separate `journal.sqlite` + `stage2_messenger.sqlite` or opt into `UnifiedRelayStore` (`LDW_UNIFIED_STORE_OPT_IN_V1`) after read-only parity verification (`#207` comment `7884330329`).
+5. **Independent release review & live listener gate:** Source merges and BEATS CI proofs do not authorize enabling the disabled `systemd --user` template or standing listener; Rerun & Tailscale ACL remain deferred.
