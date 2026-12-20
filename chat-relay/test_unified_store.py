@@ -170,3 +170,63 @@ class UnifiedStoreTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestRestoreDrillReleaseP(unittest.TestCase):
+    def test_verify_backup_restore_drill_with_dedupe_and_witness(self):
+        import tempfile
+        from pathlib import Path
+        from snapshot_witness import FileBackedSnapshotWitness
+        from stage4_triggers import Stage4TriggerCoordinator
+        from unified_store import (
+            UNIFIED_STORE_OPT_IN,
+            UnifiedRelayStore,
+            verify_backup_restore_drill,
+        )
+
+        secret = b"synthetic-restore-drill-secret-01"
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            wit_path = base / "witness.json"
+            wit = FileBackedSnapshotWitness(wit_path)
+            udir = base / "unified"
+            store = UnifiedRelayStore(udir, secret, opt_in=UNIFIED_STORE_OPT_IN, witness=wit)
+            try:
+                store.apply_batch([
+                    ("s2_rooms", "ops-p", {"room_id": "ops-p"}),
+                    ("s2_cursors", "gm-dot:ops-p", {"next_after_seq": 1}),
+                    ("s2_messages", "msg-p-1", {"room_id": "ops-p", "seq": 1}),
+                ])
+                backup_path = base / "backup.sqlite"
+                binfo = store.backup_to(backup_path)
+                self.assertTrue(binfo["integrity_ok"])
+            finally:
+                store.close()
+
+            dedupe_path = base / "dedupe.json"
+            coord = Stage4TriggerCoordinator(master_secret=secret)
+            coord.ingest_event({
+                "event_id": "evt-p-1",
+                "event_type": "webhook",
+                "sender": "gm-dot",
+                "target": "gemini",
+                "responsibility_id": "resp-p",
+                "body": "synthetic payload",
+            })
+            coord.save_dedupe_state(dedupe_path)
+
+            report = verify_backup_restore_drill(
+                backup_path,
+                secret,
+                opt_in=UNIFIED_STORE_OPT_IN,
+                witness_path=wit_path,
+                expected_counts={"s2_rooms": 1, "s2_cursors": 1, "s2_messages": 1},
+                dedupe_state_path=dedupe_path,
+            )
+            self.assertTrue(report["ok"])
+            self.assertTrue(report["sqlite_integrity_ok"])
+            self.assertTrue(report["seal_verified"])
+            self.assertTrue(report["witness_checked"])
+            self.assertFalse(report["backup_mutated"])
+            self.assertEqual(report["dedupe_state"]["loaded"], 1)
+            self.assertEqual(report["sidecars_present"], [])

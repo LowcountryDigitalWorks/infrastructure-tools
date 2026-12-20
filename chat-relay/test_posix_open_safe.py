@@ -97,3 +97,50 @@ class AtomicWriteBytesTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestAdvisoryFileLockReleaseP(unittest.TestCase):
+    def test_advisory_lock_no_trunc_and_mutual_exclusion(self):
+        import os
+        import stat
+        import tempfile
+        from pathlib import Path
+        from posix_open_safe import advisory_file_lock
+
+        if os.name != "posix":
+            self.skipTest("POSIX flock test")
+        with tempfile.TemporaryDirectory() as tmp:
+            lock_file = Path(tmp) / "relay.lock"
+            lock_file.write_bytes(b"keep-me")
+            with advisory_file_lock(lock_file, timeout_s=0.5) as info:
+                self.assertTrue(info["locked"])
+                self.assertEqual(info["backend"], "fcntl.flock")
+                # Must never truncate pre-existing lockfile content
+                self.assertEqual(lock_file.read_bytes(), b"keep-me")
+                self.assertEqual(stat.S_IMODE(os.lstat(lock_file).st_mode), 0o600)
+                # Second exclusive lock attempt must time out with 423
+                with self.assertRaises(RelayError) as ctx:
+                    with advisory_file_lock(lock_file, timeout_s=0.05, poll_interval_s=0.01):
+                        pass
+                self.assertEqual(ctx.exception.status, 423)
+            # Lockfile retained after release (no unlink race)
+            self.assertTrue(lock_file.exists())
+
+    def test_advisory_lock_refuses_symlink(self):
+        import os
+        import tempfile
+        from pathlib import Path
+        from posix_open_safe import advisory_file_lock
+
+        if os.name != "posix":
+            self.skipTest("POSIX symlink test")
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "real.txt"
+            target.write_text("victim", encoding="ascii")
+            link = Path(tmp) / "evil.lock"
+            link.symlink_to(target)
+            with self.assertRaises(RelayError) as ctx:
+                with advisory_file_lock(link):
+                    pass
+            self.assertEqual(ctx.exception.code, "SYMLINK_REFUSED")
+            self.assertEqual(target.read_text(encoding="ascii"), "victim")
