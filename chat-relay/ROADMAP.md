@@ -209,3 +209,33 @@ Delivery into `IN_MAILBOX` is never promoted to `CHAT_STARTED`, `IR_PASS`, or ta
 3. **Stage 3 real-surface pilot admission:** `gm-dot` (Slack DM `D0CSVRFFMJ4`) + `gemini` poll-only with synthetic/public payloads; Muse-Vesper remains 5-min `poll_only` under `BO#458` admission hold.
 4. **Optional SQLite consolidation decision:** Keep separate legacy DBs or opt into `UnifiedRelayStore` (`LDW_UNIFIED_STORE_OPT_IN_V1`) after read-only parity verification.
 5. **Independent release review & live listener gate:** `systemd --user` template remains disabled by default; Rerun & Tailscale ACL remain deferred.
+
+
+## Release S — Strict Config Loader, Preflight Doctor Bundle & DST/Soak Stress Tests (2026-12-20)
+
+### BEATS Proof Receipt Update (`#207` Comment `7894074729`, 15:34 ET)
+- **Runner recovered — all four previously queued exact-merge host proofs are now terminal `success` (no redispatch):**
+  - **Release O** (`dfe00e22bfc99beadf6057286fc7ccb5d67e229b`): [run `50666930754`](https://github.com/LowcountryDigitalWorks/infrastructure-tools/actions/runs/50666930754) — `success`
+  - **Release P** (`c3e34da4abde5658eff89514ccd74fe22ff68f04`): [run `50668926888`](https://github.com/LowcountryDigitalWorks/infrastructure-tools/actions/runs/50668926888) — `success`
+  - **Release Q** (`db814c13de8805bae5c8916f42dfbae8b171d2b2`): [run `50670253978`](https://github.com/LowcountryDigitalWorks/infrastructure-tools/actions/runs/50670253978) — `success`
+  - **Release R** (`02cc96d043973196baf00ef7ed7b29cd0c2aa898`): [run `50671795994`](https://github.com/LowcountryDigitalWorks/infrastructure-tools/actions/runs/50671795994) — `success`
+- Each exact merge also retains terminal `success` Secret Scan, JavaScript CodeQL, and C# CodeQL. Per `#207` comment `7894074729`, this closes the offline-runner ambiguity only — it does **not** supply the missing author-excluded approving review for Q/R or authorize a standing listener / production acceptance.
+
+### Deep-Dive Research Findings & Trade-Offs
+- **Fail-closed env/config loader (`relay_config.py`):** Per Python typed-config and env-var security best practices, runtime config should validate early against an explicit allowlist, bound numeric ranges, avoid logging raw values, and refuse secret-bearing keys in non-secret config loaders. `LDW_RELAY_*` parsing uses strict regex/type validation, `ZoneInfo` verification, path-traversal refusal (`..`, NUL bytes), secret-key rejection (`TOKEN`, `SECRET`, `API_KEY`, `PASSWORD`, `AUTH`, etc.) without echoing values, and hard-blocks `LDW_RELAY_STANDING_LISTENER_ENABLED=true` while the live-listener gate remains held.
+- **`America/New_York` DST boundary hygiene:** Using Python `zoneinfo` (PEP 615) and `fold` (PEP 495), spring-forward gap times (`2026-03-08 02:30`) fail UTC round-trip equality while fall-back overlaps (`2026-11-01 01:30`, `fold=0` EDT vs. `fold=1` EST) are exactly `3600s` apart in UTC. Always computing TTL/expiry in monotonic UTC epoch seconds prevents duplicate-suppression bugs across both transitions.
+- **Concurrent advisory-lock soak testing:** Single passing runs hide race conditions. A 10-thread barrier-synchronized stress test (`100` operations across `EventSignaler.write_signal_snapshot()`, `RotatingJsonlFileSink.emit()`, and `Stage4TriggerCoordinator.save_dedupe_state()`) proves zero torn JSON, zero leftover `.tmp` files, and clean rotation under `advisory_file_lock()`.
+- **Unified redacted preflight bundle (`relay_doctor.py`):** Extending `relay_doctor.py` with `check_config()`, `correlation_id`, `redact_sensitive()` JSON output, `signal.json` world-writable checks, `.lock` sidecar inventory, and read-only `PRAGMA quick_check;` (`mode=ro` URI, zero mutation, symlinks skipped) gives operators one safe, single-command diagnostic bundle.
+
+### Changes Landed in Release S
+- **`chat-relay/relay_config.py` (new) + `test_relay_config.py`:** Strict, zero-dep `LDW_RELAY_*` loader with fail-closed allowlist, secret rejection, bounds checking, timezone/path validation, standing-listener hold enforcement, and `to_safe_dict()`.
+- **`chat-relay/test_soak_dst.py` (new):** `America/New_York` 2026 spring-forward/fall-back UTC monotonicity tests + 10-thread concurrent lock-serialized writer soak test.
+- **`chat-relay/relay_doctor.py` + `test_relay_doctor.py`:** Registered `relay_config` (`21/21` core modules), added `check_config()`, `correlation_id`, `redact_sensitive()` JSON output, `signal.json` permission warning, `.lock` sidecar inventory, and read-only SQLite `PRAGMA quick_check;`.
+- **`chat-relay/README.md` & `chat-relay/ROADMAP.md`:** Updated module map (`21` core modules), Release S summary, and O/P/Q/R terminal BEATS receipts.
+
+### Next Concrete Owner Gates (Post-Release S)
+1. **Author-excluded review disposition for Q/R/S (`#379`, `#380`, Release S PR):** Obtain independent human/reviewer approval where required before standing use (Copilot quota notices are not approvals).
+2. **Grokbot webhook variant confirmation (Eddie):** Confirm `whsec_` HMAC-SHA256 vs. Cursor-hosted `Authorization: Bearer` (both offline verifiers ready in `webhook_verify.py`).
+3. **Stage 3 real-surface pilot admission:** `gm-dot` (Slack DM `D0CSVRFFMJ4`) + `gemini` poll-only with synthetic/public payloads; Muse-Vesper remains 5-min `poll_only` under `BO#458` admission hold.
+4. **Optional SQLite consolidation decision:** Keep separate legacy DBs or opt into `UnifiedRelayStore` (`LDW_UNIFIED_STORE_OPT_IN_V1`) after read-only parity verification.
+5. **Independent release review & live listener gate:** `systemd --user` template remains disabled by default; Rerun & Tailscale ACL remain deferred.
