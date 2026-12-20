@@ -13,6 +13,9 @@ node_modules/
 __pycache__/
 *.pyc
 
+# Commander Windows release bundles
+commander/windows/dist/
+
 # Machine-local configuration and credentials
 .env
 .env.*
