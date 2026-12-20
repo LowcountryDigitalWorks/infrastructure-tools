@@ -4,7 +4,7 @@ Checks runtime health without mutating state, printing secrets, or starting
 any standing listener:
 - Python & SQLite runtime versions and hardening PRAGMA support.
 - POSIX `O_NOFOLLOW` / `open_safe_dir` availability.
-- Import integrity of all core `chat-relay` stdlib modules (`22/22`).
+- Import integrity of all core `chat-relay` stdlib modules (`23/23`).
 - Strict `LDW_RELAY_*` config validation (`relay_config.load_relay_config()`).
 - Stage 3 registry guardrails (all admitted participants `poll_only` /
   `wake_authority == "NONE"`, including lifted `muse`/`vesper` and `codex`).
@@ -31,6 +31,7 @@ from urllib.parse import quote
 from posix_open_safe import supports_posix_nofollow
 from relay_config import ConfigError, load_relay_config
 from relay_observability import new_correlation_id, redact_sensitive
+from release_manifest import ManifestError, load_manifest_file, verify_manifest
 from stage3_adapters import EXCLUDED_PRINCIPALS, default_participant_registry
 
 CORE_MODULES = (
@@ -56,6 +57,7 @@ CORE_MODULES = (
     "webhook_verify",
     "relay_config",
     "release_manifest",
+    "webhook_dedupe",
 )
 
 SQLITE_DB_SUFFIXES = (".sqlite", ".sqlite3", ".db")
@@ -222,13 +224,42 @@ def inspect_store_dir(store_dir: Path) -> dict[str, Any]:
     }
 
 
-def run_doctor(*, store_dir: Path | None = None) -> dict[str, Any]:
+def check_manifest(manifest_path: Path, *, manifest_root: Path | None = None) -> dict[str, Any]:
+    target_root = manifest_root if manifest_root is not None else Path(__file__).resolve().parent
+    try:
+        manifest = load_manifest_file(manifest_path)
+        res = verify_manifest(target_root, manifest)
+    except (ManifestError, OSError, ValueError) as exc:
+        return {"ok": False, "path": str(manifest_path), "root": str(target_root), "error": str(exc)}
+    return {
+        "ok": bool(res.get("ok")),
+        "path": str(manifest_path),
+        "root": str(target_root),
+        "error": None,
+        "missing": res.get("missing", []),
+        "modified": res.get("modified", []),
+        "unexpected": res.get("unexpected", []),
+        "symlinks": res.get("symlinks", []),
+    }
+
+
+def run_doctor(
+    *,
+    store_dir: Path | None = None,
+    manifest_path: Path | None = None,
+    manifest_root: Path | None = None,
+) -> dict[str, Any]:
     correlation_id = new_correlation_id()
     runtime = check_runtime()
     imports = check_imports()
     config = check_config()
     registry = check_registry()
     store = inspect_store_dir(store_dir) if store_dir is not None else None
+    manifest = (
+        check_manifest(manifest_path, manifest_root=manifest_root)
+        if manifest_path is not None
+        else None
+    )
     checks_ok = runtime["ok"] and imports["ok"] and config["ok"] and registry["ok"]
     warnings: list[str] = []
     if store is not None:
@@ -239,6 +270,8 @@ def run_doctor(*, store_dir: Path | None = None) -> dict[str, Any]:
             checks_ok = False
         elif any("quick_check failed" in w for w in store["warnings"]):
             checks_ok = False
+    if manifest is not None and not manifest["ok"]:
+        checks_ok = False
     return {
         "ok": checks_ok,
         "strict_ok": checks_ok and not warnings,
@@ -251,6 +284,7 @@ def run_doctor(*, store_dir: Path | None = None) -> dict[str, Any]:
         "config": config,
         "registry": registry,
         "store_dir": store,
+        "manifest": manifest,
     }
 
 
@@ -273,6 +307,12 @@ def _format_human(report: dict[str, Any]) -> str:
             f"sqlite_files={len(sd['sqlite_files'])} locks={len(sd['lock_files'])} "
             f"signal_mode={sd['signal_mode_octal']} symlinks={len(sd['symlinks'])}"
         )
+    if report.get("manifest") is not None:
+        mf = report["manifest"]
+        lines.append(
+            f"  Manifest: ok={mf['ok']} path={mf['path']}"
+            + (f" ({mf['error']})" if mf.get("error") else "")
+        )
     for w in report["warnings"]:
         lines.append(f"  WARN: {w}")
     for mod, err in sorted(imp["failures"].items()):
@@ -286,6 +326,8 @@ def build_parser() -> argparse.ArgumentParser:
         description="Read-only diagnostics for LDW Chat Relay (no secrets, no listener).",
     )
     parser.add_argument("--store-dir", default=None, help="Optional directory to inspect read-only.")
+    parser.add_argument("--manifest", default=None, help="Optional release manifest JSON to verify read-only.")
+    parser.add_argument("--manifest-root", default=None, help="Optional root directory for --manifest verification.")
     parser.add_argument("--json", action="store_true", help="Emit redacted JSON output.")
     parser.add_argument("--strict", action="store_true", help="Exit non-zero if any warnings exist.")
     return parser
@@ -294,7 +336,9 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     sdir = Path(args.store_dir) if args.store_dir else None
-    report = run_doctor(store_dir=sdir)
+    mpath = Path(args.manifest) if args.manifest else None
+    mroot = Path(args.manifest_root) if args.manifest_root else None
+    report = run_doctor(store_dir=sdir, manifest_path=mpath, manifest_root=mroot)
     if args.json:
         safe_report = redact_sensitive(report)
         print(json.dumps(safe_report, sort_keys=True, ensure_ascii=True))

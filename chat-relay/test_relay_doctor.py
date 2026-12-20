@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import relay_doctor
+from release_manifest import generate_manifest, write_manifest_file
 
 
 class RelayDoctorTests(unittest.TestCase):
@@ -101,6 +102,26 @@ class RelayDoctorTests(unittest.TestCase):
             res = relay_doctor.check_imports(("fake_mod",))
         self.assertFalse(res["ok"])
         self.assertIn("fake_mod", res["failures"])
+
+
+    def test_manifest_check_passes_and_catches_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            mroot = Path(tmp) / "bundle"
+            mroot.mkdir(mode=0o700)
+            sample = mroot / "a.py"
+            sample.write_text("x = 1\n", encoding="utf-8")
+            mpath = Path(tmp) / "manifest.json"
+            write_manifest_file(mpath, generate_manifest(mroot))
+
+            ok_report = relay_doctor.run_doctor(manifest_path=mpath, manifest_root=mroot)
+            self.assertTrue(ok_report["ok"])
+            self.assertTrue(ok_report["manifest"]["ok"])
+
+            sample.write_text("x = 2\n", encoding="utf-8")
+            bad_report = relay_doctor.run_doctor(manifest_path=mpath, manifest_root=mroot)
+            self.assertFalse(bad_report["ok"])
+            self.assertFalse(bad_report["manifest"]["ok"])
+            self.assertIn("a.py", bad_report["manifest"]["modified"])
 
 
 if __name__ == "__main__":
