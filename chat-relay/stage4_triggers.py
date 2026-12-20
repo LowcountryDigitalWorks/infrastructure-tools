@@ -41,6 +41,47 @@ EVENT_TYPES = frozenset({"email", "webhook", "event"})
 SCHEDULE_STATES = frozenset({"ACTIVE", "DISABLED", "CANCELLED"})
 OCCURRENCE_STATES = frozenset({"SCHEDULED", "MISFIRED_SKIPPED", "DUE", "CANCELLED"})
 
+# Recommended read-only per-surface polling/trigger floors (seconds).
+# Reflects verified platform caps without starting any standing listener.
+RECOMMENDED_POLL_FLOORS_S: dict[str, dict[str, int | str | None]] = {
+    "muse": {
+        "min_safe_auth_poll_s": 300,
+        "agent_cron_floor_s": 60,
+        "unauth_hook_floor_s": 5,
+        "note": "Free-plan weekly quota caveat; prefer >=5s signal.json ETag hook before waking an agent turn.",
+    },
+    "vesper": {
+        "min_safe_auth_poll_s": 300,
+        "agent_cron_floor_s": 60,
+        "unauth_hook_floor_s": 5,
+        "note": "Free-plan weekly quota caveat; prefer >=5s signal.json ETag hook before waking an agent turn.",
+    },
+    "gm-dot": {
+        "min_safe_auth_poll_s": 3600,
+        "agent_cron_floor_s": 3600,
+        "unauth_hook_floor_s": None,
+        "note": "Hourly America/New_York verified; 15m (900s) only after admission and measurement.",
+    },
+    "grokbot": {
+        "min_safe_auth_poll_s": 900,
+        "agent_cron_floor_s": 60,
+        "unauth_hook_floor_s": None,
+        "note": "Routine Webhook async 202 variant (whsec_ HMAC vs Cursor Bearer) unconfirmed.",
+    },
+    "codex": {
+        "min_safe_auth_poll_s": 300,
+        "agent_cron_floor_s": 300,
+        "unauth_hook_floor_s": None,
+        "note": "GH cron floor 5m; CI proof does not wake Codex.",
+    },
+    "gemini": {
+        "min_safe_auth_poll_s": 3600,
+        "agent_cron_floor_s": 3600,
+        "unauth_hook_floor_s": None,
+        "note": "Tool-invoked poll-only; no standing inbound relay wake.",
+    },
+}
+
 
 def _non_empty_token(value: object, error_code: str) -> str:
     if type(value) is not str:
