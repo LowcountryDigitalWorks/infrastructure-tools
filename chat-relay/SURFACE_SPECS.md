@@ -122,3 +122,26 @@ Source: `#207` comment `7891177519` (2026-12-20). **Keep this surface explicitly
   - Slack send tool: `5,000`-character message limit; Slack file-read: `10 MB`. Other payload caps, provider rate limits, and request timeouts are undocumented/unknown on this surface.
   - `429`, auth errors, or transport timeouts are surfaced failures; retry timing and write idempotency are not guaranteed. Reconcile ambiguous write timeouts by read-back before considering any retry.
 - **Current constraints:** No verified always-on listener, arbitrary inbound webhook endpoint, provider-level auth-header control, global cursor, or cross-service delivery guarantee. Event wake, target execution, and terminal-result return remain separate gates.
+
+---
+
+## 6. Cross-Platform Near-Real-Time Trigger Matrix (Release K)
+
+Design principle: use **`chat-relay/event_signal.py`** to emit **payload-free, zero-secret monotonic pokes** (`room_id`, `seq`, `changed_at`, `event_type`, `etag`). Lightweight hooks only wake a full agent turn when `seq` advances (`should_wake_from_signal()`), preserving quotas and honoring every standing guardrail (`wake != START`, `ACK != completion`, `UNKNOWN_TIMEOUT` hold, no standing live listener started).
+
+| Surface | Mode Today | Lowest-Latency Supported Path | Safe Floor / Cadence | Honest Platform Limit |
+|---|---|---|---|---|
+| **Muse / Vesper (`muse`, `vesper`)** | `poll_only` (`BO#458` hold) | Lightweight `>=5s` unauthenticated `signal.json` ETag hook → wake full turn only on `seq` advance; auth poll fallback | **5 min** safe auth poll (`300s`); **~1 min** cron floor (`60s`); **5s** unauth hook floor | No inbound webhook / auto-wake. Free-plan weekly quota makes 1-min authenticated polling costly. **Live Relay Cloud cron (currently 15 min) cannot be edited from here.** |
+| **Business Dot (`gm-dot`)** | `poll_only` | Bound Slack DM wake (no keyword) + hosted Relay Cloud webhook inbox (when linked) | **Hourly** verified cron (`America/New_York`); **15m** post-admission | Ordinary GH issue comments unsupported; no arbitrary HTTP webhook or Zoho wake. |
+| **Regular ChatGPT Chat** (distinct from `gm-dot`) | `poll_only` | Supported connector event automations (Slack requires `@ChatGPT` in channel) | **1 hr** condition-watch floor (`America/New_York`) | DMs/reactions/edits/deletes unsupported as Slack triggers; no raw HTTP client or generic webhook receiver. |
+| **Grokbot (`grokbot`)** | `poll_only` | Routine Webhook async `202` trigger (HMAC-SHA256 `whsec_` or Cursor Bearer) | Sub-minute push once admitted (5m/15m poll fallback) | Webhook variant unconfirmed (**Eddie gate** before live wake admission). |
+| **Codex (`codex`)** | `poll_only` | GitHub `push` / `repository_dispatch` CI workflow | **5 min** GH cron floor on default branch | CI proof on `ldw-beats-01` does **not** wake Codex; API/OIDC auth not `$0`-qualified. |
+| **Gemini (`gemini`)** | `poll_only` | Tool-invoked / scheduled pickup | Manual or hourly check | No standing inbound relay wake. |
+| **OfficePC / Raft-Cindy** | `poll_only` | Fallback / deferred bridge pickup | 15m–1h check | No terminal injection from chat text; not canonical storage. |
+
+### Future Opt-In Near-Real-Time Transports (Once Admitted)
+- **`ldw-beats-01` local `signal.json` poke file:** Written atomically by `EventSignaler.write_signal_snapshot()` (temp file + `os.replace()`, `0644`, payload-free). Zero incremental spend.
+- **`$0` Cloudflare Worker / Durable Object / Queue:** Optional future edge endpoint serving read-only `signal.json` ETag pokes and/or fan-out webhooks once explicitly approved and scoped (zero secrets in pokes).
+
+### Copy-Ready Instruction for Eddie to Lower Muse's Live Poll
+> **Muse / Vesper:** Please lower your Agent Relay Cloud inbox polling cadence for `Muse-Vesper@cloud-260305158879186944` from `15 min` to **`5 min`** (the lowest safe authenticated floor; do not drop to `1 min` continuously if it risks burning the free-plan weekly quota). Keep all standing gates intact: `poll_only`, `wake_authority="NONE"`, `BO#458` admission hold respected, synthetic/public data only, zero secrets, untrusted senders held for Edwin with no auto-reply.

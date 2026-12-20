@@ -173,7 +173,7 @@ def default_participant_registry() -> dict[str, PrincipalBinding]:
             wake_authority="NONE",
             delivery_status=STATUS_NOTICE,
             excluded=False,
-            surface_note="#207 exclusion lifted by Eddie (2026-12-20); poll-only under BO#458; needs front-door adapter for Gate A HMAC.",
+            surface_note="#207 exclusion lifted (2026-12-20); poll-only under BO#458; 5m safe auth poll floor (1m cron / 5s unauth hook; free-plan quota caveat); needs front-door adapter for Gate A HMAC.",
         ),
         PrincipalBinding(
             principal_id="vesper",
@@ -182,7 +182,7 @@ def default_participant_registry() -> dict[str, PrincipalBinding]:
             wake_authority="NONE",
             delivery_status=STATUS_NOTICE,
             excluded=False,
-            surface_note="#207 exclusion lifted by Eddie (2026-12-20); poll-only under BO#458; needs front-door adapter for Gate A HMAC.",
+            surface_note="#207 exclusion lifted (2026-12-20); poll-only under BO#458; 5m safe auth poll floor (1m cron / 5s unauth hook; free-plan quota caveat); needs front-door adapter for Gate A HMAC.",
         ),
     )
     return {entry.principal_id: entry for entry in entries}

@@ -61,3 +61,12 @@ All eight PRs merged cleanly in exact order with **5/5 green CI** on every PR an
 - **Codex**: `poll_only` / `wake_authority: "NONE"`; GitHub CI does not wake Codex; checkout is not a queue; API/OIDC auth not `$0`-qualified. See `chat-relay/SURFACE_SPECS.md`.
 
 Delivery into `IN_MAILBOX` is never promoted to `CHAT_STARTED`, `IR_PASS`, or task completion without an explicit recipient `START` receipt carrying a `native_run_id`.
+
+## Release K — Near-Real-Time Event Signaler & Trigger Matrix (2026-12-20)
+
+- **`chat-relay/event_signal.py` (+ `test_event_signal.py`):** Zero-dependency, opt-in, **payload-free monotonic event/poke signaler** emitting only `room_id`, `seq`, `changed_at`, `event_type`, and deterministic `etag` (never message bodies or credentials).
+  - Burst coalescing / debounce windows and per-surface rate-limit floors (`DEFAULT_SURFACE_SIGNAL_PROFILES`).
+  - Muse / Vesper recommended polling metadata updated in `stage3_adapters.py` and `stage4_triggers.py` (`RECOMMENDED_POLL_FLOORS_S`) to the **5 min safe auth poll floor** (documenting **~1 min** cron floor and **5s** unauth hook floor with free-plan quota caveat).
+  - Atomic `signal.json` + ETag snapshot writer (temp file + `os.replace()`) and `should_wake_from_signal()` helper so lightweight `>=5s` hooks only wake a full agent turn when `seq` advances.
+  - Preserves all invariants: `wake != START`, `ACK != completion`, `UNKNOWN_TIMEOUT` hold, duplicate no-op, conflict `409`, sequence regression `409`, zero standing listener, zero external deps, synthetic/public data only.
+- **Cross-Platform Near-Real-Time Trigger Matrix:** See `chat-relay/SURFACE_SPECS.md` Section 6 (including copy-ready instruction for Eddie to lower Muse's live Agent Relay Cloud poll from 15 min to 5 min, and future opt-in `$0` Cloudflare Worker/Durable Object or `ldw-beats-01` local `signal.json` transports).
