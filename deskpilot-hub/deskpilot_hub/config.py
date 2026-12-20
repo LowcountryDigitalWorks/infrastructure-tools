@@ -19,6 +19,8 @@ REFRESH_FILE = "refresh_tokens.json"
 AUDIT_FILE = "audit.jsonl"
 SESSIONS_FILE = "sessions.json"
 SETUP_TOKENS_FILE = "setup_tokens.json"
+ELEVATED_FILE = "elevated.json"
+PASSKEYS_FILE = "passkeys.json"
 LEGACY_PASSPHRASE_FILE = "owner.passphrase"
 
 DEFAULT_HOST = "127.0.0.1"

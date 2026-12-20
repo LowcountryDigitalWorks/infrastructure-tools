@@ -9,7 +9,15 @@ from typing import Any
 from deskpilot_hub import SERVICE_NAME, __version__
 from deskpilot_hub.audit import AuditLog
 from deskpilot_hub.errors import HubError
-from deskpilot_hub.targets import COMMANDER_OPERATIONS, TargetRegistry, dispatch_operation, probe_health
+from deskpilot_hub.elevated import ELEVATED_SCOPES, ElevatedStore
+from deskpilot_hub.targets import (
+    COMMANDER_OPERATIONS,
+    FORBIDDEN_ARG_KEYS,
+    TargetRegistry,
+    dispatch_elevated,
+    dispatch_operation,
+    probe_health,
+)
 
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26")
 MAX_FRAME = 65536
@@ -25,6 +33,12 @@ MUTATING_ANNOTATIONS = {
     "destructiveHint": False,
     "openWorldHint": False,
 }
+DESTRUCTIVE_ANNOTATIONS = {
+    "readOnlyHint": False,
+    "destructiveHint": True,
+    "idempotentHint": False,
+    "openWorldHint": False,
+}
 READ_ONLY_TOOLS = frozenset({
     "deskpilot_list_targets",
     "deskpilot_target_health",
@@ -32,6 +46,7 @@ READ_ONLY_TOOLS = frozenset({
     "deskpilot_process_read",
     "deskpilot_fs_read",
     "deskpilot_run_fixed_canary",
+    "deskpilot_elevated_status",
 })
 
 HUB_TOOLS = (
@@ -69,6 +84,55 @@ HUB_TOOLS = (
             "required": ["target", "operation"],
             "additionalProperties": False,
         },
+        "annotations": MUTATING_ANNOTATIONS,
+    },
+    {
+        "name": "deskpilot_elevated_status",
+        "description": "Return active elevated leases and pending owner approval requests. Standard Mode remains fail-closed.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+        "annotations": READ_ONLY_ANNOTATIONS,
+    },
+    {
+        "name": "deskpilot_elevated_request",
+        "description": (
+            "Create a pending owner approval request for a time-boxed elevated lease. "
+            "Never auto-approves. Scopes: service_status, service_restart, system_diagnostics, extended_fs_read."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": {"type": "string"},
+                "scope": {"type": "string", "enum": sorted(ELEVATED_SCOPES)},
+                "reason": {"type": "string"},
+                "ttl_minutes": {"type": "integer", "minimum": 1, "maximum": 60},
+            },
+            "required": ["target", "scope", "reason"],
+            "additionalProperties": False,
+        },
+        "annotations": MUTATING_ANNOTATIONS,
+    },
+    {
+        "name": "deskpilot_elevated_call",
+        "description": (
+            "Execute an allowlisted elevated operation against a named target only when an "
+            "active owner-approved lease matches both target and scope. Arbitrary shell is refused."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": {"type": "string"},
+                "scope": {"type": "string", "enum": sorted(ELEVATED_SCOPES)},
+                "arguments": {"type": "object"},
+            },
+            "required": ["target", "scope"],
+            "additionalProperties": False,
+        },
+        "annotations": DESTRUCTIVE_ANNOTATIONS,
+    },
+    {
+        "name": "deskpilot_elevated_revoke",
+        "description": "Revoke all active elevated leases immediately (kill switch).",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
         "annotations": MUTATING_ANNOTATIONS,
     },
 )
@@ -135,9 +199,10 @@ class McpSessionStore:
 
 
 class McpDispatcher:
-    def __init__(self, registry: TargetRegistry, audit: AuditLog):
+    def __init__(self, registry: TargetRegistry, audit: AuditLog, elevated: ElevatedStore | None = None):
         self.registry = registry
         self.audit = audit
+        self.elevated = elevated
         self.sessions = McpSessionStore()
 
     def handle_rpc(self, message: object, session_id: str | None) -> tuple[dict | None, str | None, int]:
@@ -218,10 +283,12 @@ class McpDispatcher:
             }
         except HubError as exc:
             self.audit.write("mcp.tool_error", tool=name, error=exc.code)
-            return self._tool_error(message.get("id"), exc.code)
+            return self._tool_error(message.get("id"), exc.code, extra=exc.extra)
 
-    def _tool_error(self, request_id: object, code: str) -> dict:
+    def _tool_error(self, request_id: object, code: str, extra: dict | None = None) -> dict:
         payload = {"error": code}
+        if extra:
+            payload.update(extra)
         return {
             "jsonrpc": "2.0",
             "id": request_id,
@@ -263,6 +330,72 @@ class McpDispatcher:
             target = self.registry.get(arguments["target"])
             result = dispatch_operation(target, arguments["operation"], arguments.get("arguments") or {})
             return {"target": target.name, "operation": arguments["operation"], "result": result}
+        if name == "deskpilot_elevated_status":
+            if arguments:
+                raise HubError("UNKNOWN_ARGUMENT_FIELD")
+            if self.elevated is None:
+                raise HubError("ELEVATED_UNAVAILABLE", status=500)
+            return self.elevated.status()
+        if name == "deskpilot_elevated_request":
+            extra = set(arguments) - {"target", "scope", "reason", "ttl_minutes"}
+            if extra or "target" not in arguments or "scope" not in arguments or "reason" not in arguments:
+                raise HubError("MALFORMED_ARGUMENTS")
+            if self.elevated is None:
+                raise HubError("ELEVATED_UNAVAILABLE", status=500)
+            self.registry.get(arguments["target"])
+            result = self.elevated.request(
+                target=arguments["target"],
+                scope=arguments["scope"],
+                reason=arguments["reason"],
+                ttl_minutes=arguments.get("ttl_minutes"),
+            )
+            self.audit.write(
+                "elevated.request",
+                approval_id=result["approval_id"],
+                target=result["target"],
+                scope=result["scope"],
+                status=result["status"],
+            )
+            return result
+        if name == "deskpilot_elevated_call":
+            extra = set(arguments) - {"target", "scope", "arguments"}
+            if extra or "target" not in arguments or "scope" not in arguments:
+                raise HubError("MALFORMED_ARGUMENTS")
+            nested = arguments.get("arguments") or {}
+            if not isinstance(nested, dict):
+                raise HubError("MALFORMED_ARGUMENTS")
+            if set(nested) & FORBIDDEN_ARG_KEYS:
+                raise HubError("IDENTITY_INJECTION_REFUSED")
+            if self.elevated is None:
+                raise HubError("ELEVATED_UNAVAILABLE", status=500)
+            target = self.registry.get(arguments["target"])
+            try:
+                lease = self.elevated.require_lease(target.name, str(arguments["scope"]))
+            except HubError as exc:
+                self.audit.write(
+                    "elevated.call_denied",
+                    target=target.name,
+                    scope=str(arguments["scope"]),
+                    status=exc.code,
+                )
+                raise
+            result = dispatch_elevated(target, arguments["scope"], nested, lease)
+            self.audit.write(
+                "elevated.call",
+                target=target.name,
+                scope=str(arguments["scope"]),
+                lease_id=lease.get("lease_id"),
+                status="ok",
+            )
+            return {"target": target.name, "scope": arguments["scope"], "result": result}
+        if name == "deskpilot_elevated_revoke":
+            if arguments:
+                raise HubError("UNKNOWN_ARGUMENT_FIELD")
+            if self.elevated is None:
+                raise HubError("ELEVATED_UNAVAILABLE", status=500)
+            count = self.elevated.revoke_all()
+            self.audit.write("elevated.revoke_all", revoked=count, status="ok")
+            return {"revoked": count, "mode": "standard"}
         if name.startswith("deskpilot_"):
             operation = name.removeprefix("deskpilot_")
             if operation in COMMANDER_OPERATIONS:

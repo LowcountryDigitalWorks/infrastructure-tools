@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 from dataclasses import dataclass
 from http.client import HTTPConnection, HTTPSConnection
 from pathlib import Path
@@ -222,22 +223,26 @@ def remote_request(target: Target, method: str, path: str, body: dict | None = N
 
 def probe_health(target: Target) -> dict[str, Any]:
     if not target.enabled:
-        return {"status": "disabled", "reachable": False}
+        return {"status": "disabled", "reachable": False, "latency_ms": None}
     last_error = "TARGET_OFFLINE"
+    started = time.perf_counter()
     for path in ("/healthz", "/health"):
         try:
             payload = remote_request(target, "GET", path)
             status = payload.get("status", "ok")
+            latency_ms = int((time.perf_counter() - started) * 1000)
             return {
                 "status": status if isinstance(status, str) else "ok",
                 "reachable": True,
+                "latency_ms": latency_ms,
                 "service": payload.get("service") if isinstance(payload.get("service"), str) else None,
             }
         except HubError as exc:
             last_error = exc.code
             if exc.code in {"TARGET_DISABLED", "TARGET_UNAUTHORIZED"}:
                 break
-    return {"status": last_error, "reachable": False}
+    latency_ms = int((time.perf_counter() - started) * 1000)
+    return {"status": last_error, "reachable": False, "latency_ms": latency_ms}
 
 
 def dispatch_operation(target: Target, operation: object, arguments: object) -> dict[str, Any]:
@@ -257,4 +262,38 @@ def dispatch_operation(target: Target, operation: object, arguments: object) -> 
         "POST",
         "/v1/tools/call",
         {"tool": operation, "arguments": arguments},
+    )
+
+
+def dispatch_elevated(target: Target, scope: object, arguments: object, lease: dict) -> dict[str, Any]:
+    if not isinstance(scope, str) or scope not in {
+        "service_status",
+        "service_restart",
+        "system_diagnostics",
+        "extended_fs_read",
+    }:
+        raise HubError("ELEVATED_SCOPE_INVALID")
+    if arguments is None:
+        arguments = {}
+    if not isinstance(arguments, dict):
+        raise HubError("MALFORMED_ARGUMENTS")
+    extra = set(arguments) & FORBIDDEN_ARG_KEYS
+    if extra:
+        raise HubError("IDENTITY_INJECTION_REFUSED")
+    if "typed_tools" not in target.capabilities and "commander" not in target.capabilities:
+        raise HubError("TARGET_CAPABILITY_MISSING", status=403)
+    return remote_request(
+        target,
+        "POST",
+        "/v1/elevated/call",
+        {
+            "operation": scope,
+            "arguments": arguments,
+            "lease": {
+                "lease_id": lease.get("lease_id"),
+                "target": lease.get("target"),
+                "scope": lease.get("scope"),
+                "expires_at": lease.get("expires_at"),
+            },
+        },
     )

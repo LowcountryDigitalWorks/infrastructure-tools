@@ -15,7 +15,7 @@ from conftest import ISSUER, authorize, issue_tokens, pkce_pair, register_client
 def test_healthz_unauthenticated(hub):
     status, _, body = hub["client"].json("GET", "/healthz")
     assert status == 200
-    assert body == {"service": "deskpilot-hub", "status": "ok", "version": "0.1.0"}
+    assert body == {"service": "deskpilot-hub", "status": "ok", "version": "0.2.0"}
 
 
 def test_protected_resource_and_authorization_server_metadata(hub):

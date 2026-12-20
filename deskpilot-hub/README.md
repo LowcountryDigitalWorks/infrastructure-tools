@@ -22,10 +22,12 @@ passphrases stay in local config, never in Git.
 | `GET /.well-known/oauth-protected-resource/mcp` | none | RFC 9728 resource `<issuer>/mcp` |
 | `GET /.well-known/oauth-authorization-server` | none | RFC 8414 |
 | `POST /oauth/register` | none | RFC 7591 DCR |
-| `GET/POST /oauth/authorize` | owner passphrase or remembered session | consent + PKCE S256 |
+| `GET/POST /oauth/authorize` | owner passphrase, passkey, or remembered session | consent + PKCE S256 |
 | `POST /oauth/token` | client + PKCE / refresh | access + rotating refresh |
 | `GET/POST /setup/<token>` | one-time setup token | set owner passphrase |
-| `GET /account` | owner session or passphrase | change passphrase / sign out |
+| `GET /account` | owner session or passphrase | owner control panel |
+| `GET /approvals` | owner session | time-boxed elevated mode approvals |
+| `POST /webauthn/*` | register requires owner session | passkey registration and sign-in |
 
 Default bind is `127.0.0.1:8787`. Public HTTPS is expected to terminate on the
 already-live Cloudflare Tunnel and forward to that loopback port.
@@ -39,11 +41,19 @@ already-live Cloudflare Tunnel and forward to that loopback port.
   `deskpilot_fs_read`, `deskpilot_fs_write`, `deskpilot_run_fixed_canary`,
   `deskpilot_process_read` — same closed catalog as
   `commander/prototype/typed_local_tool_transport.py`, with a required `target`
+- `deskpilot_elevated_status`, `deskpilot_elevated_request`,
+  `deskpilot_elevated_call`, `deskpilot_elevated_revoke` — Standard Mode stays
+  fail-closed until the owner approves a time-boxed lease at `/approvals`
 
 Remote targets must expose:
 
 - `GET /healthz` (or `/health`)
 - `POST /v1/tools/call` with `{"tool":"<commander operation>","arguments":{...}}`
+- `POST /v1/elevated/call` for allowlisted elevated operations after an owner lease
+
+Windows 10/11 target install lives in `deploy/windows/`. Default target bind is
+`127.0.0.1`; a specific Tailscale `100.64.0.0/10` IPv4 is allowed for Windows PCs.
+Wildcard binds require `--allow-wildcard-bind`.
 
 The hub sends `Authorization: Bearer <target token>` from `auth_token_env` or
 `auth_token_file`. Offline, disabled, or unauthorized targets return structured

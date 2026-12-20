@@ -59,3 +59,21 @@ class AuditLog:
         with self._lock:
             with self.path.open("a", encoding="utf-8") as handle:
                 handle.write(line)
+
+    def recent(self, limit: int = 30) -> list[dict]:
+        if limit < 1:
+            return []
+        with self._lock:
+            if not self.path.is_file():
+                return []
+            lines = self.path.read_text(encoding="utf-8").splitlines()
+        records: list[dict] = []
+        for line in lines[-limit:]:
+            try:
+                item = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(item, dict):
+                records.append(item)
+        records.reverse()
+        return records

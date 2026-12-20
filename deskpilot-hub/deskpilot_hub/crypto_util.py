@@ -8,6 +8,7 @@ import json
 import os
 import secrets
 import stat
+import subprocess
 from pathlib import Path
 
 SCRYPT_N = 2**14
@@ -107,6 +108,36 @@ def sha256_hex(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
+def _windows_owner_only_acl(path: Path) -> None:
+    user = os.environ.get("USERNAME") or os.environ.get("USER") or ""
+    if not user:
+        raise PermissionError(f"INSECURE_PERMISSIONS:{path.name}")
+    completed = subprocess.run(
+        ["icacls", str(path), "/inheritance:r", "/grant:r", f"{user}:(F)"],
+        check=False,
+        capture_output=True,
+        text=True,
+        shell=False,
+    )
+    if completed.returncode != 0:
+        raise PermissionError(f"INSECURE_PERMISSIONS:{path.name}")
+
+
+def _windows_acl_is_private(path: Path) -> bool:
+    completed = subprocess.run(
+        ["icacls", str(path)],
+        check=False,
+        capture_output=True,
+        text=True,
+        shell=False,
+    )
+    if completed.returncode != 0:
+        return False
+    text = completed.stdout.lower()
+    blocked = ("everyone", "builtin\\users", "authenticated users", "builtin\\authenticated users")
+    return not any(token in text for token in blocked)
+
+
 def write_private_file(path: Path, data: bytes | str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
@@ -114,15 +145,23 @@ def write_private_file(path: Path, data: bytes | str) -> None:
     try:
         payload = data.encode("utf-8") if isinstance(data, str) else data
         os.write(fd, payload)
-        os.fchmod(fd, 0o600)
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
     finally:
         os.close(fd)
-    os.chmod(path, 0o600)
+    if os.name == "nt":
+        _windows_owner_only_acl(path)
+    else:
+        os.chmod(path, 0o600)
 
 
 def require_private_file(path: Path) -> None:
     if not path.is_file():
         raise FileNotFoundError(str(path))
+    if os.name == "nt":
+        if not _windows_acl_is_private(path):
+            raise PermissionError(f"INSECURE_PERMISSIONS:{path.name}")
+        return
     mode = path.stat().st_mode
     if mode & (stat.S_IRWXG | stat.S_IRWXO):
         raise PermissionError(f"INSECURE_PERMISSIONS:{path.name}")
@@ -130,4 +169,7 @@ def require_private_file(path: Path) -> None:
 
 def chmod_private_dir(path: Path) -> None:
     path.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        _windows_owner_only_acl(path)
+        return
     os.chmod(path, 0o700)

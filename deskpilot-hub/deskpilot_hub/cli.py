@@ -28,7 +28,7 @@ from deskpilot_hub.crypto_util import (
 from deskpilot_hub.errors import HubError
 from deskpilot_hub.http_server import serve
 from deskpilot_hub.owner_auth import mint_setup_link, set_passphrase_from_cli
-from deskpilot_hub.target_agent import init_target, serve_target
+from deskpilot_hub.target_agent import init_target, parse_csv_list, serve_target
 
 STARTER_TARGETS = {
     "targets": [
@@ -116,16 +116,19 @@ def build_parser() -> argparse.ArgumentParser:
     set_cmd.add_argument("--config-dir", required=True)
     set_cmd.add_argument("--passphrase-file")
 
-    init_target_cmd = sub.add_parser("init-target", help="create a local Linux target token and sandbox")
+    init_target_cmd = sub.add_parser("init-target", help="create a local target token and sandbox")
     init_target_cmd.add_argument("--config-dir", required=True)
     init_target_cmd.add_argument("--sandbox-dir", required=True)
     init_target_cmd.add_argument("--token-out", required=True)
 
-    target_serve = sub.add_parser("target-serve", help="serve the loopback Linux target agent")
+    target_serve = sub.add_parser("target-serve", help="serve the fail-closed target agent")
     target_serve.add_argument("--host", default="127.0.0.1")
     target_serve.add_argument("--port", type=int, default=8741)
     target_serve.add_argument("--token-file", required=True)
     target_serve.add_argument("--sandbox-dir", required=True)
+    target_serve.add_argument("--allow-wildcard-bind", action="store_true")
+    target_serve.add_argument("--allowed-services", default="")
+    target_serve.add_argument("--allowed-read-roots", default="")
     return parser
 
 
@@ -175,6 +178,9 @@ def main(argv: list[str] | None = None) -> int:
                 args.port,
                 Path(args.token_file).expanduser(),
                 Path(args.sandbox_dir).expanduser(),
+                allow_wildcard_bind=bool(args.allow_wildcard_bind),
+                allowed_services=parse_csv_list(args.allowed_services),
+                allowed_read_roots=parse_csv_list(args.allowed_read_roots),
             )
             return 0
         parser.error("unknown command")

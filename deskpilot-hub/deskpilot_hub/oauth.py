@@ -225,7 +225,7 @@ class OAuthServer:
         self._check_login_lock()
         request = self.authorize_form({
             key: [value] for key, value in form.items()
-            if key not in {"passphrase", "remember", "approve", "username"}
+            if key not in {"passphrase", "remember", "approve", "username", "session_mode"}
         })
         passphrase = form.get("passphrase", "")
         approved = session_ok and form.get("approve") == "1"
@@ -371,7 +371,62 @@ class OAuthServer:
             raise HubError("INVALID_TOKEN", status=401)
         if payload.get("scope") != "mcp":
             raise HubError("INVALID_TOKEN", status=401)
+        client_id = payload.get("cid")
+        if not isinstance(client_id, str) or client_id not in self._clients.get("clients", {}):
+            raise HubError("INVALID_TOKEN", status=401)
         return payload
+
+    def list_clients_public(self) -> list[dict]:
+        with self._lock:
+            self._clients = self._load_json(CLIENTS_FILE, {"clients": {}})
+            self._refresh = self._load_json(REFRESH_FILE, {"tokens": {}})
+            refresh_counts: dict[str, int] = {}
+            for record in self._refresh.get("tokens", {}).values():
+                if isinstance(record, dict) and isinstance(record.get("client_id"), str):
+                    refresh_counts[record["client_id"]] = refresh_counts.get(record["client_id"], 0) + 1
+            rows = []
+            for client_id, client in self._clients.get("clients", {}).items():
+                if not isinstance(client, dict):
+                    continue
+                hosts = []
+                for uri in client.get("redirect_uris") or []:
+                    if isinstance(uri, str):
+                        host = urlsplit(uri).hostname or uri
+                        if host not in hosts:
+                            hosts.append(host)
+                rows.append({
+                    "client_id": client_id,
+                    "client_name": str(client.get("client_name") or "mcp-client"),
+                    "redirect_hosts": hosts,
+                    "created_at": int(client.get("client_id_issued_at") or 0),
+                    "refresh_token_count": refresh_counts.get(client_id, 0),
+                })
+            rows.sort(key=lambda item: item["created_at"], reverse=True)
+            return rows
+
+    def revoke_client(self, client_id: str) -> None:
+        if not isinstance(client_id, str) or not client_id:
+            raise HubError("INVALID_CLIENT", status=404)
+        with self._lock:
+            self._clients = self._load_json(CLIENTS_FILE, {"clients": {}})
+            clients = self._clients.setdefault("clients", {})
+            if client_id not in clients:
+                raise HubError("INVALID_CLIENT", status=404)
+            clients.pop(client_id, None)
+            self._save_json(CLIENTS_FILE, self._clients)
+            self._refresh = self._load_json(REFRESH_FILE, {"tokens": {}})
+            tokens = self._refresh.setdefault("tokens", {})
+            remaining = {
+                key: record
+                for key, record in tokens.items()
+                if not (isinstance(record, dict) and record.get("client_id") == client_id)
+            }
+            self._refresh["tokens"] = remaining
+            self._save_json(REFRESH_FILE, self._refresh)
+            stale_codes = [key for key, record in self._codes.items() if record.client_id == client_id]
+            for key in stale_codes:
+                self._codes.pop(key, None)
+        self.audit.write("oauth.client_revoked", client_id=client_id)
 
     @staticmethod
     def parse_form(raw: bytes) -> dict[str, str]:
