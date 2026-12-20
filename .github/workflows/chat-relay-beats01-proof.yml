@@ -2,6 +2,12 @@ name: Chat Relay ldw-beats-01 Proof
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - 'chat-relay/**'
+      - '.github/workflows/chat-relay-beats01-proof.yml'
 
 permissions:
   contents: read
