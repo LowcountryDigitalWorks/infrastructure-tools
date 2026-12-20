@@ -115,12 +115,16 @@ CREATE TABLE IF NOT EXISTS dead_letters (
 
 def _connect_sqlite(db_path: Path) -> sqlite3.Connection:
     conn = sqlite3.connect(str(db_path), isolation_level=None, check_same_thread=False)
-    conn.execute("PRAGMA journal_mode=DELETE;")
-    conn.execute("PRAGMA synchronous=EXTRA;" if os.name == "posix" else "PRAGMA synchronous=FULL;")
-    conn.execute("PRAGMA foreign_keys=ON;")
-    conn.execute("PRAGMA trusted_schema=OFF;")
-    conn.execute("PRAGMA busy_timeout=5000;")
-    return conn
+    try:
+        conn.execute("PRAGMA journal_mode=DELETE;")
+        conn.execute("PRAGMA synchronous=EXTRA;" if os.name == "posix" else "PRAGMA synchronous=FULL;")
+        conn.execute("PRAGMA foreign_keys=ON;")
+        conn.execute("PRAGMA trusted_schema=OFF;")
+        conn.execute("PRAGMA busy_timeout=5000;")
+        return conn
+    except Exception:
+        conn.close()
+        raise
 
 
 class UnifiedRelayStore:
@@ -155,8 +159,12 @@ class UnifiedRelayStore:
         self._witness = witness
         self._clock = clock if clock is not None else time.time
         self._lock = RLock()
-        self._conn = _connect_sqlite(self._db_path)
-        self._init_schema()
+        self._conn: sqlite3.Connection | None = _connect_sqlite(self._db_path)
+        try:
+            self._init_schema()
+        except Exception:
+            self.close()
+            raise
 
     def _init_schema(self) -> None:
         with self._lock:
@@ -190,7 +198,9 @@ class UnifiedRelayStore:
 
     def close(self) -> None:
         with self._lock:
-            self._conn.close()
+            conn, self._conn = self._conn, None
+            if conn is not None:
+                conn.close()
 
     def _next_seq_locked(self) -> int:
         row = self._conn.execute("SELECT value FROM meta WHERE key='seq'").fetchone()
@@ -314,9 +324,13 @@ def _read_sqlite_readonly(path: Path) -> sqlite3.Connection:
     safe_path = quote(str(path.resolve()), safe="/:")
     uri = f"file:{safe_path}?mode=ro&cache=private"
     conn = sqlite3.connect(uri, uri=True)
-    conn.execute("PRAGMA query_only=ON;")
-    conn.execute("PRAGMA trusted_schema=OFF;")
-    return conn
+    try:
+        conn.execute("PRAGMA query_only=ON;")
+        conn.execute("PRAGMA trusted_schema=OFF;")
+        return conn
+    except Exception:
+        conn.close()
+        raise
 
 
 def verify_legacy_parity(

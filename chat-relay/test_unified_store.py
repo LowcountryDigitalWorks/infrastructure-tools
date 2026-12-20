@@ -71,9 +71,12 @@ class UnifiedStoreTests(unittest.TestCase):
             finally:
                 raw.close()
 
-            with self.assertRaises(DurableRefused) as ctx_t:
-                UnifiedRelayStore(udir, secret, opt_in=UNIFIED_STORE_OPT_IN)
-            self.assertEqual(ctx_t.exception.code, "DURABLE_TAMPER")
+            from unittest.mock import patch
+            with patch.object(UnifiedRelayStore, "close", autospec=True, wraps=UnifiedRelayStore.close) as close_spy:
+                with self.assertRaises(DurableRefused) as ctx_t:
+                    UnifiedRelayStore(udir, secret, opt_in=UNIFIED_STORE_OPT_IN)
+                self.assertEqual(ctx_t.exception.code, "DURABLE_TAMPER")
+                self.assertEqual(close_spy.call_count, 1)
 
     def test_read_only_parity_verifier_never_mutates_legacy(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
