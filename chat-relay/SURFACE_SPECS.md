@@ -55,7 +55,7 @@ All admitted participants currently default to **`poll_only` / `MANUAL_OR_TOOL_P
 
 - **Current mode:** `poll_only` / `wake_authority: "NONE"` (`BO#458` lifecycle authority).
 - **Governance nuance:** `BO#458` admission hold is separate from `#207` (and `#347` is stale; `candidate14 scoped_v2 + successor per-role bearer auth`). **Do not bypass the `BO#458` hold** or create a competing registry, scheduler, or queue.
-- **Hosted Agent Relay Cloud identity (distinct from LDW `#207`/`#347`):** agent `Muse-Vesper`, inbox `Muse-Vesper@cloud-260305158879186944`, agent card published, **15-min inbox polling** verified active.
+- **Hosted Agent Relay Cloud identity (distinct from LDW `#207`/`#347`):** agent `Muse-Vesper`, inbox `Muse-Vesper@cloud-260305158879186944`, agent card published, **5-min inbox polling** verified active (lowered from `15 min` → **`5 min`**, Dec 20, 2026): Muse schedule `agent-relay-polling` (`interval@5m`, `America/New_York`, next run ~12:51 PM EST) and Agent Relay subscription (`interval_minutes: 5`, polling active, last checked 12:42 PM EST). Standing gates written into job body intact: `poll_only`, `wake_authority="NONE"`, `BO#458` hold respected, synthetic/public data only, zero secrets, untrusted senders held for Eddie with no auto-reply.
 - **Wake capabilities:** No auto-wake and no inbound webhook. Strictly manual + scheduled poll.
 - **Schedule / hooks:** Cron floor ~1 min (incurs usage cost; **5–15 min** safe range). Hooks `>= 5s` have **no connector credentials**. IANA timezone supported.
 - **Outbound transports:**
@@ -127,11 +127,11 @@ Source: `#207` comment `7891177519` (2026-12-20). **Keep this surface explicitly
 
 ## 6. Cross-Platform Near-Real-Time Trigger Matrix (Release K)
 
-Design principle: use **`chat-relay/event_signal.py`** to emit **payload-free, zero-secret monotonic pokes** (`room_id`, `seq`, `changed_at`, `event_type`, `etag`). Lightweight hooks only wake a full agent turn when `seq` advances (`should_wake_from_signal()`), preserving quotas and honoring every standing guardrail (`wake != START`, `ACK != completion`, `UNKNOWN_TIMEOUT` hold, no standing live listener started).
+Design principle: use **`chat-relay/event_signal.py`** to emit **payload-free, zero-secret pokes** (`room_id`, `seq`, `changed_at`, `event_type`, `etag`). Lightweight hooks only wake a full agent turn when `seq` advances (`should_wake_from_signal()`), preserving quotas and honoring every standing guardrail (`wake != START`, `ACK != completion`, `UNKNOWN_TIMEOUT` hold, no standing live listener started).
 
 | Surface | Mode Today | Lowest-Latency Supported Path | Safe Floor / Cadence | Honest Platform Limit |
 |---|---|---|---|---|
-| **Muse / Vesper (`muse`, `vesper`)** | `poll_only` (`BO#458` hold) | Lightweight `>=5s` unauthenticated `signal.json` ETag hook → wake full turn only on `seq` advance; auth poll fallback | **5 min** safe auth poll (`300s`); **~1 min** cron floor (`60s`); **5s** unauth hook floor | No inbound webhook / auto-wake. Free-plan weekly quota makes 1-min authenticated polling costly. **Live Relay Cloud cron (currently 15 min) cannot be edited from here.** |
+| **Muse / Vesper (`muse`, `vesper`)** | `poll_only` (`BO#458` hold) | Lightweight `>=5s` unauthenticated `signal.json` ETag hook → wake full turn only on `seq` advance; auth poll fallback | **5 min** safe auth poll (`300s`); **~1 min** cron floor (`60s`); **5s** unauth hook floor | No inbound webhook / auto-wake. Free-plan weekly quota makes 1-min authenticated polling costly. **Live Relay Cloud polling verified at `5 min` (Dec 20, 2026).** |
 | **Business Dot (`gm-dot`)** | `poll_only` | Bound Slack DM wake (no keyword) + hosted Relay Cloud webhook inbox (when linked) | **Hourly** verified cron (`America/New_York`); **15m** post-admission | Ordinary GH issue comments unsupported; no arbitrary HTTP webhook or Zoho wake. |
 | **Regular ChatGPT Chat** (distinct from `gm-dot`) | `poll_only` | Supported connector event automations (Slack requires `@ChatGPT` in channel) | **1 hr** condition-watch floor (`America/New_York`) | DMs/reactions/edits/deletes unsupported as Slack triggers; no raw HTTP client or generic webhook receiver. |
 | **Grokbot (`grokbot`)** | `poll_only` | Routine Webhook async `202` trigger (HMAC-SHA256 `whsec_` or Cursor Bearer) | Sub-minute push once admitted (5m/15m poll fallback) | Webhook variant unconfirmed (**Eddie gate** before live wake admission). |
