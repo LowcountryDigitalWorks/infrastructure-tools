@@ -1,0 +1,132 @@
+"""Unit tests for `unified_store_cli.py`."""
+from __future__ import annotations
+
+import io
+import json
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+
+from relay import RelayError
+from stage2_messenger import OPT_IN as STAGE2_OPT_IN, Stage2Messenger
+from unified_store import UNIFIED_STORE_OPT_IN, UnifiedRelayStore
+import unified_store_cli
+
+
+class UnifiedStoreCliTests(unittest.TestCase):
+    def test_requires_opt_in_token(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(RelayError) as ctx:
+                unified_store_cli.main(
+                    [
+                        "--synthetic-dev-key",
+                        "--unified-dir",
+                        str(Path(tmp) / "u"),
+                        "status",
+                    ]
+                )
+            self.assertEqual(ctx.exception.code, "UNIFIED_STORE_NOT_OPTED_IN")
+
+    def test_status_verify_integrity_and_read_only_parity(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            s2_dir = base / "s2"
+            s2_dir.mkdir(mode=0o700)
+            secret = unified_store_cli._SYNTHETIC_DEV_KEY
+
+            messenger = Stage2Messenger(secret, s2_dir, opt_in=STAGE2_OPT_IN, allowed_roles=("gm-dot", "gemini"))
+            try:
+                messenger.create_room("gm-dot", "ops-1", "room", "Ops", ["gm-dot", "gemini"])
+            finally:
+                messenger.close()
+            s2_db = s2_dir / "stage2_messenger.sqlite"
+            before_bytes = s2_db.read_bytes()
+
+            udir = base / "unified"
+            wit_file = base / "witness.json"
+            store = UnifiedRelayStore(udir, secret, opt_in=UNIFIED_STORE_OPT_IN)
+            store.close()
+
+            # Mismatch exit code 1 before population
+            buf_mm = io.StringIO()
+            with redirect_stdout(buf_mm):
+                rc_mm = unified_store_cli.main(
+                    [
+                        "--opt-in",
+                        UNIFIED_STORE_OPT_IN,
+                        "--synthetic-dev-key",
+                        "--unified-dir",
+                        str(udir),
+                        "verify-parity",
+                        "--legacy-stage2",
+                        str(s2_db),
+                    ]
+                )
+            self.assertEqual(rc_mm, 1)
+            self.assertFalse(json.loads(buf_mm.getvalue())["ok"])
+
+            # Populate matching unified row & verify status, integrity, parity
+            store = UnifiedRelayStore(udir, secret, opt_in=UNIFIED_STORE_OPT_IN)
+            try:
+                store.apply_batch([("s2_rooms", "ops-1", {"room_id": "ops-1"})])
+            finally:
+                store.close()
+
+            buf_st = io.StringIO()
+            with redirect_stdout(buf_st):
+                rc_st = unified_store_cli.main(
+                    [
+                        "--opt-in",
+                        UNIFIED_STORE_OPT_IN,
+                        "--synthetic-dev-key",
+                        "--unified-dir",
+                        str(udir),
+                        "status",
+                    ]
+                )
+            self.assertEqual(rc_st, 0)
+            st_data = json.loads(buf_st.getvalue())
+            self.assertEqual(st_data["seq"], 1)
+            self.assertEqual(st_data["table_counts"]["s2_rooms"], 1)
+
+            buf_int = io.StringIO()
+            with redirect_stdout(buf_int):
+                rc_int = unified_store_cli.main(
+                    [
+                        "--opt-in",
+                        UNIFIED_STORE_OPT_IN,
+                        "--synthetic-dev-key",
+                        "--unified-dir",
+                        str(udir),
+                        "--witness-file",
+                        str(wit_file),
+                        "verify-integrity",
+                    ]
+                )
+            self.assertEqual(rc_int, 0)
+            self.assertTrue(json.loads(buf_int.getvalue())["integrity"]["verified"])
+
+            buf_ok = io.StringIO()
+            with redirect_stdout(buf_ok):
+                rc_ok = unified_store_cli.main(
+                    [
+                        "--opt-in",
+                        UNIFIED_STORE_OPT_IN,
+                        "--synthetic-dev-key",
+                        "--unified-dir",
+                        str(udir),
+                        "verify-parity",
+                        "--legacy-stage2",
+                        str(s2_db),
+                    ]
+                )
+            self.assertEqual(rc_ok, 0)
+            ok_data = json.loads(buf_ok.getvalue())
+            self.assertTrue(ok_data["ok"])
+            self.assertFalse(ok_data["report"]["legacy_files_mutated"])
+            self.assertEqual(s2_db.read_bytes(), before_bytes)
+
+
+if __name__ == "__main__":
+    unittest.main()
