@@ -34,8 +34,8 @@ def test_protected_resource_and_authorization_server_metadata(hub):
     assert "client_secret_basic" in as_body["token_endpoint_auth_methods_supported"]
     assert as_body["authorization_response_iss_parameter_supported"] is True
     status, _, oidc = hub["client"].json("GET", "/.well-known/openid-configuration")
-    assert status == 200
-    assert oidc["issuer"] == ISSUER
+    assert status == 404
+    assert oidc["error"] == "not_found"
 
 
 def test_unauthenticated_mcp_returns_www_authenticate(hub):

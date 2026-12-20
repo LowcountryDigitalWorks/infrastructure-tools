@@ -253,7 +253,7 @@ class HubHandler(BaseHTTPRequestHandler):
                     "Access-Control-Allow-Origin": "*",
                 })
                 return
-            if path in {"/.well-known/oauth-authorization-server", "/.well-known/openid-configuration"}:
+            if path == "/.well-known/oauth-authorization-server":
                 self._send_json(200, self._app().oauth.authorization_server_metadata(), {
                     "Access-Control-Allow-Origin": "*",
                 })
