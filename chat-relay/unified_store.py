@@ -120,7 +120,11 @@ def _connect_sqlite(db_path: Path) -> sqlite3.Connection:
         conn.execute("PRAGMA synchronous=EXTRA;" if os.name == "posix" else "PRAGMA synchronous=FULL;")
         conn.execute("PRAGMA foreign_keys=ON;")
         conn.execute("PRAGMA trusted_schema=OFF;")
+        conn.execute("PRAGMA secure_delete=ON;")
+        conn.execute("PRAGMA temp_store=MEMORY;")
         conn.execute("PRAGMA busy_timeout=5000;")
+        if os.name == "posix" and __import__("sys").platform == "darwin":
+            conn.execute("PRAGMA fullfsync=ON;")
         return conn
     except Exception:
         conn.close()

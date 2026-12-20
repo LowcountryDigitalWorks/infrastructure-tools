@@ -9,6 +9,7 @@ Zero external dependencies. Enforces:
 """
 from __future__ import annotations
 
+import secrets
 import time
 from threading import RLock
 
@@ -32,6 +33,39 @@ DLQ_STATE_RESOLVED = "RESOLVED"
 
 DEFAULT_MAX_RETRIES = 3
 DEFAULT_MAX_ITEMS = 256
+
+
+
+def compute_backoff_delay_s(
+    attempt: int,
+    *,
+    base_s: float = 5.0,
+    cap_s: float = 300.0,
+    jitter_ratio: float = 0.25,
+    jitter_sample: float | None = None,
+) -> float:
+    """Exponential backoff with bounded jitter to prevent multi-agent retry storms.
+
+    Uses CSPRNG (`secrets.randbelow`) when `jitter_sample` is not supplied.
+    """
+    if type(attempt) is not int or attempt < 1:
+        raise RelayError(400, "INVALID_BACKOFF_ATTEMPT")
+    if base_s <= 0 or cap_s < base_s:
+        raise RelayError(400, "INVALID_BACKOFF_BOUNDS")
+    if not 0.0 <= jitter_ratio <= 1.0:
+        raise RelayError(400, "INVALID_JITTER_RATIO")
+    raw = min(float(cap_s), float(base_s) * (2.0 ** (attempt - 1)))
+    if jitter_ratio == 0.0:
+        return round(raw, 3)
+    sample = (
+        float(jitter_sample)
+        if jitter_sample is not None
+        else secrets.randbelow(10_000) / 10_000.0
+    )
+    if not 0.0 <= sample <= 1.0:
+        raise RelayError(400, "INVALID_JITTER_SAMPLE")
+    multiplier = (1.0 - jitter_ratio) + (2.0 * jitter_ratio * sample)
+    return round(min(float(cap_s), raw * multiplier), 3)
 
 
 class DeadLetterQueue:
@@ -78,6 +112,7 @@ class DeadLetterQueue:
                 if len(self._items) >= self._max_items:
                     raise RelayError(429, "DEAD_LETTER_FULL")
                 state = DLQ_STATE_DEAD_LETTERED if self._max_retries == 1 else DLQ_STATE_RETRY_WAIT
+                backoff_s = compute_backoff_delay_s(1) if state == DLQ_STATE_RETRY_WAIT else 0.0
                 entry = {
                     "message_id": mid,
                     "target_principal_id": target,
@@ -86,6 +121,8 @@ class DeadLetterQueue:
                     "state": state,
                     "last_reason": clean_reason,
                     "owner_replay_approver": None,
+                    "last_backoff_s": backoff_s,
+                    "next_retry_at": (now + backoff_s) if state == DLQ_STATE_RETRY_WAIT else None,
                     "updated_at": now,
                 }
                 self._items[mid] = entry
@@ -101,8 +138,13 @@ class DeadLetterQueue:
             entry["updated_at"] = now
             if entry["attempts"] >= entry["max_retries"]:
                 entry["state"] = DLQ_STATE_DEAD_LETTERED
+                entry["last_backoff_s"] = 0.0
+                entry["next_retry_at"] = None
             else:
+                backoff_s = compute_backoff_delay_s(entry["attempts"])
                 entry["state"] = DLQ_STATE_RETRY_WAIT
+                entry["last_backoff_s"] = backoff_s
+                entry["next_retry_at"] = now + backoff_s
             return dict(entry)
 
     def approve_manual_replay(
