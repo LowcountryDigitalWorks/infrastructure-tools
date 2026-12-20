@@ -19,13 +19,14 @@ import binascii
 import hashlib
 import hmac
 import time
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Iterable, Mapping
 
 from relay_common import RelayError
 
 WHSEC_PREFIX = "whsec_"
 SIG_VERSION = "v1"
 DEFAULT_TOLERANCE_S = 300
+DEFAULT_MAX_BODY_BYTES = 16 * 1024
 
 
 def parse_whsec_key(secret: str) -> bytes:
@@ -151,6 +152,77 @@ def verify_standard_webhook(
         "scheme": SIG_VERSION,
         "duplicate": is_duplicate,
         "checked_candidates": v1_checked,
+        "body_sha256": hashlib.sha256(bytes(raw_body)).hexdigest(),
+        "wake_authority": "NONE",
+    }
+
+
+def _is_sha256_hex(value: str) -> bool:
+    return len(value) == 64 and all(ch in "0123456789abcdefABCDEF" for ch in value)
+
+
+def verify_bearer_webhook(
+    *,
+    headers: Mapping[str, str],
+    raw_body: bytes,
+    expected_token_sha256s: Iterable[str],
+    max_body_bytes: int = DEFAULT_MAX_BODY_BYTES,
+    event_id_header: str = "x-event-id",
+    dedupe_check: Callable[[str], bool] | None = None,
+) -> dict[str, Any]:
+    """Verify a Cursor-hosted ``Authorization: Bearer`` webhook strictly offline.
+
+    Compares ``SHA-256(token)`` in constant time against one or more expected
+    hex digests (enabling zero-downtime secret rotation without storing raw
+    tokens). Because bearer tokens alone do not guarantee body integrity or
+    replay protection, this also enforces a payload size cap, returns
+    ``body_sha256``, and invokes an optional ``dedupe_check(event_id)`` hook.
+    """
+    if not isinstance(headers, Mapping):
+        raise RelayError(400, "INVALID_WEBHOOK_HEADERS")
+    if not isinstance(raw_body, (bytes, bytearray)):
+        raise RelayError(400, "INVALID_WEBHOOK_BODY")
+    if type(max_body_bytes) is not int or max_body_bytes <= 0:
+        raise RelayError(400, "INVALID_MAX_BODY_BYTES")
+
+    raw_expected = list(expected_token_sha256s) if expected_token_sha256s is not None else []
+    expected_digests = []
+    for item in raw_expected:
+        if type(item) is not str or not _is_sha256_hex(item.strip()):
+            raise RelayError(400, "INVALID_EXPECTED_TOKEN_DIGEST")
+        expected_digests.append(item.strip().lower().encode("ascii"))
+    if not expected_digests:
+        raise RelayError(400, "INVALID_EXPECTED_TOKEN_DIGEST")
+
+    if len(raw_body) > max_body_bytes:
+        raise RelayError(413, "WEBHOOK_BODY_TOO_LARGE")
+
+    auth_header = _get_header_ci(headers, "authorization")
+    if not auth_header:
+        raise RelayError(401, "WEBHOOK_AUTH_MISSING")
+    scheme, sep, token = auth_header.partition(" ")
+    if not sep or scheme.lower() != "bearer" or not token.strip():
+        raise RelayError(401, "WEBHOOK_AUTH_INVALID")
+
+    presented_digest = hashlib.sha256(token.strip().encode("utf-8")).hexdigest().encode("ascii")
+    matched = False
+    for expected in expected_digests:
+        if hmac.compare_digest(presented_digest, expected):
+            matched = True
+    if not matched:
+        raise RelayError(401, "WEBHOOK_AUTH_INVALID")
+
+    event_id = _get_header_ci(headers, event_id_header) if event_id_header else None
+    is_duplicate = False
+    if dedupe_check is not None and event_id:
+        is_duplicate = bool(dedupe_check(event_id))
+
+    return {
+        "verified": True,
+        "scheme": "bearer_sha256",
+        "event_id": event_id,
+        "duplicate": is_duplicate,
+        "checked_digests": len(expected_digests),
         "body_sha256": hashlib.sha256(bytes(raw_body)).hexdigest(),
         "wake_authority": "NONE",
     }
