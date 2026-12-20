@@ -310,8 +310,7 @@ class DurableMailboxTests(unittest.TestCase):
         # unrelated role cannot view or ACK, ACK retains parent for linked
         # reverse reply across restart, identical UUID replay deduplicates,
         # and changed-payload replay raises 409 MESSAGE_ID_CONFLICT.
-        # NOTE: DurableMailbox.receive(limit=...) has no cursor; cursor
-        # recovery is explicitly NOT PROVEN by this test.
+        # Cursor pagination is covered by test_stage1_cursor_pagination_and_restart.
         three_roles = ("gm17", "ir02", "obs01")
         box = self.open(roles=three_roles, directory=self.directory("stage1_proof"))
         mid = str(uuid.uuid4())
@@ -660,6 +659,52 @@ class DurableMailboxTests(unittest.TestCase):
             DurableRefused, "DURABLE_SCHEMA",
             lambda: self.open(directory=self.directory("schema")),
         )
+
+
+
+    def test_stage1_cursor_pagination_and_restart(self):
+        path = self.directory("cursor_proof")
+        box = self.open(directory=path)
+        mids = [str(uuid.uuid4()) for _ in range(3)]
+        for idx, mid in enumerate(mids):
+            self.now[0] += 1
+            box.send("gm17", {
+                "message_id": mid,
+                "sender": "gm17",
+                "recipient": "ir02",
+                "body": f"synthetic page item {idx}",
+            })
+
+        # Page 1 before restart
+        page1 = box.receive("ir02", limit=1)
+        self.assertEqual([m["message_id"] for m in page1["messages"]], [mids[0]])
+        self.assertIsNotNone(page1["next_cursor"])
+        c1 = page1["next_cursor"]
+        box.close()
+
+        # Resume from cursor after restart
+        reopened = self.open(directory=path)
+        page2 = reopened.receive("ir02", limit=1, cursor=c1)
+        self.assertEqual([m["message_id"] for m in page2["messages"]], [mids[1]])
+        self.assertIsNotNone(page2["next_cursor"])
+        c2 = page2["next_cursor"]
+
+        # Final page has empty tail (next_cursor is None)
+        page3 = reopened.receive("ir02", limit=1, cursor=c2)
+        self.assertEqual([m["message_id"] for m in page3["messages"]], [mids[2]])
+        self.assertIsNone(page3["next_cursor"])
+
+        # Reading past last message returns empty list and None cursor
+        tail = reopened.receive("ir02", limit=1, cursor=f"{int((self.now[0] + 9999) * 1000)}:{mids[2]}")
+        self.assertEqual(tail["messages"], [])
+        self.assertIsNone(tail["next_cursor"])
+
+        # Invalid cursor inputs refused
+        for bad in ("", "nocolon", "abc:" + mids[0], "01:" + mids[0], "123:not-a-uuid", 42):
+            self.assert_code(
+                RelayError, "INVALID_CURSOR",
+                lambda b=bad: reopened.receive("ir02", limit=1, cursor=b),
+            )
 
 
 if __name__ == "__main__":
