@@ -6,64 +6,59 @@ Tracking issue: `#207`
 
 ## Merged Baseline (`main`)
 
-All eleven PRs merged cleanly in exact order with **5/5 green CI** on every PR and **zero conflicts**:
+All 16 PRs merged sequentially with green CI and zero conflicts:
 
-| Order | PR | Scope | Head SHA | Merge Commit SHA |
-|---:|---|---|---|---|
-| 1 | `#307` | Stage 1 durable journal remediation (`synchronous=EXTRA`, proof script, Stage 2/3 design docs) | `122915078968d0c5d3579efc6280146ad659762a` | `1fc84741e4649b2f52ea832184e732dc2303ce74` |
-| 2 | `#353` | `run_stage1_proof.sh` `PYTHONPATH` fix | `d4c13085a76f3006cb1a2a96b6be116f13a0785e` | `cb8b276ff2c8a05f7fc8b7c07daadd01cdd74d35` |
-| 3 | `#356` | Stage 1 cursor pagination + Stage 2 v0 messenger foundation + `chat-relay-beats01-proof.yml` | `bbd74607174694cff3169037e4b91ce94948ff8e` | `ad31da0e820fc18850c08db9f65c96b14bab7c85` |
-| 4 | `#357` | Stage 3 v0 poll-only adapter harness (`stage3_adapters.py`) | `f8112920628918c7aa76c8c00eae7f40a7a30c70` | `57c72bdf73d3472f42b3eb5f4d8968b4d90fbcf3` |
-| 5 | `#358` | Stage 4 v0 single trigger owner (`stage4_triggers.py`) + Stage 5 v0 continuity handoff (`stage5_continuity.py`) | `b524d5fc26d48c773fa6563d03f55c5d3b124457` | `3ba52e5487e64b619bbf7d4952ce2006a01fa178` |
-| 6 | `#359` | E2E Stages 1–5 integration test (`test_e2e_relay_flow.py`), monotonic snapshot witness (`snapshot_witness.py`), and initial `ROADMAP.md` | `5e7cb0475b744c56c0e3ccb1d8c27b579a1d197a` | `35bff20ff988594933c535e31f9111d2244dd66b` |
-| 7 | `#360` | **Release A**: shared helpers (`relay_common.py`), SHA-256-verified audit exporter (`audit_export.py`), bounded HMAC-sealed dead-letter queue (`dead_letter.py`) + tests | `b3227b2062d09df8892984caada53d82254be64a` | `b6ed48f7ad3233bcb150315435cceec95cf1eb46` |
-| 8 | `#361` | **Release B**: POSIX `O_NOFOLLOW` + `dir_fd` helper (`posix_open_safe.py`), unified CLI (`relay_cli.py`), loopback web inbox v0 (`web_inbox_v0.py`), and disabled-by-default `systemd --user` template (`deploy/`) + tests | `b15a478f61d2ee83a040d4834153bd5d444a12f0` | `c713447fdb903a4055bb4a497774322b13820942` |
-| 9 | `#362` | **Release C**: roadmap refresh for Releases A/B baseline | `a34327eec9704e63af725431f7ad9accfe6166d0` | `0acd5ba5d3c794768f2fa3802949244ae3b27d21` |
-| 10 | `#363` | **Release D**: deterministic policy/rate-limit engine (`policy_engine.py`) and dry-run Stage 3 surface contracts (`surface_contracts.py`) + tests | `427a5ca9a76d84cc40cf491847684894525014f2` | `8039d425a0c0eaa8172c39f58303776d59095a2d` |
-| 11 | `#364` | **Release E**: strictly opt-in single-SQLite unified store (`unified_store.py`) + read-only legacy parity verifier + tests | `54d5e3134502ef2a11808b5dd6cf25116131cf17` | `07db39320f358585bc2f26e9797959f7e8b6e51d` |
+| Order | PR | Scope | Merge Commit SHA |
+|---:|---|---|---|
+| 1 | `#307` | Stage 1 durable journal remediation (`synchronous=EXTRA`, proof script, Stage 2/3 design docs) | `1fc84741e4649b2f52ea832184e732dc2303ce74` |
+| 2 | `#353` | `run_stage1_proof.sh` `PYTHONPATH` fix | `cb8b276ff2c8a05f7fc8b7c07daadd01cdd74d35` |
+| 3 | `#356` | Stage 1 cursor pagination + Stage 2 v0 messenger foundation + `chat-relay-beats01-proof.yml` | `ad31da0e820fc18850c08db9f65c96b14bab7c85` |
+| 4 | `#357` | Stage 3 v0 poll-only adapter harness (`stage3_adapters.py`) | `57c72bdf73d3472f42b3eb5f4d8968b4d90fbcf3` |
+| 5 | `#358` | Stage 4 v0 single trigger owner (`stage4_triggers.py`) + Stage 5 v0 continuity handoff (`stage5_continuity.py`) | `3ba52e5487e64b619bbf7d4952ce2006a01fa178` |
+| 6 | `#359` | E2E Stages 1–5 integration test (`test_e2e_relay_flow.py`), monotonic snapshot witness (`snapshot_witness.py`), initial `ROADMAP.md` | `35bff20ff988594933c535e31f9111d2244dd66b` |
+| 7 | `#360` | **Release A**: `relay_common.py`, `audit_export.py`, `dead_letter.py` + tests | `b6ed48f7ad3233bcb150315435cceec95cf1eb46` |
+| 8 | `#361` | **Release B**: `posix_open_safe.py`, `relay_cli.py`, `web_inbox_v0.py`, disabled `deploy/` `systemd --user` template + tests | `c713447fdb903a4055bb4a497774322b13820942` |
+| 9 | `#362` | **Release C**: `ROADMAP.md` baseline refresh | `0acd5ba5d3c794768f2fa3802949244ae3b27d21` |
+| 10 | `#363` | **Release D**: `policy_engine.py` (quotas/burst/DST quiet hours/HMAC seal) & `surface_contracts.py` (5 dry-run contracts) + tests | `8039d425a0c0eaa8172c39f58303776d59095a2d` |
+| 11 | `#364` | **Release E**: opt-in `unified_store.py` (single SQLite + `DELETE`/`EXTRA` + witness hook) & read-only parity verifier | `07db39320f358585bc2f26e9797959f7e8b6e51d` |
+| 12 | `#365` | **Release F**: `ROADMAP.md` refresh + SQLite design rationale | `c43e8bee89b1c909ecf556639ad59fb6fbb89747` |
+| 13 | `#366` | Unattended `push` trigger on `main` (path-filtered to `chat-relay/**` + workflow file, `contents: read`, zero secrets) | `635a2081cd4e4adc911518caab07c9c85ffe07a4` |
+| 14 | `#367` | Fix unclosed `sqlite3.Connection` `ResourceWarning` on init/PRAGMA errors in `unified_store.py` + regression spy | `3132bde48454d9436b41239e836d2546f90c33d6` |
+| 15 | `#368` | **Release G**: read-only `relay_doctor.py` CLI & opt-in `unified_store_cli.py` + tests | `73a4fa26b4a312ea2353bb1fa92f127e177b0062` |
+| 16 | `#369` | **Release H**: synthetic `pilot_check.py` CLI (`gm-dot`/`gemini` + Stage 4/5 smoke) & `web_inbox_v0.py` readability polish | `13489c18ff47ac8f29dbc75606259688b7b1033e` |
 
-- **Merged code `main` HEAD**: `07db39320f358585bc2f26e9797959f7e8b6e51d`
-- **Local unit test suite**: **181/181 OK** in 4.586s (`env -u PYTHONPATH python3 -W error::ResourceWarning -m unittest discover -s chat-relay -p 'test_*.py'`), 0 warnings, 0 leftover SQLite files.
-- **Host proof (`ldw-beats-01`)**: `LDW-RELAY-BEATS01-PR358-RESULT: PASS` (Ubuntu 26.04.1 LTS, Python 3.14.4, SQLite 3.46.1, non-root `ldwadmin`, 32/32 blob-verified files, **158 tests OK**, 0 warnings, 0 leftover SQLite files, log SHA-256 `2c7b9f582f48867d1040cc032405b4f00c6836564ff76c900e19f2ca49fbd1e4`, `#207` comment `7885440741`).
-- **Manual-dispatch workflow**: `.github/workflows/chat-relay-beats01-proof.yml` is live on `main` (blob SHA `a84689fd9485d69fa0f671c0c5e8e6ad7ffd3c61`).
+- **Merged code `main` HEAD**: `13489c18ff47ac8f29dbc75606259688b7b1033e`
+- **Local unit test suite**: **191/191 OK** in 4.576s (`env -u PYTHONPATH python3 -W error::ResourceWarning -m unittest discover -s chat-relay -p 'test_*.py'`), 0 warnings, 0 leftover SQLite files.
+- **Automated `ldw-beats-01` host proof**: Verified at `#367` merge `3132bde4` (job `156297113513`, `#207` comment `7890646630`): **232 discovery tests + 1 explicit Stage 1 test PASS**, cleanup confirmed, **zero SQLite `ResourceWarning` lines** (down from 1 warning on `#366`). Note: automated CI host proof only, not an agent wake or deployment; Stage 1 wrapper still marks `DurableMailbox` cursor recovery unproved.
 - **Guardrails**: `$0` incremental spend, zero external dependencies, synthetic/public data only, zero secrets, no standing live listener started, Muse/Vesper excluded from `#207`.
 
-## Design Rationale (Releases D & E)
+## Operator CLI Quick Reference (All Zero-Dep / Read-Only by Default)
 
-1. **Rollback journal (`DELETE`) + `synchronous=EXTRA` over `WAL` (`unified_store.py`)**: Per SQLite official docs, `synchronous=EXTRA` extends `FULL` by syncing the parent directory after unlinking the rollback journal, preventing committed transactions from disappearing on power loss. Combined with single-writer Relay workloads and zero `-wal`/`-shm` sidecar drift, `DELETE` + `EXTRA` simplifies backup, hash-sealing, and clean-directory assertions.
-2. **Defense-in-depth read-only legacy parity URI (`_read_sqlite_readonly`)**: Legacy `journal.sqlite` and `stage2_messenger.sqlite` checks use percent-encoded `file:<path>?mode=ro&cache=private` URIs (per `sqlite.org/uri.html` so `?`/`#` in paths cannot alter query parsing) paired with `PRAGMA query_only=ON;` and `PRAGMA trusted_schema=OFF;` so parity inspection cannot mutate or execute untrusted schema code.
-3. **Strict opt-in consolidation gate**: `UnifiedRelayStore` refuses initialization without `opt_in="LDW_UNIFIED_STORE_OPT_IN_V1"` and never alters or deletes legacy database files. Existing `Stage2Messenger` (`rooms`, `room_messages`) and `DurableMailbox` (`messages`) remain authoritative until Eddie explicitly opts in.
-4. **Deterministic policy engine (`policy_engine.py`)**: Zero-dependency sliding-window quotas, burst caps, payload guards, capability checks, `America/New_York` DST-aware quiet hours (`ALLOW`/`DEFER`/`DENY`), hard Muse/Vesper exclusion (`403 PRINCIPAL_EXCLUDED`), and domain-separated HMAC-SHA256 snapshot sealing (`DURABLE_TAMPER`).
-5. **Surface dry-run contracts (`surface_contracts.py`)**: Verifies all 5 admitted participants (`gm-dot`, `grokbot`, `gemini`, `officepc`, `raft-cindy`) with zero live network calls, asserting `poll_only` / `wake_authority="NONE"`, duplicate suppression, recursive-wake suppression (`SUPPRESSED_*`), `UNKNOWN_TIMEOUT` hold, cancel-vs-terminated distinction, and Muse/Vesper exclusion.
+```bash
+# 1. Read-only diagnostics (runtime, imports, registry guardrails, store dir perms/sidecars)
+env -u PYTHONPATH python3 chat-relay/relay_doctor.py --json --strict
 
-## Autonomous `ldw-beats-01` Access Boundary (Verified Honest State)
+# 2. Synthetic Stage 3/4/5 pilot check (gm-dot + gemini by default, or --surface all)
+env -u PYTHONPATH python3 chat-relay/pilot_check.py --surface all
 
-- GitHub MCP does **not** expose `workflow_dispatch`.
-- The cloud execution sandbox has no persistent Tailscale/SSH route to `ldw-beats-01`.
-- No unapproved credentials or public ports were created, and `.github/workflows/**` was not modified.
-- **Exact Eddie-gated step to run the fresh proof on `ldw-beats-01`**:
-  ```bash
-  gh workflow run chat-relay-beats01-proof.yml
-  ```
+# 3. Opt-in UnifiedRelayStore status / integrity / non-mutating legacy parity check
+env -u PYTHONPATH python3 chat-relay/unified_store_cli.py \
+  --opt-in LDW_UNIFIED_STORE_OPT_IN_V1 --synthetic-dev-key \
+  --unified-dir /path/to/unified verify-parity \
+  --legacy-stage2 /path/to/stage2_messenger.sqlite
+```
 
-## Next Autonomous Candidates (Zero Spend / Synthetic Only)
+## Eddie-Gated Live Steps
 
-1. **Unified store read-only CLI integration (`relay_cli.py`)**: Add `parity-check` subcommand wrapping `verify_legacy_parity()` for one-shot operator diagnostics.
-2. **Stage 2/3 SQLite persistence bridge for `audit_export.py`**: Export real `Stage2Messenger` room snapshots and `Stage3AdapterHarness` ledger snapshots alongside `DeadLetterQueue` and `FileBackedSnapshotWitness`.
-3. **M3 integration tests**: Exercise `posix_open_safe.open_safe_relative` against synthetic rotated journal/witness directories and document Windows `OfficePC` fallback tests.
-4. **Stage 6 readiness checklist (docs only)**: Capture explicit license, tenant isolation, support, privacy, and cost gates without assuming commercialization.
-
-## Eddie-Gated Live Steps (Require Explicit Owner Action)
-
-1. **Run `ldw-beats-01` CI proof on updated `main`**: `gh workflow run chat-relay-beats01-proof.yml`
-2. **Optional loopback web inbox smoke test**: Follow `chat-relay/deploy/README.md` to copy `ldw-relay-beats01.service.template` to `~/.config/systemd/user/` and start manually (remains disabled by default).
-3. **Optional SQLite storage consolidation decision**: Choose whether to keep separate `journal.sqlite` + `stage2_messenger.sqlite` or opt into `UnifiedRelayStore` (`LDW_UNIFIED_STORE_OPT_IN_V1`) after parity verification (`#207` comment `7884330329`).
-4. **First real-surface Stage 3 pilot**: Sanitized GM Dot / Slack DM bridge (`D0CSVRFFMJ4`) with strict poll-only semantics and zero secret/attachment transit; second pilot: GrokBot lane with distinct scoped `principal_id`.
+1. Optional loopback web inbox smoke test via `chat-relay/deploy/README.md` (disabled by default; `127.0.0.1` only).
+2. Decide whether to keep separate `journal.sqlite` + `stage2_messenger.sqlite` or opt into `UnifiedRelayStore` (`LDW_UNIFIED_STORE_OPT_IN_V1`) after read-only parity verification (`#207` comment `7884330329`).
+3. Admit first real-surface Stage 3 pilot (sanitized GM Dot / Slack DM bridge `D0CSVRFFMJ4`, poll-only, zero secrets/attachments).
+4. Runner isolation and author-excluded release review remain separate governance gates.
 
 ## Honest Provider Wake Constraints
 
 - **Default mode across all current participants is `poll_only` / `MANUAL_OR_TOOL_POLL_REQUIRED` (`wake_authority: "NONE"`)**.
-- **GM Dot (Slack)**: Slack API delivers notifications only; inbound authenticated relay wake is **unproven**.
+- **GM Dot (Slack)**: Notifications only; inbound authenticated relay wake is **unproven**.
 - **GrokBot**: No live wake qualified (**not admitted**).
 - **Gemini**: Tool-invoked poll-only; no standing inbound relay wake (**unestablished**).
 - **Codync / OfficePC**: Fallback Windows host only; no terminal injection from chat text (**not admitted**).
