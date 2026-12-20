@@ -6,6 +6,8 @@ import stat
 import subprocess
 from pathlib import Path
 
+from deskpilot_hub.crypto_util import write_private_file
+
 
 _WINDOWS_DESCRIPTOR = r"""
 $ErrorActionPreference = 'Stop'
@@ -53,6 +55,10 @@ def assert_private_permissions(path: Path, mode: int) -> None:
     else:
         with os.scandir(path) as entries:
             next(entries, None)
+
+
+def write_private_fixture(path: Path, data: str) -> None:
+    write_private_file(path, data)
 
 
 def set_fixture_public_read(path: Path, *, enabled: bool) -> None:

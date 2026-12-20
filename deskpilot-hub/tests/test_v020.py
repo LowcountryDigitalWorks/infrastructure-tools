@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from fixture_permissions import assert_private_permissions
+from fixture_permissions import assert_private_permissions, write_private_fixture
 import threading
 import time
 from pathlib import Path
@@ -129,8 +129,7 @@ def test_elevated_mode_fail_closed_approve_execute_expire_and_kill_switch(hub, t
     try:
         port = server.server_address[1]
         token_file = hub["config_dir"] / "elevated.token"
-        token_file.write_text(token + "\n", encoding="utf-8")
-        os.chmod(token_file, 0o600)
+        write_private_fixture(token_file, token + "\n")
         write_targets(hub["config_dir"], [{
             "name": "elev-target",
             "tailscale_host": "127.0.0.1",
@@ -215,8 +214,7 @@ def test_elevated_mode_fail_closed_approve_execute_expire_and_kill_switch(hub, t
         data = json.loads((hub["config_dir"] / "elevated.json").read_text(encoding="utf-8"))
         for lease in data["leases"].values():
             lease["expires_at"] = int(time.time()) - 5
-        (hub["config_dir"] / "elevated.json").write_text(json.dumps(data), encoding="utf-8")
-        os.chmod(hub["config_dir"] / "elevated.json", 0o600)
+        write_private_fixture(hub["config_dir"] / "elevated.json", json.dumps(data) + "\n")
         expired = _call(hub, session, "deskpilot_elevated_call", {
             "target": "elev-target",
             "scope": "system_diagnostics",
@@ -255,8 +253,7 @@ def test_elevated_mode_fail_closed_approve_execute_expire_and_kill_switch(hub, t
 def test_account_panel_client_revoke_audit_and_latency(hub, mock_target):
     host, port = mock_target.server_address[:2]
     token_file = hub["config_dir"] / "target.token"
-    token_file.write_text("target-secret-token\n", encoding="utf-8")
-    os.chmod(token_file, 0o600)
+    write_private_fixture(token_file, "target-secret-token\n")
     write_targets(hub["config_dir"], [{
         "name": "mock-target",
         "tailscale_host": "127.0.0.1",

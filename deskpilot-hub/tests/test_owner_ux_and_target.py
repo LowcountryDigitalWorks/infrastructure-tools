@@ -1,8 +1,7 @@
 from __future__ import annotations
 
 import json
-import os
-from fixture_permissions import assert_private_permissions
+from fixture_permissions import assert_private_permissions, write_private_fixture
 import threading
 from http.client import HTTPConnection
 from pathlib import Path
@@ -315,7 +314,6 @@ def test_target_serve_fail_closed(tmp_path):
 
 def test_set_passphrase_cli(owner_env, tmp_path):
     path = tmp_path / "new.pass"
-    path.write_text("cli-passphrase-77\n", encoding="utf-8")
-    os.chmod(path, 0o600)
+    write_private_fixture(path, "cli-passphrase-77\n")
     rc = main(["set-passphrase", "--config-dir", str(owner_env["config_dir"]), "--passphrase-file", str(path)])
     assert rc == 0

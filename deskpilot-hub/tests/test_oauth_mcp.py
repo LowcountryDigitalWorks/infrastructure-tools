@@ -1,8 +1,7 @@
 from __future__ import annotations
 
 import json
-import os
-from fixture_permissions import assert_private_permissions, set_fixture_public_read
+from fixture_permissions import assert_private_permissions, set_fixture_public_read, write_private_fixture
 from pathlib import Path
 
 from deskpilot_hub.cli import main
@@ -92,8 +91,7 @@ def test_pkce_plain_and_invalid_verifier_rejected(hub):
 def test_full_oauth_refresh_rotation_and_mcp_tools(hub, mock_target):
     host, port = mock_target.server_address[:2]
     token_file = hub["config_dir"] / "target.token"
-    token_file.write_text("target-secret-token\n", encoding="utf-8")
-    os.chmod(token_file, 0o600)
+    write_private_fixture(token_file, "target-secret-token\n")
     write_targets(hub["config_dir"], [
         {
             "name": "mock-target",
