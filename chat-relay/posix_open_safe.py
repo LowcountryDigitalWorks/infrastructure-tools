@@ -286,3 +286,100 @@ def atomic_write_bytes(
 def supports_posix_nofollow() -> bool:
     """Return True if kernel-enforced O_NOFOLLOW + dir_fd anchoring is available."""
     return _HAS_POSIX_DIR_FD
+
+
+@contextmanager
+def advisory_file_lock(
+    lock_path: str | Path,
+    *,
+    mode: int = 0o600,
+    timeout_s: float = 5.0,
+    poll_interval_s: float = 0.02,
+) -> Iterator[dict]:
+    """Acquire a symlink-safe POSIX `fcntl.flock` exclusive advisory lock.
+
+    Hardens against GHSA-w853-jp5j-5j7f / CVE-2026-22701:
+    - Opens via `open_safe_dir()` + `O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC`
+      (explicitly WITHOUT `O_TRUNC`).
+    - Verifies `S_ISREG(st.st_mode)` and applies `os.fchmod(fd, mode)` on the fd.
+    - Never unlinks the lockfile on release so concurrent processes never race
+      on inode replacement.
+    - On non-POSIX hosts without `fcntl`, yields `{"locked": False, "backend": "unavailable"}`.
+    """
+    import time
+
+    if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)) or timeout_s < 0:
+        raise RelayError(400, "INVALID_LOCK_TIMEOUT")
+    if isinstance(poll_interval_s, bool) or not isinstance(poll_interval_s, (int, float)) or poll_interval_s <= 0:
+        raise RelayError(400, "INVALID_LOCK_POLL_INTERVAL")
+
+    try:
+        import fcntl
+    except ImportError:
+        yield {"locked": False, "backend": "unavailable", "path": str(lock_path)}
+        return
+
+    target = Path(lock_path)
+    if not target.name or target.name in (".", ".."):
+        raise RelayError(400, "INVALID_LOCK_PATH")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    _check_target_not_symlink_or_special(target)
+
+    cloexec = getattr(os, "O_CLOEXEC", 0)
+    flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | cloexec
+
+    if _HAS_POSIX_DIR_FD:
+        with open_safe_dir(target.parent) as dir_fd:
+            try:
+                fd = os.open(target.name, flags, mode, dir_fd=dir_fd)
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise RelayError(403, "SYMLINK_REFUSED") from exc
+                raise RelayError(403, "LOCK_OPEN_FAILED") from exc
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise RelayError(403, "NON_REGULAR_FILE_REFUSED")
+                os.fchmod(fd, mode)
+                deadline = time.monotonic() + float(timeout_s)
+                while True:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        if time.monotonic() >= deadline:
+                            raise RelayError(423, "LOCK_TIMEOUT")
+                        time.sleep(float(poll_interval_s))
+                try:
+                    yield {"locked": True, "backend": "fcntl.flock", "path": str(target)}
+                finally:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+            finally:
+                os.close(fd)
+    else:
+        fd = os.open(str(target), flags, mode)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise RelayError(403, "NON_REGULAR_FILE_REFUSED")
+            deadline = time.monotonic() + float(timeout_s)
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise RelayError(423, "LOCK_TIMEOUT")
+                    time.sleep(float(poll_interval_s))
+            try:
+                yield {"locked": True, "backend": "fcntl.flock", "path": str(target)}
+            finally:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+        finally:
+            os.close(fd)

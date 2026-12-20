@@ -95,3 +95,49 @@ class AuditExportTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestAuditBundleFileReleaseP(unittest.TestCase):
+    def test_export_and_verify_bundle_file_and_tamper(self):
+        import os
+        import stat
+        import tempfile
+        from pathlib import Path
+        from audit_export import export_audit_bundle_file, verify_audit_bundle_file
+
+        secret = b"synthetic-audit-file-secret-01"
+        dlq = DeadLetterQueue(master_secret=secret)
+        dlq.record_failure("msg-p", "gemini", "timeout")
+        snap = dlq.snapshot()
+        mac = dlq.seal_snapshot(snap)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bpath = Path(tmp) / "bundle.json"
+            out = export_audit_bundle_file(
+                bpath,
+                bundle_id="audit-p-01",
+                repo_commit="dfe00e22bfc99beadf6057286fc7ccb5d67e229b",
+                sections=[
+                    AuditSection(
+                        name="dead_letter",
+                        snapshot=snap,
+                        mac=mac,
+                        verifier=dlq.verify_snapshot,
+                    )
+                ],
+                forbidden_secrets=("synthetic-audit-file-secret-01",),
+            )
+            self.assertTrue(bpath.exists())
+            if os.name == "posix":
+                self.assertEqual(stat.S_IMODE(os.lstat(bpath).st_mode), 0o600)
+            verified = verify_audit_bundle_file(bpath)
+            self.assertTrue(verified["verified"])
+            self.assertEqual(verified["bundle_sha256"], out["bundle_sha256"])
+            self.assertIn("dead_letter", verified["section_digests"])
+
+            bpath.write_text(
+                bpath.read_text(encoding="ascii").replace("msg-p", "msg-x"),
+                encoding="ascii",
+            )
+            with self.assertRaises(DurableRefused):
+                verify_audit_bundle_file(bpath)

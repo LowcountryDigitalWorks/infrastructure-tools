@@ -175,3 +175,42 @@ class TestUnifiedStoreCliReleaseO(unittest.TestCase):
             self.assertTrue(out2["ok"])
             self.assertTrue(out2["backup"]["integrity_ok"])
             self.assertTrue(bpath.exists())
+
+    def test_verify_restore_cli(self):
+        import io
+        import json
+        import tempfile
+        from contextlib import redirect_stdout
+        from pathlib import Path
+        from unified_store import UNIFIED_STORE_OPT_IN
+        from unified_store_cli import main as cli_main
+
+        with tempfile.TemporaryDirectory() as tmp:
+            udir = Path(tmp) / "u"
+            bpath = Path(tmp) / "backup.sqlite"
+
+            buf_bk = io.StringIO()
+            with redirect_stdout(buf_bk):
+                rc_bk = cli_main([
+                    "--opt-in", UNIFIED_STORE_OPT_IN,
+                    "--synthetic-dev-key",
+                    "--unified-dir", str(udir),
+                    "backup",
+                    "--dest", str(bpath),
+                ])
+            self.assertEqual(rc_bk, 0)
+
+            buf_rs = io.StringIO()
+            with redirect_stdout(buf_rs):
+                rc_rs = cli_main([
+                    "--opt-in", UNIFIED_STORE_OPT_IN,
+                    "--synthetic-dev-key",
+                    "--unified-dir", str(udir),
+                    "verify-restore",
+                    "--backup", str(bpath),
+                ])
+            self.assertEqual(rc_rs, 0)
+            out = json.loads(buf_rs.getvalue())
+            self.assertTrue(out["ok"])
+            self.assertTrue(out["restore_drill"]["seal_verified"])
+            self.assertEqual(len(out["correlation_id"]), 32)

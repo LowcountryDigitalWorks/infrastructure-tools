@@ -137,3 +137,25 @@ Delivery into `IN_MAILBOX` is never promoted to `CHAT_STARTED`, `IR_PASS`, or ta
 3. **Optional `$0` Cloudflare Worker / Durable Object poke layer:** Evaluated as future off-host transport for payload-free `signal.json` / ETag pokes if cross-network triggers are admitted later.
 4. **Optional SQLite consolidation decision:** Keep separate `journal.sqlite` + `stage2_messenger.sqlite` or opt into `UnifiedRelayStore` (`LDW_UNIFIED_STORE_OPT_IN_V1`) after read-only parity verification (`#207` comment `7884330329`).
 5. **Independent release review & live listener gate:** Source merges and BEATS CI proofs do not authorize enabling the disabled `systemd --user` template or standing listener; Rerun & Tailscale ACL remain deferred.
+
+
+## Release P — Backup Restore Drill, Symlink-Safe File Locking & Tamper-Evident Audit Bundles (2026-12-20)
+
+### Deep-Dive Research Findings & Trade-Offs
+- **Symlink-safe POSIX advisory locking (`fcntl.flock`):** Standard lockfile patterns that open with `O_TRUNC` or without `O_NOFOLLOW` are vulnerable to TOCTOU symlink truncation races (`GHSA-w853-jp5j-5j7f`, `CVE-2026-22701`). `advisory_file_lock()` opens lockfiles via `open_safe_dir()` + `O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC` (without `O_TRUNC`), enforces `os.fchmod(fd, 0o600)`, uses `fcntl.flock(fd, LOCK_EX | LOCK_NB)` with bounded timeout, and never unlinks the lockfile on release so concurrent processes never race on inode replacement.
+- **Isolated SQLite backup-and-restore drills:** Creating a `VACUUM INTO ?` snapshot proves only half of recoverability (`oneuptime.com`, `dejaos.feocey.com`). `verify_backup_restore_drill()` copies the backup into a fresh `0700` temp dir, runs read-only `PRAGMA integrity_check`, verifies zero sidecars, validates HMAC seal + optional monotonic witness head + optional per-table counts (`s2_cursors`, `s2_messages`, etc.) + optional `stage4-dedupe-v1` dedupe state, and verifies the original backup file SHA-256 is unchanged.
+- **Tamper-evident canonical JSON audit bundles:** Inspired by stdlib-only canonical SHA-256 bundle verifiers (`AIVS` draft-stone-aivs-01, `veriker`), `audit_export.py` now writes bundles atomically at `0600` (`export_audit_bundle_file()`), verifies on-disk bundles refusing symlinks (`verify_audit_bundle_file()`), and exposes per-section SHA-256 digests (`compute_section_digests()`) for tamper localization.
+
+### Changes Landed in Release P
+- **`chat-relay/posix_open_safe.py`:** Added `advisory_file_lock()` (symlink/TOCTOU-safe `fcntl.flock` with bounded timeout, no `O_TRUNC`, no unlink-on-release, clean non-POSIX fallback).
+- **`chat-relay/unified_store.py`:** Added `verify_backup_restore_drill()` (isolated temp restore, read-only integrity check, HMAC + witness + table counts + optional Stage 4 dedupe state, immutable source backup check).
+- **`chat-relay/audit_export.py`:** Added `compute_section_digests()`, `export_audit_bundle_file()` (`0600` atomic write), and `verify_audit_bundle_file()` (symlink refusal + `DURABLE_TAMPER` detection).
+- **`chat-relay/unified_store_cli.py`:** Added `verify-restore --backup <path> [--dedupe-state <path>]` subcommand emitting structured JSON with `correlation_id`.
+- **Tests:** Added regression tests in `test_posix_open_safe.py`, `test_unified_store.py`, `test_audit_export.py`, and `test_unified_store_cli.py`.
+
+### Next Concrete Owner Gates (Post-Release P)
+1. **Grokbot webhook variant confirmation (Eddie):** Confirm `whsec_` base64 HMAC-SHA256 vs. Cursor-hosted `Authorization: Bearer` before admitting live wakes.
+2. **Stage 3 real-surface pilot admission:** First real pilot candidate remains `gm-dot` (Slack DM `D0CSVRFFMJ4`) + `gemini` poll-only with synthetic/public payloads only; Muse-Vesper stays at 5-min `poll_only` under `BO#458` admission hold.
+3. **Optional `$0` Cloudflare Worker / Durable Object poke layer:** Evaluated as future off-host transport for payload-free `signal.json` / ETag pokes if cross-network triggers are admitted later.
+4. **Optional SQLite consolidation decision:** Keep separate `journal.sqlite` + `stage2_messenger.sqlite` or opt into `UnifiedRelayStore` (`LDW_UNIFIED_STORE_OPT_IN_V1`) after read-only parity verification (`#207` comment `7884330329`).
+5. **Independent release review & live listener gate:** Source merges and BEATS CI proofs do not authorize enabling the disabled `systemd --user` template or standing listener; Rerun & Tailscale ACL remain deferred.
