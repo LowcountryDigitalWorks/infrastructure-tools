@@ -90,3 +90,51 @@ class RelayObservabilityTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestRotatingJsonlFileSink(unittest.TestCase):
+    def test_rotating_jsonl_file_sink_bounds_and_redacts(self):
+        import json
+        import os
+        import stat
+        import tempfile
+        from pathlib import Path
+        from relay_observability import RotatingJsonlFileSink
+
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "relay.jsonl"
+            sink = RotatingJsonlFileSink(log_path, max_bytes=300, backup_count=2)
+            for i in range(6):
+                sink.emit(
+                    "relay_tick",
+                    component="release_o",
+                    fields={"idx": i, "token": "ghp_1234567890abcdef1234567890", "note": "line1\nline2"},
+                )
+            self.assertTrue(log_path.exists())
+            self.assertTrue((Path(tmp) / "relay.jsonl.1").exists())
+            self.assertFalse((Path(tmp) / "relay.jsonl.3").exists())
+            if os.name == "posix":
+                self.assertEqual(stat.S_IMODE(os.lstat(log_path).st_mode), 0o600)
+            content = log_path.read_text(encoding="ascii")
+            self.assertNotIn("ghp_1234567890abcdef", content)
+            for line in content.splitlines():
+                obj = json.loads(line)
+                self.assertEqual(obj["wake_authority"], "NONE")
+                self.assertEqual(obj["fields"]["token"], "[REDACTED]")
+
+    def test_rotating_jsonl_file_sink_refuses_symlink(self):
+        import os
+        import tempfile
+        from pathlib import Path
+        from relay_observability import RotatingJsonlFileSink
+
+        if os.name != "posix":
+            self.skipTest("POSIX symlink test")
+        with tempfile.TemporaryDirectory() as tmp:
+            real_file = Path(tmp) / "real.jsonl"
+            real_file.write_text("", encoding="ascii")
+            link = Path(tmp) / "link.jsonl"
+            link.symlink_to(real_file)
+            sink = RotatingJsonlFileSink(link)
+            with self.assertRaises(ValueError):
+                sink.emit("blocked_write")

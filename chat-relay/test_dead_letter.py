@@ -100,3 +100,26 @@ class DeadLetterQueueTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestDeadLetterReleaseO(unittest.TestCase):
+    def test_quarantine_summary_and_prune_resolved(self):
+        now = [1000.0]
+        dlq = DeadLetterQueue(max_retries=2, max_items=4, clock=lambda: now[0])
+        dlq.record_failure("m-old", "gm-dot", "timeout")
+        dlq.mark_resolved("m-old", "manually reconciled")
+        now[0] = 1050.0
+        dlq.record_failure("m-dead", "gm-dot", "timeout")
+        dlq.record_failure("m-dead", "gm-dot", "timeout")
+        now[0] = 1100.0
+        summary = dlq.quarantine_summary()
+        self.assertEqual(summary["counts"]["total"], 2)
+        self.assertEqual(summary["counts"]["DEAD_LETTERED"], 1)
+        self.assertEqual(summary["oldest_dead_letter_age_s"], 50.0)
+        self.assertFalse(summary["full"])
+        listed = dlq.list_items(state="DEAD_LETTERED", limit=10)
+        self.assertEqual([r["message_id"] for r in listed], ["m-dead"])
+        pruned = dlq.prune_resolved(max_age_s=60.0)
+        self.assertEqual(pruned["pruned"], 1)
+        self.assertEqual(pruned["remaining"], 1)
+        self.assertEqual(dlq.get_item("m-dead")["state"], "DEAD_LETTERED")
