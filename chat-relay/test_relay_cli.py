@@ -140,5 +140,73 @@ class RelayCliTests(unittest.TestCase):
             self.assertEqual(w_data["head"]["seq"], 1)
 
 
+    def test_signal_emit_check_and_send_dm(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            jdir = Path(tmp) / "dm_journal"
+            sig_file = Path(tmp) / "signal.json"
+
+            rc, out = _run_cli(
+                [
+                    "--synthetic-dev-key",
+                    "send-dm",
+                    "--journal-dir",
+                    str(jdir),
+                    "--message-id",
+                    "33333333-3333-4333-8333-333333333333",
+                    "--body",
+                    "synthetic dm",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(out)["status"], "IN_MAILBOX")
+
+            rc, out = _run_cli(
+                [
+                    "signal-emit",
+                    "--signal-file",
+                    str(sig_file),
+                    "--principal",
+                    "codex",
+                    "--room-id",
+                    "ops-relay",
+                    "--seq",
+                    "4",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            emitted = json.loads(out)
+            self.assertEqual(emitted["wake_authority"], "NONE")
+            self.assertTrue(sig_file.exists())
+
+            rc, out = _run_cli(
+                [
+                    "signal-check",
+                    "--signal-file",
+                    str(sig_file),
+                    "--room-id",
+                    "ops-relay",
+                    "--last-seen-seq",
+                    "3",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            self.assertTrue(json.loads(out)["should_poll"])
+
+            rc, out = _run_cli(
+                [
+                    "signal-check",
+                    "--signal-file",
+                    str(sig_file),
+                    "--room-id",
+                    "ops-relay",
+                    "--last-seen-seq",
+                    "4",
+                    "--last-seen-etag",
+                    emitted["etag"],
+                ]
+            )
+            self.assertEqual(rc, 0)
+            self.assertFalse(json.loads(out)["should_poll"])
+
 if __name__ == "__main__":
     unittest.main()

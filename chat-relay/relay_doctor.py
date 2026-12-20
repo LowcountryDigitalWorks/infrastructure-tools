@@ -45,6 +45,8 @@ CORE_MODULES = (
     "unified_store",
     "relay_cli",
     "web_inbox_v0",
+    "event_signal",
+    "frontdoor_bearer",
 )
 
 SQLITE_SIDECAR_SUFFIXES = (".sqlite", ".sqlite3", ".db", "-journal", "-wal", "-shm")

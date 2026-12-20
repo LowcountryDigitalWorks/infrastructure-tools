@@ -26,6 +26,8 @@ from typing import Any
 from relay import RelayError
 from stage4_triggers import Stage4TriggerCoordinator, resolve_local_schedule_instant
 from stage5_continuity import STATE_TERMINATED, Stage5ContinuityCoordinator
+from event_signal import EventSignaler, should_wake_from_signal
+from frontdoor_bearer import BearerRoleBinding, FrontDoorBearerAdapter, digest_bearer_token
 from surface_contracts import DEFAULT_SURFACE_SPECS, run_surface_dry_run_contract
 
 PILOT_SURFACES = ("gm-dot", "gemini")
@@ -82,6 +84,45 @@ def run_stage5_pilot_smoke() -> dict[str, Any]:
     return {"ok": all(checks.values()), "checks": checks}
 
 
+
+def run_signal_and_frontdoor_smoke() -> dict[str, Any]:
+    checks: dict[str, bool] = {}
+
+    signaler = EventSignaler()
+    signaler.emit("gm-dot", room_id="pilot-room", seq=1, event_type="message_persisted", min_interval_override_s=0)
+    snap = signaler.snapshot(room_id="pilot-room")
+    checks["signal_advances_wake_gate"] = should_wake_from_signal(0, snap, "pilot-room")
+    checks["signal_unchanged_skips_wake"] = not should_wake_from_signal(1, snap, "pilot-room")
+
+    synth_tok = "synthetic-pilot-placeholder-token"
+    adapter = FrontDoorBearerAdapter([
+        BearerRoleBinding(
+            role="muse",
+            principal_id="muse",
+            token_sha256=digest_bearer_token(synth_tok),
+            allowed_rooms=frozenset({"pilot-room"}),
+        )
+    ])
+    env = adapter.verify_and_authorize(
+        claimed_role="muse",
+        authorization_header=f"Bearer {synth_tok}",
+        raw_json_bytes=json.dumps({"action": "read_room", "room_id": "pilot-room"}).encode("utf-8"),
+    )
+    checks["frontdoor_preserves_wake_none"] = env["wake_authority"] == "NONE" and env["adapter_mode"] == "poll_only"
+
+    try:
+        adapter.verify_and_authorize(
+            claimed_role="muse",
+            authorization_header="Bearer wrong-token",
+            raw_json_bytes=json.dumps({"action": "read_room", "room_id": "pilot-room"}).encode("utf-8"),
+        )
+        checks["frontdoor_rejects_bad_token"] = False
+    except RelayError as exc:
+        checks["frontdoor_rejects_bad_token"] = exc.status == 401
+
+    return {"ok": all(checks.values()), "checks": checks}
+
+
 def run_pilot_check(surface: str = "pilot") -> dict[str, Any]:
     if surface == "pilot":
         targets = list(PILOT_SURFACES)
@@ -95,8 +136,9 @@ def run_pilot_check(surface: str = "pilot") -> dict[str, Any]:
     surface_results = {pid: run_surface_dry_run_contract(pid) for pid in targets}
     s4 = run_stage4_pilot_smoke()
     s5 = run_stage5_pilot_smoke()
+    sf = run_signal_and_frontdoor_smoke()
     all_surfaces_ok = all(r["all_passed"] for r in surface_results.values())
-    ok = all_surfaces_ok and s4["ok"] and s5["ok"]
+    ok = all_surfaces_ok and s4["ok"] and s5["ok"] and sf["ok"]
     return {
         "ok": ok,
         "mode": "dry_run_synthetic_no_network",
@@ -104,6 +146,7 @@ def run_pilot_check(surface: str = "pilot") -> dict[str, Any]:
         "surface_results": surface_results,
         "stage4_smoke": s4,
         "stage5_smoke": s5,
+        "signal_frontdoor_smoke": sf,
     }
 
 
@@ -119,6 +162,8 @@ def _format_human(report: dict[str, Any]) -> str:
     s5 = report["stage5_smoke"]
     lines.append(f"  Stage 4 smoke: {'PASS' if s4['ok'] else 'FAIL'} ({sum(s4['checks'].values())}/{len(s4['checks'])})")
     lines.append(f"  Stage 5 smoke: {'PASS' if s5['ok'] else 'FAIL'} ({sum(s5['checks'].values())}/{len(s5['checks'])})")
+    sf = report["signal_frontdoor_smoke"]
+    lines.append(f"  Signal + FrontDoor smoke: {'PASS' if sf['ok'] else 'FAIL'} ({sum(sf['checks'].values())}/{len(sf['checks'])})")
     return "\n".join(lines)
 
 
