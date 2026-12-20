@@ -186,3 +186,26 @@ Delivery into `IN_MAILBOX` is never promoted to `CHAT_STARTED`, `IR_PASS`, or ta
 3. **Optional `$0` Cloudflare Worker / Durable Object poke layer:** Evaluated as future off-host transport for payload-free `signal.json` / ETag pokes if cross-network triggers are admitted later.
 4. **Optional SQLite consolidation decision:** Keep separate `journal.sqlite` + `stage2_messenger.sqlite` or opt into `UnifiedRelayStore` (`LDW_UNIFIED_STORE_OPT_IN_V1`) after read-only parity verification (`#207` comment `7884330329`).
 5. **Independent release review & live listener gate:** Source merges and BEATS CI proofs do not authorize enabling the disabled `systemd --user` template or standing listener; Rerun & Tailscale ACL remain deferred.
+
+
+## Release R — Dual Webhook Verifiers, SQLite Composite Indexes & Operator Readiness (2026-12-20)
+
+### BEATS Runner Status Update (`#207` Comment `7893180905`)
+- **Runner blocker (14:35 ET read-only):** GitHub's repository runner API reports the registered `ldw-beats-01` runner **offline / not busy**. Post-merge push jobs for **Release O** (`50666930754`), **Release P** (`50668926888`), and **Release Q** (`50670253978`) are queued with no runner assigned (O waited >30 min). This is separate from PR-head CI (all 5/5 green) and local sandbox test suites. Existing BEATS/HW and CI owners should reconcile the registered runner service before dispatching new self-hosted runs.
+
+### Deep-Dive Research Findings & Trade-Offs
+- **SQLite `EXPLAIN QUERY PLAN` audit:** Inspecting `UnifiedRelayStore` (`unified_store.py`) revealed that all 9 record tables (`dm_messages`, `s2_rooms`, `s2_messages`, `s2_cursors`, `s2_presence`, `s3_lifecycle`, `s4_triggers`, `s5_handoffs`, `dead_letters`) had only `record_id` primary keys, forcing `SCAN <table>` + `USE TEMP B-TREE FOR ORDER BY` on `updated_at`-ordered bounded queries. Adding additive `CREATE INDEX IF NOT EXISTS idx_<table>_updated_at ON <table>(updated_at, record_id)` eliminates full table scans and temp B-trees without altering row HMAC seals or breaking existing DBs.
+- **Bearer webhook verifier alongside Standard Webhooks v1:** Per OWASP, Hookdeck, and WebhookRelay guidance, `Authorization: Bearer` tokens authenticate the sender but do not provide body integrity or replay protection alone. `verify_bearer_webhook()` pairs constant-time SHA-256 digest compare (`hmac.compare_digest` over rotated digest lists) with payload size caps (`16 KiB`), `body_sha256` output, generic `401` errors (zero secret leakage), and an optional `dedupe_check(event_id)` hook. Both Grokbot candidate variants are now verified offline with zero ports bound.
+
+### Changes Landed in Release R
+- **`chat-relay/webhook_verify.py` (+ `test_webhook_verify.py`):** Added `verify_bearer_webhook()` alongside `verify_standard_webhook()` for full offline readiness across both Grokbot webhook variants.
+- **`chat-relay/unified_store.py`:** Added composite `(updated_at, record_id)` indexes across all 9 record tables and read-only `explain_query_plans()`.
+- **`chat-relay/pilot_check.py`:** Extended `run_hardening_smoke()` with `bearer_webhook_valid_rotated`, `bearer_webhook_rejects_wrong`, and `unified_store_index_plan_ok` checks (`9/9`).
+- **`chat-relay/README.md`:** Added concise module map (20 core modules), operator CLI quick reference, and active governance holds.
+
+### Next Concrete Owner Gates (Post-Release R)
+1. **Reconcile `ldw-beats-01` runner (BEATS/HW & CI owners):** Investigate offline status blocking queued push proofs for Releases O/P/Q (`50666930754`, `50668926888`, `50670253978`).
+2. **Grokbot webhook variant confirmation (Eddie):** Confirm `whsec_` HMAC-SHA256 vs. Cursor-hosted `Authorization: Bearer` (both offline verifiers now ready in `webhook_verify.py`).
+3. **Stage 3 real-surface pilot admission:** `gm-dot` (Slack DM `D0CSVRFFMJ4`) + `gemini` poll-only with synthetic/public payloads; Muse-Vesper remains 5-min `poll_only` under `BO#458` admission hold.
+4. **Optional SQLite consolidation decision:** Keep separate legacy DBs or opt into `UnifiedRelayStore` (`LDW_UNIFIED_STORE_OPT_IN_V1`) after read-only parity verification.
+5. **Independent release review & live listener gate:** `systemd --user` template remains disabled by default; Rerun & Tailscale ACL remain deferred.
