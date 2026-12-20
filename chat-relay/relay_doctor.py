@@ -1,0 +1,243 @@
+"""Read-only zero-dependency diagnostics (`doctor`) CLI for LDW Chat Relay.
+
+Checks runtime health without mutating state, printing secrets, or starting
+any standing listener:
+- Python & SQLite runtime versions and hardening PRAGMA support.
+- POSIX `O_NOFOLLOW` / `open_safe_dir` availability.
+- Import integrity of all core `chat-relay` stdlib modules.
+- Stage 3 registry guardrails (all admitted participants `poll_only` /
+  `wake_authority == "NONE"`, `muse`/`vesper` excluded).
+- Optional `--store-dir` read-only inventory (permissions, symlinks, SQLite
+  files and journal/WAL/SHM sidecars).
+
+Usage:
+    python3 chat-relay/relay_doctor.py [--store-dir DIR] [--json] [--strict]
+"""
+from __future__ import annotations
+
+import argparse
+import importlib
+import json
+import os
+import sqlite3
+import stat
+import sys
+from pathlib import Path
+from typing import Any
+
+from posix_open_safe import supports_posix_nofollow
+from stage3_adapters import EXCLUDED_PRINCIPALS, default_participant_registry
+
+CORE_MODULES = (
+    "relay",
+    "relay_common",
+    "durable_mailbox",
+    "stage2_messenger",
+    "stage3_adapters",
+    "stage4_triggers",
+    "stage5_continuity",
+    "snapshot_witness",
+    "audit_export",
+    "dead_letter",
+    "policy_engine",
+    "surface_contracts",
+    "posix_open_safe",
+    "unified_store",
+    "relay_cli",
+    "web_inbox_v0",
+)
+
+SQLITE_SIDECAR_SUFFIXES = (".sqlite", ".sqlite3", ".db", "-journal", "-wal", "-shm")
+
+
+def check_runtime() -> dict[str, Any]:
+    py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+    py_ok = sys.version_info >= (3, 11)
+    pragmas: dict[str, Any] = {}
+    sqlite_ok = True
+    conn = sqlite3.connect(":memory:")
+    try:
+        jmode = conn.execute("PRAGMA journal_mode=DELETE;").fetchone()
+        pragmas["journal_mode_delete"] = jmode[0] if jmode else None
+        conn.execute("PRAGMA trusted_schema=OFF;")
+        pragmas["trusted_schema_off"] = True
+        conn.execute("PRAGMA foreign_keys=ON;")
+        pragmas["foreign_keys_on"] = True
+    except sqlite3.Error as exc:
+        sqlite_ok = False
+        pragmas["error"] = str(exc)
+    finally:
+        conn.close()
+
+    return {
+        "ok": py_ok and sqlite_ok,
+        "python_version": py_ver,
+        "python_supported": py_ok,
+        "python_314_resource_warning_strict": sys.version_info >= (3, 14),
+        "sqlite_version": sqlite3.sqlite_version,
+        "sqlite_pragmas": pragmas,
+        "os_name": os.name,
+        "posix_nofollow_supported": supports_posix_nofollow(),
+    }
+
+
+def check_imports(modules: tuple[str, ...] = CORE_MODULES) -> dict[str, Any]:
+    failures: dict[str, str] = {}
+    loaded: list[str] = []
+    for mod in modules:
+        try:
+            importlib.import_module(mod)
+            loaded.append(mod)
+        except Exception as exc:  # pragma: no cover - exercised by unit test mock
+            failures[mod] = f"{type(exc).__name__}: {exc}"
+    return {
+        "ok": len(failures) == 0,
+        "loaded_count": len(loaded),
+        "total_count": len(modules),
+        "failures": failures,
+    }
+
+
+def check_registry() -> dict[str, Any]:
+    reg = default_participant_registry()
+    non_poll_only: list[str] = []
+    wake_enabled: list[str] = []
+    excluded_present: list[str] = []
+    for pid, binding in sorted(reg.items()):
+        if binding.excluded:
+            excluded_present.append(pid)
+            continue
+        if binding.adapter_mode != "poll_only":
+            non_poll_only.append(pid)
+        if binding.wake_authority != "NONE":
+            wake_enabled.append(pid)
+    excluded_ok = {"muse", "vesper"}.issubset(EXCLUDED_PRINCIPALS)
+    ok = excluded_ok and not non_poll_only and not wake_enabled
+    return {
+        "ok": ok,
+        "participant_count": len(reg),
+        "non_poll_only": non_poll_only,
+        "wake_enabled": wake_enabled,
+        "excluded_principals": sorted(EXCLUDED_PRINCIPALS),
+        "excluded_records_in_registry": excluded_present,
+    }
+
+
+def inspect_store_dir(store_dir: Path) -> dict[str, Any]:
+    warnings: list[str] = []
+    if not store_dir.exists():
+        return {
+            "ok": False,
+            "exists": False,
+            "path": str(store_dir),
+            "warnings": ["store_dir does not exist"],
+            "sqlite_files": [],
+            "symlinks": [],
+            "mode_octal": None,
+        }
+    if store_dir.is_symlink():
+        warnings.append("store_dir itself is a symlink")
+    mode_octal: str | None = None
+    if os.name == "posix":
+        st = os.lstat(store_dir)
+        perms = stat.S_IMODE(st.st_mode)
+        mode_octal = oct(perms)
+        if perms & (stat.S_IRWXG | stat.S_IRWXO):
+            warnings.append(f"store_dir permissions {mode_octal} allow group/other access (recommend 0o700)")
+    sqlite_files: list[str] = []
+    symlinks: list[str] = []
+    for entry in sorted(store_dir.iterdir(), key=lambda p: p.name):
+        if entry.is_symlink():
+            symlinks.append(entry.name)
+            warnings.append(f"symlink present inside store_dir: {entry.name}")
+        if any(entry.name.endswith(sfx) for sfx in SQLITE_SIDECAR_SUFFIXES):
+            sqlite_files.append(entry.name)
+            if entry.name.endswith(("-wal", "-shm", "-journal")):
+                warnings.append(f"SQLite sidecar present: {entry.name}")
+    ok = not symlinks and (not warnings if os.name == "posix" else True)
+    return {
+        "ok": ok,
+        "exists": True,
+        "path": str(store_dir),
+        "mode_octal": mode_octal,
+        "sqlite_files": sqlite_files,
+        "symlinks": symlinks,
+        "warnings": warnings,
+    }
+
+
+def run_doctor(*, store_dir: Path | None = None) -> dict[str, Any]:
+    runtime = check_runtime()
+    imports = check_imports()
+    registry = check_registry()
+    store = inspect_store_dir(store_dir) if store_dir is not None else None
+    checks_ok = runtime["ok"] and imports["ok"] and registry["ok"]
+    warnings: list[str] = []
+    if store is not None:
+        warnings.extend(store["warnings"])
+        if not store["exists"]:
+            checks_ok = False
+        elif store["symlinks"]:
+            checks_ok = False
+    return {
+        "ok": checks_ok,
+        "strict_ok": checks_ok and not warnings,
+        "mode": "read_only_doctor",
+        "standing_listener_started": False,
+        "warnings": warnings,
+        "runtime": runtime,
+        "imports": imports,
+        "registry": registry,
+        "store_dir": store,
+    }
+
+
+def _format_human(report: dict[str, Any]) -> str:
+    rt = report["runtime"]
+    imp = report["imports"]
+    reg = report["registry"]
+    lines = [
+        f"LDW Relay Doctor: {'OK' if report['ok'] else 'FAIL'} (read-only, no listener started)",
+        f"  Runtime: Python {rt['python_version']} | SQLite {rt['sqlite_version']} | POSIX O_NOFOLLOW={rt['posix_nofollow_supported']}",
+        f"  Imports: {imp['loaded_count']}/{imp['total_count']} core modules loaded",
+        f"  Registry: {reg['participant_count']} bindings | poll_only_ok={not reg['non_poll_only']} | wake_none_ok={not reg['wake_enabled']}",
+    ]
+    if report["store_dir"] is not None:
+        sd = report["store_dir"]
+        lines.append(
+            f"  Store dir: exists={sd['exists']} mode={sd['mode_octal']} "
+            f"sqlite_files={len(sd['sqlite_files'])} symlinks={len(sd['symlinks'])}"
+        )
+    for w in report["warnings"]:
+        lines.append(f"  WARN: {w}")
+    for mod, err in sorted(imp["failures"].items()):
+        lines.append(f"  FAIL import {mod}: {err}")
+    return "\n".join(lines)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="relay_doctor",
+        description="Read-only diagnostics for LDW Chat Relay (no secrets, no listener).",
+    )
+    parser.add_argument("--store-dir", default=None, help="Optional directory to inspect read-only.")
+    parser.add_argument("--json", action="store_true", help="Emit JSON output.")
+    parser.add_argument("--strict", action="store_true", help="Exit non-zero if any warnings exist.")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    sdir = Path(args.store_dir) if args.store_dir else None
+    report = run_doctor(store_dir=sdir)
+    if args.json:
+        print(json.dumps(report, sort_keys=True, ensure_ascii=True))
+    else:
+        print(_format_human(report))
+    if args.strict:
+        return 0 if report["strict_ok"] else 1
+    return 0 if report["ok"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
