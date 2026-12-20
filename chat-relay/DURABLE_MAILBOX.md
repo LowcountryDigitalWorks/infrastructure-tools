@@ -60,3 +60,26 @@ absolute and remain subject to statically checked ancestors. This guards only
 trusted-caller input, not mounted network paths that look local, filesystem
 rename/reparse races, Windows NTFS owner/DACL verification or SQLite VFS binding.
 The full durable adapter remains DRAFT/HOLD for M3 and whole-snapshot rollback.
+
+## Stage 1 durability & integrity hardening notes (PR #307)
+
+- **POSIX `PRAGMA synchronous=EXTRA`:** In `DELETE` journal mode, POSIX hosts now set `PRAGMA synchronous=EXTRA` (value `3`) so SQLite also syncs the containing directory on journal unlink after commit, strengthening crash-consistency across process restarts. Non-POSIX hosts retain `PRAGMA synchronous=FULL`.
+- **Cursor coverage:** `DurableMailbox.receive(actor, limit=20)` is count-limited and has **no cursor** parameter. Any Stage 1 claim on `DurableMailbox` must explicitly record cursor recovery as **NOT PROVEN**.
+
+## M3 trusted-local-dir boundary vs. future custom SQLite VFS
+
+The current static ancestor walk checks POSIX `S_ISLNK` and Windows `FILE_ATTRIBUTE_REPARSE_POINT` before opening `journal.sqlite`, and enforces mode `0700`/`0600` on POSIX. This assumes a **trusted local directory** where no concurrent untrusted actor swaps path components between check and SQLite open.
+
+Moving beyond a trusted-local-dir boundary requires a custom SQLite VFS (or native wrapper) that opens directory descriptors and database files atomically without symlink/reparse traversal:
+- **POSIX:** descriptor-relative `openat(..., O_NOFOLLOW | O_CLOEXEC)` anchored to verified directory FDs (no pathname re-resolution by SQLite).
+- **Windows:** `CreateFileW` with `FILE_FLAG_OPEN_REPARSE_POINT` plus handle-based NTFS owner/DACL verification before passing the handle to SQLite.
+
+## External monotonic snapshot-rollback witness contract
+
+The in-database `state_mac` (HMAC-SHA256) detects offline row edits, insertions, deletions, clock metadata rollbacks, and wrong master secrets, but **cannot detect rollback of an entire previously valid database snapshot** on its own.
+
+To detect whole-snapshot rollback in a future admitted stage, pair `DurableMailbox` with an **independently administered external witness** satisfying:
+1. **Separate restore/admin domain:** The witness store cannot be rolled back together with `journal.sqlite` by the same routine operator or snapshot job.
+2. **Monotonic CAS stamp:** Each committed mailbox mutation prepares and commits `(epoch, seq, state_mac_digest, wall_high_ms)` via compare-and-swap against the previous head.
+3. **Fail-closed on skew or unavailability:** On reopen and before returning success, if the local `state_mac` digest, `epoch`, or `seq` disagrees with the witness head — or if the witness is unreachable — enter `HOLD` without auto-resetting or replaying.
+4. **No secret leakage:** The witness stores only opaque metadata and digests, never message bodies, role tokens, or the master secret.

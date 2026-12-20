@@ -416,7 +416,8 @@ class DurableMailbox:
             mode = conn.execute("PRAGMA journal_mode=DELETE").fetchone()[0]
             if str(mode).lower() != "delete":
                 raise DurableRefused("DURABLE_SIDECAR")
-            conn.execute("PRAGMA synchronous=FULL")
+            sync_mode = "EXTRA" if os.name == "posix" else "FULL"
+            conn.execute(f"PRAGMA synchronous={sync_mode}")
             conn.execute("PRAGMA temp_store=MEMORY")
             conn.execute("PRAGMA secure_delete=ON")
             conn.execute("PRAGMA foreign_keys=ON")

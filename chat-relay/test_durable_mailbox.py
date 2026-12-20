@@ -304,6 +304,105 @@ class DurableMailboxTests(unittest.TestCase):
         self.assertEqual(row["sender"], "ir02")
         self.assertEqual(final.receive("ir02")["messages"], [])
 
+    def test_stage1_offline_unread_dm_capture_reply_isolation_replay(self):
+        # Stage 1 proof: unread offline DM survives clean restart, bounded
+        # receive(limit=...) captures before ACK without consuming, registered
+        # unrelated role cannot view or ACK, ACK retains parent for linked
+        # reverse reply across restart, identical UUID replay deduplicates,
+        # and changed-payload replay raises 409 MESSAGE_ID_CONFLICT.
+        # NOTE: DurableMailbox.receive(limit=...) has no cursor; cursor
+        # recovery is explicitly NOT PROVEN by this test.
+        three_roles = ("gm17", "ir02", "obs01")
+        box = self.open(roles=three_roles, directory=self.directory("stage1_proof"))
+        mid = str(uuid.uuid4())
+        receipt = box.send("gm17", {
+            "message_id": mid,
+            "sender": "gm17",
+            "recipient": "ir02",
+            "body": "stage1 offline unread synthetic dm",
+        })
+        self.assertEqual(receipt["state"], "IN_MAILBOX")
+        self.assertFalse(receipt["duplicate"])
+        self.assertNotIn("CHAT_STARTED", receipt["state"])
+        if os.name == "posix":
+            sync_val = box._conn.execute("PRAGMA synchronous").fetchone()[0]
+            self.assertEqual(sync_val, 3)  # EXTRA on POSIX
+        box.close()
+
+        # Reopen after clean restart before recipient reads or ACKs.
+        restored = self.open(roles=three_roles, directory=self.directory("stage1_proof"))
+        # Bounded capture before ACK; repeat peek remains unread.
+        first_peek = restored.receive("ir02", limit=1)
+        self.assertEqual(first_peek["state"], "MAILBOX_READ")
+        self.assertEqual(len(first_peek["messages"]), 1)
+        self.assertEqual(first_peek["messages"][0]["message_id"], mid)
+        self.assertEqual(first_peek["messages"][0]["body"], "stage1 offline unread synthetic dm")
+        second_peek = restored.receive("ir02", limit=1)
+        self.assertEqual(len(second_peek["messages"]), 1)
+        self.assertEqual(second_peek["messages"][0]["message_id"], mid)
+
+        # Registered unrelated third role cannot see or ACK the DM.
+        self.assertEqual(restored.receive("obs01", limit=1)["messages"], [])
+        self.assert_code(RelayError, "ROLE_MISMATCH", lambda: restored.acknowledge("obs01", mid))
+        self.assert_code(RelayError, "ROLE_MISMATCH", lambda: restored.acknowledge("gm17", mid))
+        # Unregistered role and spoofed sender denied.
+        self.assert_code(RelayError, "ROLE_NOT_REGISTERED", lambda: restored.receive("eve99", limit=1))
+        self.assert_code(
+            RelayError, "ROLE_MISMATCH",
+            lambda: restored.send("obs01", {
+                "message_id": str(uuid.uuid4()),
+                "sender": "gm17",
+                "recipient": "ir02",
+                "body": "spoofed sender attempt",
+            }),
+        )
+
+        # Identical UUID replay returns duplicate=True; changed payload conflicts.
+        replay = restored.send("gm17", {
+            "message_id": mid,
+            "sender": "gm17",
+            "recipient": "ir02",
+            "body": "stage1 offline unread synthetic dm",
+        })
+        self.assertEqual(replay["message_id"], mid)
+        self.assertEqual(replay["state"], "IN_MAILBOX")
+        self.assertTrue(replay["duplicate"])
+        self.assert_code(
+            RelayError, "MESSAGE_ID_CONFLICT",
+            lambda: restored.send("gm17", {
+                "message_id": mid,
+                "sender": "gm17",
+                "recipient": "ir02",
+                "body": "tampered payload same uuid",
+            }),
+        )
+
+        # ACK clears pending while retaining parent for linked reverse reply.
+        self.assertEqual(restored.acknowledge("ir02", mid)["state"], "ACKNOWLEDGED")
+        self.assertEqual(restored.receive("ir02", limit=1)["messages"], [])
+        reply_id = str(uuid.uuid4())
+        reply_receipt = restored.send("ir02", {
+            "message_id": reply_id,
+            "sender": "ir02",
+            "recipient": "gm17",
+            "body": "stage1 linked synthetic reply",
+            "reply_to": mid,
+        })
+        self.assertEqual(reply_receipt["state"], "IN_MAILBOX")
+        self.assertFalse(reply_receipt["duplicate"])
+        restored.close()
+
+        # Reopen again and confirm linked reply routes only to original sender.
+        final = self.open(roles=three_roles, directory=self.directory("stage1_proof"))
+        gm_rows = final.receive("gm17", limit=1)["messages"]
+        self.assertEqual(len(gm_rows), 1)
+        self.assertEqual(gm_rows[0]["message_id"], reply_id)
+        self.assertEqual(gm_rows[0]["reply_to"], mid)
+        self.assertEqual(gm_rows[0]["sender"], "ir02")
+        self.assertEqual(final.receive("ir02", limit=1)["messages"], [])
+        self.assertEqual(final.receive("obs01", limit=1)["messages"], [])
+        final.close()
+
     def test_h1_complete_state_mac_refuses_offline_forgery(self):
         # These five probes were independently reproduced as accepted
         # against the unkeyed PR307 baseline. No real credentials/data.
