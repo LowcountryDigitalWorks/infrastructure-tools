@@ -1,0 +1,87 @@
+"""Unit tests for bounded HMAC-sealed dead-letter queue."""
+from __future__ import annotations
+
+import copy
+import unittest
+
+from dead_letter import (
+    DLQ_STATE_DEAD_LETTERED,
+    DLQ_STATE_REPLAY_APPROVED,
+    DLQ_STATE_RESOLVED,
+    DLQ_STATE_RETRY_WAIT,
+    DeadLetterQueue,
+)
+from durable_mailbox import DurableRefused
+from relay import RelayError
+
+
+class _FakeClock:
+    def __init__(self, start: float = 1790002000.0):
+        self._now = start
+
+    def __call__(self) -> float:
+        self._now += 1.0
+        return self._now
+
+
+class DeadLetterQueueTests(unittest.TestCase):
+    def test_retry_cap_dead_letter_and_manual_replay_gate(self) -> None:
+        dlq = DeadLetterQueue(
+            max_retries=2,
+            max_items=2,
+            master_secret=b"synthetic-dlq-secret-0001",
+            clock=_FakeClock(),
+        )
+        r1 = dlq.record_failure("msg-a", "gemini", "timeout 1")
+        self.assertEqual(r1["state"], DLQ_STATE_RETRY_WAIT)
+        self.assertEqual(r1["attempts"], 1)
+
+        # Cannot approve manual replay before reaching DEAD_LETTERED
+        with self.assertRaises(RelayError) as ctx_early:
+            dlq.approve_manual_replay("msg-a", "eddie")
+        self.assertEqual(ctx_early.exception.code, "MANUAL_REPLAY_NOT_ALLOWED")
+
+        r2 = dlq.record_failure("msg-a", "gemini", "timeout 2")
+        self.assertEqual(r2["state"], DLQ_STATE_DEAD_LETTERED)
+        self.assertEqual(r2["attempts"], 2)
+
+        # Blind retry after DEAD_LETTERED is refused
+        with self.assertRaises(RelayError) as ctx_exh:
+            dlq.record_failure("msg-a", "gemini", "blind retry")
+        self.assertEqual(ctx_exh.exception.code, "DEAD_LETTER_RETRY_EXHAUSTED")
+
+        # Explicit owner approval transitions to REPLAY_APPROVED
+        approved = dlq.approve_manual_replay("msg-a", "eddie", note="manual retry ok")
+        self.assertEqual(approved["state"], DLQ_STATE_REPLAY_APPROVED)
+        self.assertEqual(approved["owner_replay_approver"], "eddie")
+
+        resolved = dlq.mark_resolved("msg-a", "completed after replay")
+        self.assertEqual(resolved["state"], DLQ_STATE_RESOLVED)
+
+    def test_capacity_bound_and_hmac_tamper_detection(self) -> None:
+        dlq = DeadLetterQueue(
+            max_retries=1,
+            max_items=1,
+            master_secret=b"synthetic-dlq-secret-0002",
+            clock=_FakeClock(),
+        )
+        dlq.record_failure("msg-1", "gemini", "timeout")
+        with self.assertRaises(RelayError) as ctx_full:
+            dlq.record_failure("msg-2", "gemini", "timeout")
+        self.assertEqual(ctx_full.exception.status, 429)
+        self.assertEqual(ctx_full.exception.code, "DEAD_LETTER_FULL")
+
+        self.assertEqual(dlq.counts()[DLQ_STATE_DEAD_LETTERED], 1)
+
+        snap = dlq.snapshot()
+        mac = dlq.seal_snapshot(snap)
+        dlq.verify_snapshot(mac, snap)
+
+        tampered = copy.deepcopy(snap)
+        tampered["items"]["msg-1"]["state"] = DLQ_STATE_RESOLVED
+        with self.assertRaises(DurableRefused):
+            dlq.verify_snapshot(mac, tampered)
+
+
+if __name__ == "__main__":
+    unittest.main()
