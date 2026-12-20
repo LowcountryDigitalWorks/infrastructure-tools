@@ -106,12 +106,13 @@ class DurableMailbox:
             msg_id, sender, recipient, body, reply_to
         ))
 
-    def receive(self, actor: str, limit: int = 20) -> dict:
+    def receive(self, actor: str, limit: int = 20, cursor: str | None = None) -> dict:
         if actor not in self._roles:
             raise RelayError(403, "ROLE_NOT_REGISTERED")
         if type(limit) is not int or not 1 <= limit <= 20:
             raise RelayError(400, "INVALID_LIMIT")
-        return self._transaction(lambda: self._receive_rows(actor, limit))
+        parsed_cursor = self._parse_cursor(cursor) if cursor is not None else None
+        return self._transaction(lambda: self._receive_rows(actor, limit, parsed_cursor))
 
     def acknowledge(self, actor: str, message_id: object) -> dict:
         if actor not in self._roles:
@@ -143,17 +144,47 @@ class DurableMailbox:
         )
         return {"message_id": msg_id, "state": "IN_MAILBOX", "duplicate": False}
 
-    def _receive_rows(self, actor: str, limit: int) -> dict:
+    @staticmethod
+    def _parse_cursor(cursor: object) -> tuple[int, str]:
+        if type(cursor) is not str:
+            raise RelayError(400, "INVALID_CURSOR")
+        parts = cursor.split(":")
+        if len(parts) != 2:
+            raise RelayError(400, "INVALID_CURSOR")
+        exp_text, mid_text = parts
+        if (not exp_text or not exp_text.isascii() or not exp_text.isdecimal()
+                or (len(exp_text) > 1 and exp_text.startswith("0"))
+                or len(exp_text) > 20):
+            raise RelayError(400, "INVALID_CURSOR")
+        try:
+            mid = canonical_id(mid_text)
+        except RelayError:
+            raise RelayError(400, "INVALID_CURSOR") from None
+        if mid != mid_text:
+            raise RelayError(400, "INVALID_CURSOR")
+        return int(exp_text), mid
+
+    def _receive_rows(self, actor: str, limit: int,
+                      cursor: tuple[int, str] | None = None) -> dict:
         self._gc()
+        placeholders = ",".join("?" for _ in self._roles)
+        params: list[object] = [actor, *sorted(self._roles)]
+        cursor_clause = ""
+        if cursor is not None:
+            cursor_clause = "AND (expires_ms > ? OR (expires_ms = ? AND message_id > ?)) "
+            params.extend((cursor[0], cursor[0], cursor[1]))
+        params.append(limit + 1)
         rows = self._conn.execute(
-            "SELECT message_id,sender,recipient,body,reply_to,created_ms "
+            "SELECT message_id,sender,recipient,body,reply_to,created_ms,expires_ms "
             "FROM messages WHERE recipient=? AND acknowledged=0 "
-            "AND sender IN (%s) ORDER BY expires_ms, message_id LIMIT ?"
-            % ",".join("?" for _ in self._roles),
-            (actor, *sorted(self._roles), limit),
+            f"AND sender IN ({placeholders}) {cursor_clause}"
+            "ORDER BY expires_ms, message_id LIMIT ?",
+            tuple(params),
         ).fetchall()
+        has_more = len(rows) > limit
+        page = rows[:limit]
         messages = []
-        for row in rows:
+        for row in page:
             self._public_body(row[3])
             messages.append({
                 "message_id": row[0],
@@ -163,7 +194,8 @@ class DurableMailbox:
                 "reply_to": row[4],
                 "created_at": row[5] / 1000,
             })
-        return {"messages": messages, "state": "MAILBOX_READ"}
+        next_cursor = f"{page[-1][6]}:{page[-1][0]}" if has_more and page else None
+        return {"messages": messages, "state": "MAILBOX_READ", "next_cursor": next_cursor}
 
     def _ack_row(self, actor: str, mid: str) -> dict:
         self._gc()
