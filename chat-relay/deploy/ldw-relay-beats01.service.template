@@ -27,6 +27,21 @@ ProtectSystem=strict
 ProtectHome=read-only
 ReadWritePaths=%h/.local/share/ldw-relay-synthetic
 UMask=0077
+PrivateDevices=true
+LockPersonality=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+ProtectControlGroups=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectClock=true
+ProtectHostname=true
+SystemCallArchitectures=native
+MemoryMax=256M
+TasksMax=32
+LimitNOFILE=1024
 
 [Install]
 WantedBy=default.target

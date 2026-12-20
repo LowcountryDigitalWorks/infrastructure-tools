@@ -13,6 +13,7 @@ Security invariants:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import html
 import ipaddress
 import json
@@ -160,24 +161,78 @@ def make_inbox_handler(messenger: Stage2Messenger):
     """Create a request handler bound to a Stage2Messenger instance."""
 
     class _InboxHandler(BaseHTTPRequestHandler):
+        timeout = 10
+
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             # Silence default stderr logging so tokens/paths never leak into logs.
             return
 
-        def _send_headers(self, status: int, content_type: str, length: int) -> None:
+        def _send_headers(
+            self,
+            status: int,
+            content_type: str | None,
+            length: int | None,
+            *,
+            etag: str | None = None,
+            cache_control: str = "no-store",
+        ) -> None:
             self.send_response(status)
-            self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(length))
+            if content_type is not None:
+                self.send_header("Content-Type", content_type)
+            if length is not None:
+                self.send_header("Content-Length", str(length))
+            if etag is not None:
+                self.send_header("ETag", etag)
             self.send_header("Content-Security-Policy", _CSP)
             self.send_header("X-Content-Type-Options", "nosniff")
-            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+            self.send_header("Cache-Control", cache_control)
             self.end_headers()
 
-        def _send_json(self, status: int, payload: dict[str, Any]) -> None:
+        def _etag_matches(self, etag: str) -> bool:
+            inm = self.headers.get("If-None-Match")
+            if not inm:
+                return False
+            candidates = [part.strip() for part in inm.split(",") if part.strip()]
+            weak_etag = etag if etag.startswith("W/") else f"W/{etag}"
+            for cand in candidates:
+                if cand == "*":
+                    return True
+                cand_norm = cand[2:].strip() if cand.startswith("W/") else cand
+                etag_norm = etag[2:].strip() if etag.startswith("W/") else etag
+                if cand_norm == etag_norm or cand == weak_etag:
+                    return True
+            return False
+
+        def _send_json(
+            self,
+            status: int,
+            payload: dict[str, Any],
+            *,
+            conditional: bool = False,
+        ) -> None:
             raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode(
                 "utf-8"
             )
-            self._send_headers(status, "application/json; charset=utf-8", len(raw))
+            etag = f'"{hashlib.sha256(raw).hexdigest()[:32]}"' if conditional else None
+            if conditional and etag is not None and self._etag_matches(etag):
+                self._send_headers(
+                    304,
+                    None,
+                    None,
+                    etag=etag,
+                    cache_control="private, no-cache",
+                )
+                return
+            self._send_headers(
+                status,
+                "application/json; charset=utf-8",
+                len(raw),
+                etag=etag,
+                cache_control="private, no-cache" if conditional else "no-store",
+            )
             self.wfile.write(raw)
 
         def _send_html(self, status: int, body: str) -> None:
@@ -263,6 +318,7 @@ def make_inbox_handler(messenger: Stage2Messenger):
                         "allowance": "UNKNOWN",
                         "wake_authority": "NONE",
                     },
+                    conditional=True,
                 )
                 return
 
@@ -289,6 +345,7 @@ def make_inbox_handler(messenger: Stage2Messenger):
                         "rows": rows,
                         "delivery_status": STATUS_NOTICE,
                     },
+                    conditional=True,
                 )
                 return
 
@@ -297,12 +354,17 @@ def make_inbox_handler(messenger: Stage2Messenger):
     return _InboxHandler
 
 
+class _HardenedLoopbackServer(ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = 16
+
+
 def create_loopback_server(
     messenger: Stage2Messenger, *, host: str = "127.0.0.1", port: int = 0
 ) -> ThreadingHTTPServer:
     """Create a loopback-only ThreadingHTTPServer without starting it forever."""
     safe_host = assert_loopback_host(host)
-    return ThreadingHTTPServer((safe_host, port), make_inbox_handler(messenger))
+    return _HardenedLoopbackServer((safe_host, port), make_inbox_handler(messenger))
 
 
 def main(argv: list[str] | None = None) -> int:

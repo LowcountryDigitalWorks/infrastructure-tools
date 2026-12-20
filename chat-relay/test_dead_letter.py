@@ -10,6 +10,7 @@ from dead_letter import (
     DLQ_STATE_RESOLVED,
     DLQ_STATE_RETRY_WAIT,
     DeadLetterQueue,
+    compute_backoff_delay_s,
 )
 from durable_mailbox import DurableRefused
 from relay import RelayError
@@ -82,6 +83,20 @@ class DeadLetterQueueTests(unittest.TestCase):
         with self.assertRaises(DurableRefused):
             dlq.verify_snapshot(mac, tampered)
 
+
+    def test_backoff_with_jitter_bounds_and_metadata(self) -> None:
+        self.assertEqual(compute_backoff_delay_s(1, base_s=5.0, cap_s=30.0, jitter_ratio=0.0), 5.0)
+        self.assertEqual(compute_backoff_delay_s(2, base_s=5.0, cap_s=30.0, jitter_ratio=0.0), 10.0)
+        self.assertEqual(compute_backoff_delay_s(10, base_s=5.0, cap_s=30.0, jitter_ratio=0.0), 30.0)
+        low = compute_backoff_delay_s(2, base_s=10.0, cap_s=100.0, jitter_ratio=0.25, jitter_sample=0.0)
+        high = compute_backoff_delay_s(2, base_s=10.0, cap_s=100.0, jitter_ratio=0.25, jitter_sample=1.0)
+        self.assertEqual(low, 15.0)
+        self.assertEqual(high, 25.0)
+
+        dlq = DeadLetterQueue(max_retries=3, master_secret=b"synthetic-dlq-secret-0003", clock=_FakeClock())
+        r1 = dlq.record_failure("msg-b", "gemini", "timeout")
+        self.assertGreater(r1["last_backoff_s"], 0.0)
+        self.assertIsNotNone(r1["next_retry_at"])
 
 if __name__ == "__main__":
     unittest.main()
