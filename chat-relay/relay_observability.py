@@ -257,7 +257,7 @@ class RotatingJsonlFileSink:
     ) -> str:
         import os
         import stat
-        from posix_open_safe import fsync_directory, open_safe_dir, supports_posix_nofollow
+        from posix_open_safe import advisory_file_lock, fsync_directory, open_safe_dir, supports_posix_nofollow
 
         line = format_event_jsonl(
             event,
@@ -270,7 +270,8 @@ class RotatingJsonlFileSink:
         )
         encoded = (line + "\n").encode("ascii")
 
-        with self._lock:
+        lock_path = self._path.with_name(f"{self._path.name}.lock")
+        with self._lock, advisory_file_lock(lock_path):
             self._path.parent.mkdir(parents=True, exist_ok=True)
             if self._path.is_symlink():
                 raise ValueError("refusing symlink log target")

@@ -48,6 +48,7 @@ CORE_MODULES = (
     "event_signal",
     "frontdoor_bearer",
     "relay_observability",
+    "webhook_verify",
 )
 
 SQLITE_SIDECAR_SUFFIXES = (".sqlite", ".sqlite3", ".db", "-journal", "-wal", "-shm")
