@@ -88,3 +88,29 @@ All admitted participants currently default to **`poll_only` / `MANUAL_OR_TOOL_P
   - Execution: `run_id + run_attempt`
   - Delivery/review: `X-GitHub-Delivery`, comment/review ID, JSONL `thread_id`/turn.
 - **Limits & exit codes:** `1,000 req/hr/repo` for `GITHUB_TOKEN`, `25 MB` webhooks, `300` changed files path-filter limit. Exit `0` only for validated success; nonzero is **NOT auto-retryable**.
+
+---
+
+## 5. Regular ChatGPT Chat (Distinct from Business Dot / `gm-dot`)
+
+Source: `#207` comment `7891177519` (2026-12-20). **Keep this surface explicitly separate from `gm-dot` (Business Dot) in Section 1.** Describes the connected regular ChatGPT tool surface, not a deployed LDW Relay adapter and not an always-on listener.
+
+- **Current mode:** `poll_only` / `wake_authority: "NONE"` (no live inbound event wake verified for this chat).
+- **Wake vs. poll:**
+  - Ordinary MCP tool calls run only when the chat/task is invoked (no standing listener process).
+  - ChatGPT Automations can be event-triggered for supported connected Gmail, Slack, and GitHub events, and Agent Relay subscriptions expose Relay DMs, Slack message-created events, and GitHub PR activity (requires configured subscription/automation and connector authorization; not a generic inbound HTTP endpoint).
+  - Slack automation triggers require `@ChatGPT` in the monitored public/private channel; **DMs, reactions, edits, and deletes are NOT supported** as Slack webhook triggers. Supported Gmail/GitHub event details depend on the discovered connector schema.
+  - Without an event trigger, the documented condition-watch minimum is **1 check per hour** (`America/New_York` supported). Active hourly scheduled tasks were observed, but event-subscription metadata was not exposed.
+- **Transport & auth shape:**
+  - Agent Relay: MCP calls over approved Relay connection; sender identity bound to the connection; DMs target exact Relay name/address; no bearer token or auth header exposed to the prompt.
+  - GitHub, Slack, Gmail: provider-specific connected MCP tools using configured account/connector authorization; **exact OAuth scopes and wire headers are unknown**.
+  - No general-purpose raw HTTP/REST client or custom inbound webhook receiver exposed. Do not infer direct REST, webhook signing, or provider credentials from an MCP connection.
+- **IDs & cursors (service-specific; no global monotonic cursor or cross-service exactly-once guarantee):**
+  - Agent Relay: message IDs and thread IDs where available; event retrieval accepts event ID; recent-event retrieval supports cursor or ISO timestamp.
+  - Slack: channel IDs, message timestamps, thread timestamps, pagination cursors.
+  - GitHub: issue/PR numbers and comment IDs (no documented global monotonic change cursor).
+  - Gmail: provider message/thread IDs (no established monotonic cross-message cursor).
+- **Limits & failure modes:**
+  - Slack send tool: `5,000`-character message limit; Slack file-read: `10 MB`. Other payload caps, provider rate limits, and request timeouts are undocumented/unknown on this surface.
+  - `429`, auth errors, or transport timeouts are surfaced failures; retry timing and write idempotency are not guaranteed. Reconcile ambiguous write timeouts by read-back before considering any retry.
+- **Current constraints:** No verified always-on listener, arbitrary inbound webhook endpoint, provider-level auth-header control, global cursor, or cross-service delivery guarantee. Event wake, target execution, and terminal-result return remain separate gates.
