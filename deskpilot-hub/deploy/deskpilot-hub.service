@@ -1,0 +1,17 @@
+[Unit]
+Description=DeskPilot Remote MCP Hub
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/ldw/deskpilot-hub
+Environment=DESKPILOT_HUB_CONFIG_DIR=%h/ldw/deskpilot-hub/config
+ExecStart=%h/ldw/deskpilot-hub/.venv/bin/deskpilot-hub serve --config-dir %h/ldw/deskpilot-hub/config --host 127.0.0.1 --port 8787
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=default.target
