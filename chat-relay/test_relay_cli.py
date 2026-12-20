@@ -25,8 +25,10 @@ class RelayCliTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         poll_data = json.loads(out)
         self.assertEqual(poll_data["default_mode"], "poll_only")
-        self.assertIn("muse", poll_data["excluded"])
-        self.assertIn("vesper", poll_data["excluded"])
+        self.assertEqual(poll_data["excluded"], [])
+        for lifted in ("muse", "vesper", "codex"):
+            self.assertEqual(poll_data["bindings"][lifted]["adapter_mode"], "poll_only")
+            self.assertEqual(poll_data["bindings"][lifted]["wake_authority"], "NONE")
 
         rc, out = _run_cli(
             [

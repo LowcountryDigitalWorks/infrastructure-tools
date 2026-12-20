@@ -27,11 +27,11 @@ class PilotCheckTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         data = json.loads(buf.getvalue())
         self.assertTrue(data["ok"])
-        self.assertEqual(len(data["surfaces_checked"]), 5)
+        self.assertEqual(len(data["surfaces_checked"]), 8)
 
     def test_unknown_surface_raises(self) -> None:
         with self.assertRaises(RelayError) as ctx:
-            pilot_check.run_pilot_check("muse")
+            pilot_check.run_pilot_check("unregistered-bot")
         self.assertEqual(ctx.exception.code, "UNKNOWN_SURFACE")
 
 

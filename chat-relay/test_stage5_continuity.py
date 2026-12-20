@@ -147,21 +147,26 @@ class Stage5ContinuityTests(unittest.TestCase):
             self._coord.record_terminal_result("task-ok", "officepc", "res-sha256-002")
         self.assertEqual(ctx_dup.exception.code, "HANDOFF_ALREADY_TERMINAL")
 
-    def test_muse_and_vesper_excluded_from_handoff(self) -> None:
-        self._coord.open_task("task-excl", "cand-1", "scope-1", "gemini")
-        self._coord.mark_primary_blocked("task-excl", "capacity")
+    def test_unregistered_rejected_and_muse_admitted_handoff(self) -> None:
+        self._coord.open_task("task-unk", "cand-1", "scope-1", "gemini")
+        self._coord.mark_primary_blocked("task-unk", "capacity")
         self._coord.verify_predecessor_released(
-            "task-excl", "NEVER_STARTED", no_resume_confirmed=True
+            "task-unk", "NEVER_STARTED", no_resume_confirmed=True
         )
-        for excluded in ("muse", "vesper"):
-            with self.assertRaises(RelayError) as ctx:
-                self._coord.admit_handoff(
-                    "task-excl",
-                    excluded,
-                    candidate_id="cand-1",
-                    scope_digest="scope-1",
-                )
-            self.assertEqual(ctx.exception.code, "PRINCIPAL_EXCLUDED")
+        with self.assertRaises(RelayError):
+            self._coord.admit_handoff(
+                "task-unk",
+                "unregistered-bot",
+                candidate_id="cand-1",
+                scope_digest="scope-1",
+            )
+        handed = self._coord.admit_handoff(
+            "task-unk",
+            "muse",
+            candidate_id="cand-1",
+            scope_digest="scope-1",
+        )
+        self.assertEqual(handed["active_writer"], "muse")
 
     def test_hmac_snapshot_seal_and_tamper_refusal(self) -> None:
         self._coord.open_task("task-seal", "cand-1", "scope-1", "gemini")

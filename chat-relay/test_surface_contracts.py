@@ -20,7 +20,7 @@ class SurfaceContractsTests(unittest.TestCase):
 
     def test_unknown_surface_rejected(self) -> None:
         with self.assertRaises(RelayError) as ctx:
-            run_surface_dry_run_contract("muse")
+            run_surface_dry_run_contract("unregistered-bot")
         self.assertEqual(ctx.exception.code, "UNKNOWN_SURFACE")
 
 
