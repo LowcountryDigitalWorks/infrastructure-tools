@@ -84,6 +84,7 @@ def run_stage5_pilot_smoke() -> dict[str, Any]:
     return {"ok": all(checks.values()), "checks": checks}
 
 
+
 def run_signal_and_frontdoor_smoke() -> dict[str, Any]:
     checks: dict[str, bool] = {}
 
@@ -122,8 +123,9 @@ def run_signal_and_frontdoor_smoke() -> dict[str, Any]:
     return {"ok": all(checks.values()), "checks": checks}
 
 
+
 def run_hardening_smoke() -> dict[str, Any]:
-    """Synthetic offline smoke check for Release P/Q/R hardening primitives."""
+    """Synthetic offline smoke check for Release P/Q hardening primitives."""
     import base64
     import tempfile
     from pathlib import Path
@@ -256,7 +258,6 @@ def run_hardening_smoke() -> dict[str, Any]:
 
     return {"ok": all(checks.values()), "checks": checks}
 
-
 def run_pilot_check(surface: str = "pilot") -> dict[str, Any]:
     if surface == "pilot":
         targets = list(PILOT_SURFACES)
@@ -287,21 +288,28 @@ def run_pilot_check(surface: str = "pilot") -> dict[str, Any]:
 
 
 def _format_human(report: dict[str, Any]) -> str:
-    lines = [
-        f"LDW Relay Pilot Check: {'PASS' if report['ok'] else 'FAIL'} (synthetic, zero network)",
+    tag = "[OK]" if report["ok"] else "[ERR]"
+    rows: list[tuple[str, str]] = [
+        ("Status", f"{tag} {'PASS' if report['ok'] else 'FAIL'} (synthetic, zero network)"),
     ]
     for pid, res in sorted(report["surface_results"].items()):
         passed = sum(1 for v in res["checks"].values() if v)
         total = len(res["checks"])
-        lines.append(f"  Surface {pid} ({res['channel_ref']}): {passed}/{total} checks PASS")
-    s4 = report["stage4_smoke"]
-    s5 = report["stage5_smoke"]
-    lines.append(f"  Stage 4 smoke: {'PASS' if s4['ok'] else 'FAIL'} ({sum(s4['checks'].values())}/{len(s4['checks'])})")
-    lines.append(f"  Stage 5 smoke: {'PASS' if s5['ok'] else 'FAIL'} ({sum(s5['checks'].values())}/{len(s5['checks'])})")
-    sf = report["signal_frontdoor_smoke"]
-    lines.append(f"  Signal + FrontDoor smoke: {'PASS' if sf['ok'] else 'FAIL'} ({sum(sf['checks'].values())}/{len(sf['checks'])})")
-    hd = report["hardening_smoke"]
-    lines.append(f"  Hardening smoke: {'PASS' if hd['ok'] else 'FAIL'} ({sum(hd['checks'].values())}/{len(hd['checks'])})")
+        st = "[OK]" if res["all_passed"] else "[ERR]"
+        rows.append((f"Surface {pid}", f"{st} {passed}/{total} ({res['channel_ref']})"))
+    for label, key in (
+        ("Stage 4 Smoke", "stage4_smoke"),
+        ("Stage 5 Smoke", "stage5_smoke"),
+        ("Signal + FrontDoor", "signal_frontdoor_smoke"),
+        ("Hardening Smoke", "hardening_smoke"),
+    ):
+        sec = report[key]
+        st = "[OK]" if sec["ok"] else "[ERR]"
+        rows.append((label, f"{st} {sum(sec['checks'].values())}/{len(sec['checks'])}"))
+    width = max(len(k) for k, _ in rows)
+    lines = ["LDW Relay Pilot Check", *[f"  {k:<{width}} : {v}" for k, v in rows]]
+    if not report["ok"]:
+        lines.append("  Hint: Re-run with --format json for full check-level details.")
     return "\n".join(lines)
 
 
@@ -309,20 +317,34 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="pilot_check",
         description="Synthetic dry-run Stage 3/4/5 pilot verifier (no network, no secrets).",
+        epilog=(
+            "Exit codes: 0=all checks passed, 1=one or more checks failed, 2=usage error.\n"
+            "Examples:\n"
+            "  python3 pilot_check.py --surface all\n"
+            "  python3 pilot_check.py --format json --surface gm-dot"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument(
         "--surface",
         default="pilot",
         help="Target surface: pilot (gm-dot + gemini), all, or a single principal_id.",
     )
-    parser.add_argument("--json", action="store_true", help="Emit JSON output.")
+    parser.add_argument(
+        "--format",
+        choices=("table", "json"),
+        default="table",
+        help="Output format (default: table).",
+    )
+    parser.add_argument("--json", action="store_true", help="Emit JSON output (alias for --format json).")
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     report = run_pilot_check(args.surface)
-    if args.json:
+    use_json = bool(args.json) or args.format == "json"
+    if use_json:
         print(json.dumps(report, sort_keys=True, ensure_ascii=True))
     else:
         print(_format_human(report))
