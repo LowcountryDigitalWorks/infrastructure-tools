@@ -214,5 +214,86 @@ class WebInboxV0Tests(unittest.TestCase):
         self.assertIn("/api/health", status_page)
 
 
+    def test_reflow_css_error_html_and_missing_room_404(self) -> None:
+        import web_inbox_v0
+        from contextlib import redirect_stderr
+        from io import StringIO
+
+        err_page = web_inbox_v0.render_error_html(
+            code="NOT_FOUND",
+            message="Room '<missing>' not found.",
+            role="gemini",
+        )
+        self.assertIn("role='alert'", err_page)
+        self.assertIn("&lt;missing&gt;", err_page)
+        self.assertIn("overflow-wrap:anywhere", err_page)
+        self.assertIn("font-variant-numeric:tabular-nums", err_page)
+        self.assertIn("Return to Inbox", err_page)
+
+        # CLI exits 2 cleanly on non-loopback host
+        stderr_buf = StringIO()
+        with redirect_stderr(stderr_buf):
+            code = web_inbox_v0.main(["--host", "0.0.0.0", "--journal-dir", "/tmp/unused"])
+        self.assertEqual(code, 2)
+        self.assertIn("NON_LOCAL_BIND_REFUSED", stderr_buf.getvalue())
+
+        # Live server returns clean 404 HTML with CSP for nonexistent room_id
+        with tempfile.TemporaryDirectory() as tmp:
+            jdir = Path(tmp) / "journal"
+            jdir.mkdir(mode=0o700)
+            messenger = Stage2Messenger(
+                b"synthetic-web-inbox-secret-000002",
+                jdir,
+                opt_in=STAGE2_OPT_IN,
+                allowed_roles=("codex", "gemini"),
+            )
+            try:
+                server = create_loopback_server(messenger, host="127.0.0.1", port=0)
+                port = server.server_address[1]
+                thread = threading.Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                try:
+                    token = messenger.token_for_role("gemini")
+                    req = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/?role=gemini&room_id=does-not-exist",
+                        headers={"Authorization": f"Bearer {token}"},
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as err:
+                        urllib.request.urlopen(req, timeout=5)
+                    self.assertEqual(err.exception.code, 404)
+                    self.assertIn("default-src 'none'", err.exception.headers.get("Content-Security-Policy", ""))
+                    body = err.exception.read().decode("utf-8")
+                    self.assertIn("role='alert'", body)
+                    self.assertIn("Return to Inbox", body)
+                    err.exception.close()
+                finally:
+                    server.shutdown()
+                    server.server_close()
+                    thread.join(timeout=5)
+            finally:
+                messenger.close()
+
+        status_page = web_inbox_v0.render_status_html(
+            {
+                "ok": True,
+                "status": "READY_READ_ONLY",
+                "correlation_id": "abc123",
+                "generated_at": 1700000000,
+                "wake_authority": "NONE",
+                "standing_listener_started": False,
+                "doctor": {
+                    "loaded_modules": 27,
+                    "total_modules": 27,
+                    "registry_bindings": 8,
+                    "poll_only_ok": True,
+                    "wake_none_ok": True,
+                    "warnings": [],
+                },
+                "config": {"ok": True},
+            }
+        )
+        self.assertIn("/api/rooms?role=", status_page)
+
+
 if __name__ == "__main__":
     unittest.main()

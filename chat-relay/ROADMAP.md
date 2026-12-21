@@ -1,6 +1,6 @@
 # LDW Chat Relay — Roadmap (`#207`)
 
-**Status:** Internal development — Stages 1–5 + Releases A–Z + BEATS read-only checks (`#307`–`#390`). No standing listener; not production-approved.  
+**Status:** Internal development — Stages 1–5 + Releases A–AA + BEATS read-only checks (`#307`–`#390` + Release AA). No standing listener; not production-approved.  
 **Last updated:** 2026-12-20  
 **Quickstart for Eddie:** [`OWNER_STEPS.md`](OWNER_STEPS.md) (numbered copy-paste checklist, zero secrets).  
 **Governance:** `$0` incremental spend · zero external dependencies · synthetic/public data only · zero secrets · `systemd --user` template disabled · CF Worker signal package ready-to-deploy (NOT deployed live) · `BO#458` admission hold active (`muse`/`vesper` 5-min `poll_only`, `wake_authority="NONE"`).
@@ -47,7 +47,8 @@ Detailed logs of earlier releases (A–T) live in GitBook (`TJYWvAvxCyquoBTc5kVY
 | `#387` | Release Y: Hybrid `ldw-beats-01` + CF Worker signal package (NOT deployed), contract tests | `b5179360` | `success` (`50716289729`, 4/4 green) |
 | `#388` | Release Z: `cf_signal_client.py` (stdlib, zero-retry HOLD), `OWNER_STEPS.md`, doctor `27/27` | `1c36a980` | `50717321960` `queued` at `21:57 ET` (3/4 green) |
 | `#389` | CI: Add read-only `relay_doctor`, `health_report`, `pilot_check` to `ldw-beats-01` proof workflow | `d0647c9e` | automatic post-merge |
-| `#390` | Docs: Update `OWNER_STEPS.md` Step 4 + `ROADMAP.md` (O–Y terminal `success`, Z 3/4) | *in PR* | automatic post-merge |
+| `#390` | Docs: Update `OWNER_STEPS.md` Step 4 + `ROADMAP.md` (O–Y terminal `success`, Z 3/4) | `5c8880e8` | automatic post-merge |
+| AA | Release AA: uniform `--format table\|json` in `bench_hot_paths.py` (8/8 CLIs done), WCAG 2.2 SC 1.4.10 reflow & 404 HTML error view in `web_inbox_v0.py`, `/status` API rooms hint | *in PR* | automatic post-merge |
 
 ## Confirmed `ldw-beats-01` Exact-Merge Proofs (O–Y All Terminal `success`)
 
@@ -74,4 +75,4 @@ See [`OWNER_STEPS.md`](OWNER_STEPS.md) for copy-paste steps on all 5 gates:
 2. Optional Muse-Vesper `>=5s` ETag hook pointing at `/signal/<room>`.
 3. Grokbot webhook variant confirmation (`whsec_` vs. Bearer).
 4. Optional manual local health check / `UnifiedRelayStore` restore drill (read-only checks now automatic on `ldw-beats-01` via `#389`).
-5. Author-excluded review disposition for Releases Q–Z (`#379`–`#388`) + `#389`/`#390`.
+5. Author-excluded review disposition for Releases Q–AA (`#379`–`#388`, `#389`/`#390`, Release AA).

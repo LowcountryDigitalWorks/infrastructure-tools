@@ -131,14 +131,17 @@ def run_benchmarks(*, iterations: int = 25) -> dict[str, Any]:
     }
 
 
-def _format_human(report: dict[str, Any]) -> str:
+def _format_table(report: dict[str, Any]) -> str:
+    """Render a NO_COLOR-safe aligned ASCII table for hot-path benchmarks."""
     lines = [
-        f"LDW Relay Hot-Path Benchmark (iterations={report['iterations']}, isolated temp dir)",
+        f"[OK] LDW Relay Hot-Path Benchmark (iterations={report['iterations']}, isolated temp dir)",
+        f"{'BENCHMARK':<24} {'P50 (ms)':>10} {'P95 (ms)':>10} {'MAX (ms)':>10} {'OPS/S':>10}",
+        f"{'-' * 24} {'-' * 10} {'-' * 10} {'-' * 10} {'-' * 10}",
     ]
     for name, stats in report["benchmarks"].items():
         lines.append(
-            f"  {name}: p50={stats['p50_ms']}ms p95={stats['p95_ms']}ms "
-            f"max={stats['max_ms']}ms ({stats['ops_per_s']} ops/s)"
+            f"{name:<24} {stats['p50_ms']:>10.3f} {stats['p95_ms']:>10.3f} "
+            f"{stats['max_ms']:>10.3f} {stats['ops_per_s']:>10.1f}"
         )
     return "\n".join(lines)
 
@@ -147,19 +150,34 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="bench_hot_paths",
         description="Zero-dependency latency sanity benchmark for LDW Chat Relay.",
+        epilog="Exit codes: 0=OK, 1=benchmark error, 2=usage/config error.",
     )
     parser.add_argument("--iterations", type=int, default=25, help="Iterations per benchmark (5..500).")
-    parser.add_argument("--json", action="store_true", help="Emit JSON output.")
+    parser.add_argument(
+        "--format",
+        choices=("table", "json"),
+        default="table",
+        help="Output format (default: table).",
+    )
+    parser.add_argument("--json", action="store_true", help="Alias for --format json.")
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    report = run_benchmarks(iterations=args.iterations)
-    if args.json:
+    fmt = "json" if args.json else args.format
+    try:
+        report = run_benchmarks(iterations=args.iterations)
+    except ValueError as exc:
+        if fmt == "json":
+            print(json.dumps({"ok": False, "error": str(exc)}, sort_keys=True, ensure_ascii=True))
+        else:
+            print(f"[ERR] {exc}", file=sys.stderr)
+        return 2
+    if fmt == "json":
         print(json.dumps(report, sort_keys=True, ensure_ascii=True))
     else:
-        print(_format_human(report))
+        print(_format_table(report))
     return 0
 
 
