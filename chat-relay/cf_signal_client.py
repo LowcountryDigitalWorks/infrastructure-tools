@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import ipaddress
 import json
+import math
 import os
 import sys
 import urllib.error
@@ -130,7 +131,13 @@ class CfSignalClient:
         urlopen: Callable[..., Any] | None = None,
     ) -> None:
         self.base_url = validate_worker_base_url(base_url)
-        if timeout_s <= 0 or timeout_s > MAX_TIMEOUT_S:
+        if (
+            isinstance(timeout_s, bool)
+            or not isinstance(timeout_s, (int, float))
+            or not math.isfinite(timeout_s)
+            or timeout_s <= 0
+            or timeout_s > MAX_TIMEOUT_S
+        ):
             raise RelayError(400, "INVALID_TIMEOUT")
         self._write_token = write_token.strip() if isinstance(write_token, str) and write_token.strip() else None
         self.timeout_s = float(timeout_s)

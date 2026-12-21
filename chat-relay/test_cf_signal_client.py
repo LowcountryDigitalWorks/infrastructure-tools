@@ -195,6 +195,16 @@ class CfSignalClientTests(unittest.TestCase):
         parsed = json.loads(buf.getvalue())
         self.assertEqual(parsed["error_code"], "HTTPS_REQUIRED")
 
+    def test_invalid_timeout_values_rejected(self) -> None:
+        for bad in (float("nan"), float("inf"), float("-inf"), 0, -1.0, 31.0, True):
+            with self.subTest(timeout_s=bad):
+                with self.assertRaises(RelayError) as ctx:
+                    cf_signal_client.CfSignalClient(
+                        "https://relay.example.workers.dev",
+                        timeout_s=bad,
+                    )
+                self.assertEqual(ctx.exception.code, "INVALID_TIMEOUT")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -146,7 +146,7 @@ def _page_shell(
     q_role = f"?role={quote(role, safe='')}" if role else ""
     nav_items = [
         ("inbox", f"/{q_role}", "Inbox"),
-        ("status", "/status", "Health Status"),
+        ("status", f"/status{q_role}", "Health Status"),
         ("api_health", "/api/health", "JSON Health"),
     ]
     nav_html = "".join(
@@ -273,8 +273,10 @@ def render_inbox_html(
     )
 
 
-def render_status_html(report: dict[str, Any]) -> str:
+def render_status_html(report: dict[str, Any], *, role: str | None = None) -> str:
     """Render a read-only, secret-redacted HTML operator status page."""
+    safe_role = role if isinstance(role, str) and _SAFE_ID_RE.match(role) else None
+    inbox_href = f"/?role={quote(safe_role, safe='')}" if safe_role else "/"
     ok = bool(report.get("ok"))
     status_label = html.escape(str(report.get("status", "UNKNOWN")), quote=True)
     badge_cls = "badge badge-ok" if ok else "badge badge-warn"
@@ -325,7 +327,7 @@ def render_status_html(report: dict[str, Any]) -> str:
         f"<tbody>{tr_html}</tbody></table></div></section>"
         f"{warn_html}"
         "<p class='meta quick-links'>"
-        "Quick links: <a href='/'>Back to Inbox</a> &middot; "
+        f"Quick links: <a href='{inbox_href}'>Back to Inbox</a> &middot; "
         "<a href='/api/health'>JSON Health</a> &middot; "
         "<code>GET /api/rooms?role=&lt;role&gt;</code> (Bearer auth)"
         "</p>"
@@ -335,6 +337,7 @@ def render_status_html(report: dict[str, Any]) -> str:
         heading="LDW Relay Operator Status (Read-Only)",
         body_html=body,
         active_nav="status",
+        role=safe_role,
     )
 
 
@@ -500,12 +503,22 @@ def make_inbox_handler(messenger: Stage2Messenger, *, config: Any | None = None)
                 self._send_json(
                     200,
                     {"ok": True, "mode": "poll_only", "wake_authority": "NONE"},
+                    conditional=True,
                 )
                 return
 
             if path == "/status":
+                raw_roles = query.get("role")
+                nav_role = (
+                    raw_roles[0].strip()
+                    if raw_roles and len(raw_roles) == 1 and _SAFE_ID_RE.match(raw_roles[0].strip())
+                    else None
+                )
                 report = build_health_report()
-                self._send_html(200 if report["ok"] else 503, render_status_html(report))
+                self._send_html(
+                    200 if report["ok"] else 503,
+                    render_status_html(report, role=nav_role),
+                )
                 return
 
             if path == "/":
