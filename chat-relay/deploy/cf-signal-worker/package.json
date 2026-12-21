@@ -1,0 +1,5 @@
+{
+  "name": "ldw-relay-signal-worker",
+  "private": true,
+  "type": "module"
+}
