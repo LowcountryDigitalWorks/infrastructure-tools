@@ -366,10 +366,51 @@ def extract_tar_safely(
     }
 
 
+def _format_manifest_table(payload: dict[str, Any], *, cmd: str) -> str:
+    ok = bool(payload.get("ok"))
+    tag = "[OK]" if ok else "[ERR]"
+    rows: list[tuple[str, str]] = [
+        ("Status", f"{tag} {'OK' if ok else 'FAIL'}"),
+        ("Command", cmd),
+        ("Correlation ID", str(payload.get("correlation_id", ""))),
+    ]
+    if cmd == "generate":
+        rows.append(("Files", str(payload.get("file_count", 0))))
+        rows.append(("Total Bytes", str(payload.get("total_bytes", 0))))
+        rows.append(("Root SHA-256", str(payload.get("manifest_sha256", ""))))
+    else:
+        rows.append(("Expected", str(payload.get("expected_count", 0))))
+        rows.append(("Actual", str(payload.get("actual_count", 0))))
+        rows.append(("Missing", str(len(payload.get("missing") or []))))
+        rows.append(("Modified", str(len(payload.get("modified") or []))))
+        rows.append(("Unexpected", str(len(payload.get("unexpected") or []))))
+        rows.append(("Symlinks", str(len(payload.get("symlinks") or []))))
+    width = max(len(k) for k, _ in rows)
+    lines = ["LDW Relay Release Manifest", *[f"  {k:<{width}} : {v}" for k, v in rows]]
+    if not ok:
+        lines.append("  Hint: Re-run with --format json for exact drifted entry paths.")
+    return "\n".join(lines)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Deterministic SHA-256 release manifest & safe tar verifier"
+        prog="release_manifest",
+        description="Deterministic SHA-256 release manifest & safe tar verifier",
+        epilog=(
+            "Exit codes: 0=ok, 1=verification drift/error, 2=usage error.\n"
+            "Examples:\n"
+            "  python3 release_manifest.py generate --root chat-relay --out manifest.json\n"
+            "  python3 release_manifest.py --format table verify --root chat-relay --manifest manifest.json"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
+    parser.add_argument(
+        "--format",
+        choices=("json", "table"),
+        default="json",
+        help="Output format (default: json).",
+    )
+    parser.add_argument("--json", action="store_true", help="Alias for --format json.")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_gen = sub.add_parser("generate", help="Generate deterministic SHA-256 manifest JSON")
@@ -382,23 +423,23 @@ def main(argv: list[str] | None = None) -> int:
     p_ver.add_argument("--allow-extra", action="store_true")
 
     args = parser.parse_args(argv)
+    use_json = bool(args.json) or args.format == "json"
     cid = new_correlation_id()
 
     if args.cmd == "generate":
         manifest = generate_manifest(args.root)
         write_manifest_file(args.out, manifest)
-        print(
-            json.dumps(
-                {
-                    "ok": True,
-                    "correlation_id": cid,
-                    "file_count": manifest["file_count"],
-                    "total_bytes": manifest["total_bytes"],
-                    "manifest_sha256": manifest["manifest_sha256"],
-                },
-                sort_keys=True,
-            )
-        )
+        payload = {
+            "ok": True,
+            "correlation_id": cid,
+            "file_count": manifest["file_count"],
+            "total_bytes": manifest["total_bytes"],
+            "manifest_sha256": manifest["manifest_sha256"],
+        }
+        if use_json:
+            print(json.dumps(payload, sort_keys=True))
+        else:
+            print(_format_manifest_table(payload, cmd="generate"))
         return 0
 
     manifest = load_manifest_file(args.manifest)
@@ -406,7 +447,10 @@ def main(argv: list[str] | None = None) -> int:
         args.root, manifest, strict_extra=not args.allow_extra
     )
     report["correlation_id"] = cid
-    print(json.dumps(report, sort_keys=True))
+    if use_json:
+        print(json.dumps(report, sort_keys=True))
+    else:
+        print(_format_manifest_table(report, cmd="verify"))
     return 0 if report["ok"] else 1
 
 

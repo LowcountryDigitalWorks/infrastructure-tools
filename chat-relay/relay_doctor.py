@@ -4,7 +4,7 @@ Checks runtime health without mutating state, printing secrets, or starting
 any standing listener:
 - Python & SQLite runtime versions and hardening PRAGMA support.
 - POSIX `O_NOFOLLOW` / `open_safe_dir` availability.
-- Import integrity of all core `chat-relay` stdlib modules (`26/26`).
+- Import integrity of all core `chat-relay` stdlib modules (`23/23`).
 - Strict `LDW_RELAY_*` config validation (`relay_config.load_relay_config()`).
 - Stage 3 registry guardrails (all admitted participants `poll_only` /
   `wake_authority == "NONE"`, including lifted `muse`/`vesper` and `codex`).
@@ -296,30 +296,48 @@ def _format_human(report: dict[str, Any]) -> str:
     imp = report["imports"]
     cfg = report["config"]
     reg = report["registry"]
-    lines = [
-        f"LDW Relay Doctor: {'OK' if report['ok'] else 'FAIL'} (read-only, no listener started, corr={report['correlation_id']})",
-        f"  Runtime: Python {rt['python_version']} | SQLite {rt['sqlite_version']} | POSIX O_NOFOLLOW={rt['posix_nofollow_supported']}",
-        f"  Imports: {imp['loaded_count']}/{imp['total_count']} core modules loaded",
-        f"  Config: ok={cfg['ok']}" + (f" ({cfg['error']})" if cfg["error"] else ""),
-        f"  Registry: {reg['participant_count']} bindings | poll_only_ok={not reg['non_poll_only']} | wake_none_ok={not reg['wake_enabled']}",
+    tag = "[OK]" if report["ok"] else "[ERR]"
+    rows: list[tuple[str, str]] = [
+        ("Status", f"{tag} {'OK' if report['ok'] else 'FAIL'} (read-only, no listener started)"),
+        ("Correlation ID", str(report["correlation_id"])),
+        (
+            "Runtime",
+            f"Python {rt['python_version']} | SQLite {rt['sqlite_version']} | O_NOFOLLOW={rt['posix_nofollow_supported']}",
+        ),
+        ("Imports", f"{imp['loaded_count']}/{imp['total_count']} core modules loaded"),
+        ("Config", "OK" if cfg["ok"] else f"ERROR: {cfg['error']}"),
+        (
+            "Registry",
+            f"{reg['participant_count']} bindings | poll_only_ok={not reg['non_poll_only']} | wake_none_ok={not reg['wake_enabled']}",
+        ),
     ]
     if report["store_dir"] is not None:
         sd = report["store_dir"]
-        lines.append(
-            f"  Store dir: exists={sd['exists']} mode={sd['mode_octal']} "
-            f"sqlite_files={len(sd['sqlite_files'])} locks={len(sd['lock_files'])} "
-            f"signal_mode={sd['signal_mode_octal']} symlinks={len(sd['symlinks'])}"
+        rows.append(
+            (
+                "Store Dir",
+                f"exists={sd['exists']} mode={sd['mode_octal']} "
+                f"sqlite_files={len(sd['sqlite_files'])} locks={len(sd['lock_files'])} "
+                f"signal_mode={sd['signal_mode_octal']} symlinks={len(sd['symlinks'])}",
+            )
         )
     if report.get("manifest") is not None:
         mf = report["manifest"]
-        lines.append(
-            f"  Manifest: ok={mf['ok']} path={mf['path']}"
-            + (f" ({mf['error']})" if mf.get("error") else "")
+        rows.append(
+            (
+                "Manifest",
+                f"ok={mf['ok']} path={mf['path']}"
+                + (f" ({mf['error']})" if mf.get("error") else ""),
+            )
         )
+    width = max(len(k) for k, _ in rows)
+    lines = ["LDW Relay Doctor", *[f"  {k:<{width}} : {v}" for k, v in rows]]
     for w in report["warnings"]:
-        lines.append(f"  WARN: {w}")
+        lines.append(f"  [WARN] {w}")
     for mod, err in sorted(imp["failures"].items()):
-        lines.append(f"  FAIL import {mod}: {err}")
+        lines.append(f"  [ERR] import {mod}: {err}")
+    if not report["ok"] or report["warnings"]:
+        lines.append("  Hint: Re-run with --format json for full redacted diagnostics.")
     return "\n".join(lines)
 
 
@@ -327,11 +345,24 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="relay_doctor",
         description="Read-only diagnostics for LDW Chat Relay (no secrets, no listener).",
+        epilog=(
+            "Exit codes: 0=healthy, 1=degraded (or warnings with --strict), 2=usage error.\n"
+            "Examples:\n"
+            "  python3 relay_doctor.py --strict\n"
+            "  python3 relay_doctor.py --format json --store-dir ./journal"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("--store-dir", default=None, help="Optional directory to inspect read-only.")
     parser.add_argument("--manifest", default=None, help="Optional release manifest JSON to verify read-only.")
     parser.add_argument("--manifest-root", default=None, help="Optional root directory for --manifest verification.")
-    parser.add_argument("--json", action="store_true", help="Emit redacted JSON output.")
+    parser.add_argument(
+        "--format",
+        choices=("table", "json"),
+        default="table",
+        help="Output format (default: table).",
+    )
+    parser.add_argument("--json", action="store_true", help="Emit redacted JSON output (alias for --format json).")
     parser.add_argument("--strict", action="store_true", help="Exit non-zero if any warnings exist.")
     return parser
 
@@ -342,7 +373,8 @@ def main(argv: list[str] | None = None) -> int:
     mpath = Path(args.manifest) if args.manifest else None
     mroot = Path(args.manifest_root) if args.manifest_root else None
     report = run_doctor(store_dir=sdir, manifest_path=mpath, manifest_root=mroot)
-    if args.json:
+    use_json = bool(args.json) or args.format == "json"
+    if use_json:
         safe_report = redact_sensitive(report)
         print(json.dumps(safe_report, sort_keys=True, ensure_ascii=True))
     else:

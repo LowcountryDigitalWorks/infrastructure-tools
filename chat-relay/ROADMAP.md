@@ -1,6 +1,6 @@
 # LDW Chat Relay — Roadmap (`#207`)
 
-**Status:** Internal development — Stages 1–5 + Releases A–W (`#307`–`#385`). No standing listener; not production-approved.  
+**Status:** Internal development — Stages 1–5 + Releases A–X (`#307`–`#386`). No standing listener; not production-approved.  
 **Last updated:** 2026-12-20  
 **Governance:** `$0` incremental spend · zero external dependencies · synthetic/public data only · zero secrets · `systemd --user` template disabled · Cloudflare signal blueprint static only (not deployed) · `BO#458` admission hold active (`muse`/`vesper` 5-min `poll_only`, `wake_authority="NONE"`).
 
@@ -41,7 +41,8 @@ For detailed narrative logs of earlier releases (A–T), see GitBook (`TJYWvAvxC
 | `#382` | Release T: `release_manifest.py` (PEP 706), OS subprocess soak, runbook | `845680ff` | `success` (`50687262045`) |
 | `#383` | Release U: `webhook_dedupe.py`, fault matrix, doctor `23/23` + `--manifest`, CF blueprint (NOT deployed) | `eafde9b6` | `success` (`50693485140`) |
 | `#384` | Release V: `webhook_pipeline.py`, `bench_hot_paths.py`, `health_report.py`, doctor `26/26`, concise roadmap | `5fb5d99c` | `success` (`50701713015`) |
-| `#385` | Release W: WCAG 2.2 zero-JS web inbox UX + `/status`, CLI `--format table\|json` & exit-code help | *in PR* | automatic post-merge |
+| `#385` | Release W: WCAG 2.2 zero-JS web inbox UX + `/status`, CLI `--format table\|json` & exit-code help | `51ec47f5` | pending / not yet posted on `#207` |
+| `#386` | Release X: Uniform `--format json\|table` across 4 more CLIs + web inbox print CSS & `/status` quick-links | *in PR* | automatic post-merge |
 
 ## Confirmed `ldw-beats-01` Exact-Merge Proofs (O–V All Terminal `success`)
 
@@ -62,9 +63,15 @@ All eight exact-merge runs (plus Secret Scan, JS CodeQL, and C# CodeQL) reached 
 - **Loopback web inbox (`web_inbox_v0.py` + `test_web_inbox_v0.py`):** Zero-JS, strict CSP (`default-src 'none'`), loopback-only (still disabled by default). Added skip link (`#main` `tabindex='-1'`), `<header>`/`<nav>`/`<main>`/`<footer>`, clickable room links, total-unread summary badge, copy-friendly `.id-chip` (`user-select: all`), UTC timestamp formatting (`format_utc_timestamp()`), styled unauthenticated landing page, and read-only HTML `/status` view backed by `health_report.build_health_report()`.
 - **CLI ergonomics (`relay_cli.py`, `health_report.py`, `test_health_report.py`):** Added `--format json|table` (default `json` in `relay_cli.py` for script compatibility; default `table` in `health_report.py` with `--json` alias preserved), `NO_COLOR`-safe `[OK]`/`[WARN]`/`[ERR]` tags, aligned registry/config tables, exit-code epilogs, and degraded diagnostic hints.
 
+## Release X Summary (CLI Consistency & Web Inbox Polish)
+
+- **CLI consistency (`unified_store_cli.py`, `pilot_check.py`, `relay_doctor.py`, `release_manifest.py`):** Added uniform `--format json|table` (keeping existing defaults and `--json` aliases 100% backward compatible: `json` default for `unified_store_cli.py` and `release_manifest.py`; `table` default for `pilot_check.py` and `relay_doctor.py`), `NO_COLOR`-safe `[OK]`/`[WARN]`/`[ERR]` tags, aligned key/value summary tables, exit-code epilogs (`0`/`1`/`2`), and actionable degraded diagnostic hints.
+- **Loopback web inbox polish (`web_inbox_v0.py`):** Added `@media print` CSS (hides skip-link/nav/quick-links, clean black-on-white cards/tables), `/status` quick-links back to Inbox (`/`) and JSON Health (`/api/health`), and clearer empty-state room messaging. Strict CSP (`default-src 'none'`), zero JS, loopback-only, still disabled by default.
+- **Verification:** 332/332 local tests OK under `-W error::ResourceWarning`; `relay_doctor.py --format table --strict` (`26/26` core modules, `8` bindings) and `pilot_check.py --format table` (`9/9` surfaces + all smoke checks) PASS.
+
 ## Open Owner Gates
 
-1. **Author-excluded review disposition** for Releases Q–W (`#379`–`#385`) prior to any production-acceptance claim.
+1. **Author-excluded review disposition** for Releases Q–X (`#379`–`#386`) prior to any production-acceptance claim.
 2. **Grokbot webhook variant confirmation** (`whsec_` HMAC-SHA256 vs. Cursor-hosted `Authorization: Bearer`) — both verifiers + dedupe pipeline ready offline.
 3. **Optional loopback inbox smoke test** (`chat-relay/deploy/README.md`; disabled by default, `127.0.0.1` only).
 4. **Unified SQLite store decision** (keep separate DBs vs. opt into `LDW_UNIFIED_STORE_OPT_IN_V1` after read-only parity verification).

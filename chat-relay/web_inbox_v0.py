@@ -97,6 +97,9 @@ _BASE_CSS = (
     "footer{margin-top:28px;padding-top:12px;border-top:1px solid var(--line);"
     "font-size:12px;color:var(--muted)}"
     ".sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap}"
+    "@media print{body{max-width:none;padding:0;background:#fff;color:#000}"
+    ".skip-link,nav,.quick-links{display:none!important}"
+    ".card,.room,.table-wrap{break-inside:avoid;border-color:#999}}"
 )
 
 
@@ -204,7 +207,11 @@ def render_inbox_html(
             f"{html.escape(kind, quote=True)}</span></div>"
             f"<span class='{unread_cls}' aria-label='{unread} unread messages'>unread: {unread}</span></li>"
         )
-    rooms_html = "\n".join(room_items) if room_items else "<li class='room muted'>No rooms available.</li>"
+    rooms_html = (
+        "\n".join(room_items)
+        if room_items
+        else "<li class='room muted'>No rooms available yet for this role. Rooms appear once initialized.</li>"
+    )
 
     rows_html = ""
     if selected_room is not None:
@@ -316,6 +323,10 @@ def render_status_html(report: dict[str, Any]) -> str:
         "<caption class='sr-only'>LDW Relay operator health checks</caption>"
         f"<tbody>{tr_html}</tbody></table></div></section>"
         f"{warn_html}"
+        "<p class='meta quick-links'>"
+        "Quick links: <a href='/'>Back to Inbox</a> &middot; "
+        "<a href='/api/health'>JSON Health</a>"
+        "</p>"
     )
     return _page_shell(
         title="LDW Relay Health Status (v0)",
