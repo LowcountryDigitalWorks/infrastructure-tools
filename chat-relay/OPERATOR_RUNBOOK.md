@@ -1,6 +1,7 @@
 # LDW Chat Relay — Operator Runbook & Pre-Admission Checklist
 
-**Status:** Internal development baseline (**Releases A–Y**, zero external deps, `$0` spend, **no standing listener**).
+**Status:** Internal development baseline (**Releases A–Z**, zero external deps, `$0` spend, **no standing listener**).  
+**Owner action checklist:** See [`OWNER_STEPS.md`](OWNER_STEPS.md) for copy-paste steps requiring your credentials or decisions.
 
 Use this runbook when verifying `chat-relay/` locally, on `ldw-beats-01`, or before admitting a Stage 3 pilot surface.
 
@@ -9,10 +10,10 @@ Use this runbook when verifying `chat-relay/` locally, on `ldw-beats-01`, or bef
 Run from repo root without setting real credentials or enabling any listener:
 
 ```bash
-# 1. Full zero-dependency stdlib unit + soak + multiprocess + Worker contract suite
+# 1. Full zero-dependency stdlib unit + soak + multiprocess + Worker/client suite
 env -u PYTHONPATH python3 -W error::ResourceWarning -m unittest discover -s chat-relay -p 'test_*.py' -q
 
-# 2. Read-only runtime, config, module (26/26), and SQLite quick_check diagnostics
+# 2. Read-only runtime, config, module (27/27), and SQLite quick_check diagnostics
 PYTHONPATH=chat-relay python3 chat-relay/relay_doctor.py --format table --strict
 
 # 3. Synthetic end-to-end pilot & hardening smoke (9/9 surfaces + Stage 4/5 + Hardening)
@@ -38,8 +39,6 @@ PYTHONPATH=chat-relay python3 chat-relay/release_manifest.py verify --root chat-
 PYTHONPATH=chat-relay python3 chat-relay/relay_doctor.py --strict --manifest /tmp/chat-relay-manifest.json --format table
 ```
 
-Use `--allow-extra` only when inspecting a working directory that intentionally holds scratch outputs outside `__pycache__` / `*.pyc` / `*.lock`.
-
 ## 3. SQLite Compaction, Backup & Isolated Restore Drill
 
 Only applicable if opting into `UnifiedRelayStore` (`LDW_UNIFIED_STORE_OPT_IN_V1`):
@@ -50,35 +49,28 @@ PYTHONPATH=chat-relay python3 chat-relay/unified_store_cli.py backup --db /path/
 PYTHONPATH=chat-relay python3 chat-relay/unified_store_cli.py verify-restore --backup /path/to/backup.sqlite --format table
 ```
 
-`verify-restore` restores into an isolated `0700` temp directory, runs read-only `PRAGMA integrity_check;`, checks HMAC seals & sidecars, and confirms the original backup SHA-256 is unchanged.
-
 ## 4. Hybrid Edge Signal Relay (Optional, NOT Deployed)
 
-Recommended `$0` split: keep the durable SQLite store, mailbox, audit bundles, and private state on **`ldw-beats-01`**, and optionally deploy **`chat-relay/deploy/cf-signal-worker/`** strictly as a payload-free monotonic poke relay (`room_id`, `seq`, `changed_at`, `event_type`, `etag` — zero message bodies, zero secrets) so remote hooks (e.g., Muse-Vesper `>=5s` hook) remain reachable without opening inbound ports on `ldw-beats-01`.
+Recommended `$0` split: keep the durable SQLite store, mailbox, audit bundles, and private state on **`ldw-beats-01`**, and optionally deploy **`chat-relay/deploy/cf-signal-worker/`** strictly as a payload-free monotonic poke relay (`room_id`, `seq`, `changed_at`, `event_type`, `etag` — zero message bodies, zero secrets).
 
-Syntax check locally (zero network, no deploy):
-
-```bash
-node --check chat-relay/deploy/cf-signal-worker/worker.js
-```
-
-See `chat-relay/deploy/cf-signal-worker/README.md` for copy-paste `wrangler` deploy commands and free-tier quota math (1 room @ 5s = ~17,280 req/day, ~17% of the 100k/day Worker free tier).
+- **Local syntax check (zero network):** `node --check chat-relay/deploy/cf-signal-worker/worker.js`
+- **Client CLI (once deployed, requires `LDW_SIGNAL_WORKER_URL`):**
+  ```bash
+  PYTHONPATH=chat-relay python3 chat-relay/cf_signal_client.py health --format table
+  PYTHONPATH=chat-relay python3 chat-relay/cf_signal_client.py get pilot-room --format table
+  ```
+- **Owner copy-paste setup:** See [`OWNER_STEPS.md`](OWNER_STEPS.md) and [`deploy/cf-signal-worker/README.md`](deploy/cf-signal-worker/README.md).
 
 ## 5. Pre-Admission Checklist (Owner-Gated)
 
-Before lifting any `poll_only` / `wake_authority="NONE"` guardrail or admitting a live surface:
-
-1. **Author-excluded review:** Record independent approving review on the release PRs (`#379`–`#387`) — CI host proofs on `ldw-beats-01` do not replace approving review.
-2. **Grokbot webhook variant (Eddie decision):** Confirm whether Grokbot sends:
-   - **Standard Webhooks v1** (`whsec_` base64 HMAC-SHA256 + `webhook-id` / `webhook-timestamp` / `webhook-signature`, `+/- 300s` skew), OR
-   - **Cursor-hosted Bearer** (`Authorization: Bearer` verified via SHA-256 constant-time digest compare + `body_sha256` + `dedupe_check`).
-   - Both verifiers are ready offline in `webhook_verify.py` (no port bound, no real secret stored).
-3. **Cloudflare Worker deploy (owner-executed, optional):** `deploy/cf-signal-worker/` is ready-to-deploy source only — NOT deployed live. Never store message bodies, credentials, or dispatch authority in `SIGNAL_KV`.
-4. **Muse-Vesper (`BO#458` hold):** Keep strictly `poll_only` at **5-min** floor (`300s`). Separate `BO#458` admission hold governs any change.
-5. **No standing listener by default:** `LDW_RELAY_STANDING_LISTENER_ENABLED=true` is hard-blocked by `relay_config.py`, and `deploy/ldw-relay-beats01.service.template` stays disabled unless separately approved.
+1. **Author-excluded review:** Record independent approving review on release PRs (`#379`–`#388`).
+2. **Grokbot webhook variant:** Confirm `whsec_` HMAC-SHA256 vs. Cursor-hosted `Authorization: Bearer` (both ready offline in `webhook_verify.py`).
+3. **Cloudflare Worker deploy (optional):** `deploy/cf-signal-worker/` is ready-to-deploy source only — NOT deployed live.
+4. **Muse-Vesper (`BO#458` hold):** Keep strictly `poll_only` at **5-min** floor (`300s`).
+5. **No standing listener by default:** `LDW_RELAY_STANDING_LISTENER_ENABLED=true` is hard-blocked; `deploy/ldw-relay-beats01.service.template` stays disabled.
 
 ## 6. Reconciliation & Rollback Rules
 
-- **Unknown outcome (`HOLD`):** Never blind-resend on timeout, partial commit, or witness mismatch. Reconcile exact `message_id` / `event_id` / `correlation_id` first.
-- **DLQ triage:** Inspect FIFO entries with `DeadLetterQueue.list_items()` and `quarantine_summary()`. `prune_resolved()` refuses to drop `RETRY_WAIT`, `DEAD_LETTERED`, or `REPLAY_APPROVED` entries.
+- **Unknown outcome (`HOLD`):** Never blind-resend on timeout, partial commit, or witness mismatch (`cf_signal_client.py` returns `HOLD_UNKNOWN_TIMEOUT` with zero retries). Reconcile exact `message_id` / `event_id` / `seq` first.
+- **DLQ triage:** Inspect FIFO entries with `DeadLetterQueue.list_items()` and `quarantine_summary()`.
 - **Deferred items:** Rerun & Tailscale ACL remain deferred until separately scheduled.
