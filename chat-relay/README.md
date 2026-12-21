@@ -28,9 +28,9 @@ This delivers a bidirectional, role-authenticated, owner-controlled local messag
 
 From the repository root:
 
-    python3 -m unittest discover -s chat-relay -p 'test_*.py' -v
+    env -u PYTHONPATH python3 -W error::ResourceWarning -m unittest discover -s chat-relay -p 'test_*.py' -q
 
-The test suite covers two-role delivery and provenance-checked replies, role spoofing/unknown-role refusal, changed-UUID conflict, retry after acknowledgement, expiry, size and schema rejection, global and per-sender mailbox capacity, ACK tombstone quota, unrelated sender admission, loopback-only binding, invalid bearer, partial-header connection admission and non-sensitive health.
+The test suite covers two-role delivery and provenance-checked replies, role spoofing/unknown-role refusal, changed-UUID conflict, retry after acknowledgement, expiry, size and schema rejection, global and per-sender mailbox capacity, ACK tombstone quota, unrelated sender admission, loopback-only binding, invalid bearer, partial-header connection admission, non-sensitive health, and Cloudflare Worker signal contract parity.
 
 ## Run the local proof service
 
@@ -56,26 +56,30 @@ Gate D: non-GitHub IR candidates may carry a separately verifiable immutable art
 
 Related authority: infrastructure-tools #207, #43, #52; business-operations #470, #720. Source merge would not authorize deployment, plugin installation, remote message exposure, new privileged authority or spending. Target incremental cash: $0.
 
-## Module & Operator CLI Map (Release V)
+## Module & Operator CLI Map (Release Y)
 
 All modules are Python 3.11+ standard-library only (`$0` incremental spend, zero external dependencies, synthetic/public data only, zero secrets committed, no standing listener started).
 
 - **Core Transport & Rooms:** `relay.py`, `relay_common.py`, `group_relay.py`, `durable_mailbox.py`, `stage2_messenger.py`
 - **Unified Store & Integrity:** `unified_store.py` (opt-in `LDW_UNIFIED_STORE_OPT_IN_V1`, `journal_mode=DELETE`, `synchronous=EXTRA`, composite `(updated_at, record_id)` indexes, `compact_and_verify()`, `backup_to()`, `verify_backup_restore_drill()`, `explain_query_plans()`), `snapshot_witness.py`, `posix_open_safe.py` (`O_NOFOLLOW`, `fsync_directory`, `atomic_write_bytes`, `advisory_file_lock`)
 - **Stage 3/4/5 Coordination:** `stage3_adapters.py`, `stage4_triggers.py` (bounded TTL/LRU persisted digest-only dedupe), `stage5_continuity.py`, `dead_letter.py` (CSPRNG jitter backoff, quarantine summary/prune), `event_signal.py` (payload-free monotonic poke + lock-serialized atomic snapshot)
-- **Adapters & Verifiers (Offline / Source-Only):** `mcp_local.py`, `site_https_adapter.py`, `frontdoor_bearer.py`, `webhook_verify.py` (Standard Webhooks v1 `whsec_` HMAC-SHA256 + Cursor-hosted `Authorization: Bearer` SHA-256 constant-time verifier), `webhook_dedupe.py` (persistent digest-only `ldw-webhook-dedupe-v1` replay store), `message_board_ui_v0.py`, `web_inbox_v0.py` (RFC 9110 `ETag`/`304`), `audit_export.py`, `relay_observability.py` (bounded symlink-safe rotating JSONL sink), `relay_config.py` (fail-closed `LDW_RELAY_*` loader, zero secrets)
+- **Adapters & Verifiers (Offline / Source-Only):** `mcp_local.py`, `site_https_adapter.py`, `frontdoor_bearer.py`, `webhook_verify.py` (Standard Webhooks v1 `whsec_` HMAC-SHA256 + Cursor-hosted `Authorization: Bearer` SHA-256 constant-time verifier), `webhook_dedupe.py` (persistent digest-only `ldw-webhook-dedupe-v1` replay store), `webhook_pipeline.py`, `message_board_ui_v0.py`, `web_inbox_v0.py` (WCAG 2.2 zero-JS UI, print CSS, `/status`, RFC 9110 `ETag`/`304`), `audit_export.py`, `relay_observability.py`, `relay_config.py`, `bench_hot_paths.py`, `health_report.py`
+- **Hybrid Edge Signal Package (Ready-to-Deploy, NOT Deployed):** `deploy/cf-signal-worker/` (`worker.js`, `wrangler.toml.example`, `README.md`) + `test_cf_signal_worker_contract.py` — keeps durable SQLite/state on `ldw-beats-01` while relaying payload-free monotonic pokes at the Cloudflare edge under `$0` free-tier limits.
 
 ### Operator CLIs
 
+All CLIs support uniform `--format json|table` (with backward-compatible defaults and `--json` aliases), `NO_COLOR`-safe `[OK]`/`[WARN]`/`[ERR]` tags, and exit codes `0`/`1`/`2`.
+
 ```bash
 # Diagnostics (26/26 core modules, config check, POSIX safety, SQLite quick_check, Stage 3 guardrails)
-PYTHONPATH=chat-relay python3 chat-relay/relay_doctor.py --strict
+PYTHONPATH=chat-relay python3 chat-relay/relay_doctor.py --format table --strict
 
 # Synthetic end-to-end pilot & hardening smoke (zero network)
-PYTHONPATH=chat-relay python3 chat-relay/pilot_check.py --surface all
+PYTHONPATH=chat-relay python3 chat-relay/pilot_check.py --surface all --format table
 
-# Full test suite with strict ResourceWarning enforcement
-env -u PYTHONPATH python3 -W error::ResourceWarning -m unittest discover -s chat-relay -p 'test_*.py' -q
+# Single redacted health snapshot & hot-path benchmark
+PYTHONPATH=chat-relay python3 chat-relay/health_report.py --format table
+PYTHONPATH=chat-relay python3 chat-relay/bench_hot_paths.py --iterations 25 --json
 
 # Opt-in unified store CLI (status, verify-parity, verify-integrity, compact, backup, verify-restore)
 PYTHONPATH=chat-relay python3 chat-relay/unified_store_cli.py --help
@@ -85,10 +89,6 @@ PYTHONPATH=chat-relay python3 chat-relay/unified_store_cli.py --help
 
 - `BO#458` admission hold remains active (`muse`/`vesper` verified at 5-min `poll_only`, `wake_authority="NONE"`).
 - `deploy/ldw-relay-beats01.service.template` remains disabled by default; do not start a standing listener.
+- `deploy/cf-signal-worker/` is ready-to-deploy source only — NOT deployed live.
 - Grokbot webhook variant (`whsec_` HMAC-SHA256 vs. Cursor-hosted `Authorization: Bearer`) remains flagged for Eddie before live wake admission; both verifiers are ready offline in `webhook_verify.py`.
 - Rerun and Tailscale ACL tightening remain deferred.
-
-### Release V Additions
-- `webhook_pipeline.py` — offline end-to-end webhook verify + digest-only dedupe + monotonic signal emit
-- `bench_hot_paths.py` — zero-dep `time.perf_counter()` latency sanity benchmark (isolated temp dir)
-- `health_report.py` — single read-only redacted JSON/text operator health snapshot
