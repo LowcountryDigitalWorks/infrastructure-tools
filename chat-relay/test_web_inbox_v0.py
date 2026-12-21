@@ -294,6 +294,82 @@ class WebInboxV0Tests(unittest.TestCase):
         )
         self.assertIn("/api/rooms?role=", status_page)
 
+    def test_status_preserves_safe_role_and_health_supports_etag_304(self) -> None:
+        import web_inbox_v0
+
+        rendered = web_inbox_v0.render_status_html(
+            {
+                "ok": True,
+                "status": "READY_READ_ONLY",
+                "correlation_id": "abc123",
+                "generated_at": 1700000000,
+                "wake_authority": "NONE",
+                "standing_listener_started": False,
+                "doctor": {
+                    "loaded_modules": 27,
+                    "total_modules": 27,
+                    "registry_bindings": 8,
+                    "poll_only_ok": True,
+                    "wake_none_ok": True,
+                    "warnings": [],
+                },
+                "config": {"ok": True},
+            },
+            role="gemini",
+        )
+        self.assertIn("href='/?role=gemini'", rendered)
+        self.assertIn("href='/status?role=gemini'", rendered)
+
+        unsafe = web_inbox_v0.render_status_html(
+            {"ok": True, "status": "READY_READ_ONLY", "doctor": {}, "config": {"ok": True}},
+            role="bad<script>",
+        )
+        self.assertNotIn("bad<script>", unsafe)
+        self.assertIn("href='/'", unsafe)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            jdir = Path(tmp) / "journal"
+            jdir.mkdir(mode=0o700)
+            messenger = Stage2Messenger(
+                b"synthetic-web-inbox-secret-000003",
+                jdir,
+                opt_in=STAGE2_OPT_IN,
+                allowed_roles=("codex", "gemini"),
+            )
+            try:
+                server = create_loopback_server(messenger, host="127.0.0.1", port=0)
+                port = server.server_address[1]
+                thread = threading.Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                try:
+                    with urllib.request.urlopen(
+                        f"http://127.0.0.1:{port}/api/health", timeout=5
+                    ) as resp:
+                        self.assertEqual(resp.status, 200)
+                        etag = resp.headers.get("ETag")
+                        self.assertTrue(etag)
+                    req_304 = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/api/health",
+                        headers={"If-None-Match": etag},
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as err:
+                        urllib.request.urlopen(req_304, timeout=5)
+                    self.assertEqual(err.exception.code, 304)
+                    err.exception.close()
+
+                    with urllib.request.urlopen(
+                        f"http://127.0.0.1:{port}/status?role=gemini", timeout=5
+                    ) as sresp:
+                        self.assertEqual(sresp.status, 200)
+                        sbody = sresp.read().decode("utf-8")
+                        self.assertIn("href='/?role=gemini'", sbody)
+                finally:
+                    server.shutdown()
+                    server.server_close()
+                    thread.join(timeout=5)
+            finally:
+                messenger.close()
+
 
 if __name__ == "__main__":
     unittest.main()

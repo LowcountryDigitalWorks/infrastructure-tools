@@ -78,9 +78,9 @@ PYTHONPATH=chat-relay python3 chat-relay/unified_store_cli.py verify-restore --b
 
 ---
 
-## Step 5 — Author-Excluded PR Review Disposition (Q–Z + `#389`/`#390`)
+## Step 5 — Author-Excluded PR Review Disposition (Q–AB, `#379`–`#391` + Release AB)
 
-Releases Q–Z (`#379`–`#388`) and `#389`–`#390` have automated `ldw-beats-01` CI/security proofs, but still need an independent author-excluded review (not Copilot quota-unavailable comments) before any production-acceptance claim.
+Releases Q–AB (`#379`–`#391` + Release AB) have automated `ldw-beats-01` CI/security proofs (see `#207` for terminal vs. queued status), but still need an independent author-excluded review (not Copilot quota-unavailable comments) before any production-acceptance claim.
 
 Whenever ready, have an independent reviewer record approval on the release PRs or post a single disposition note on [infrastructure-tools `#207`](https://github.com/LowcountryDigitalWorks/infrastructure-tools/issues/207).
 

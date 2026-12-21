@@ -121,6 +121,26 @@ def _format_human(report: dict[str, Any]) -> str:
         ("Wake Authority", str(report["wake_authority"])),
         ("Standing Listener", str(report["standing_listener_started"])),
     ]
+    if doc.get("store_dir") is not None:
+        sd = doc["store_dir"]
+        rows.append(
+            (
+                "Store Dir",
+                f"ok={sd.get('ok')} exists={sd.get('exists')} sqlite={len(sd.get('sqlite_files') or [])} symlinks={len(sd.get('symlinks') or [])}",
+            )
+        )
+    if doc.get("manifest") is not None:
+        mf = doc["manifest"]
+        if mf.get("error"):
+            mf_summary = f"ok={mf.get('ok')} error={mf['error']}"
+        else:
+            mf_summary = (
+                f"ok={mf.get('ok')} missing={len(mf.get('missing') or [])} "
+                f"modified={len(mf.get('modified') or [])} "
+                f"unexpected={len(mf.get('unexpected') or [])} "
+                f"symlinks={len(mf.get('symlinks') or [])}"
+            )
+        rows.append(("Manifest", mf_summary))
     if report["webhook_dedupe"] is not None:
         wd = report["webhook_dedupe"]
         rows.append(
