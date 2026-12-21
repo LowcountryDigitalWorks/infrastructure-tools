@@ -50,16 +50,21 @@ Reply in `#207` with **Option A** or **Option B** (never paste the actual secret
 
 ---
 
-## Step 4 — Optional Local Checks (`ldw-beats-01` or Laptop)
+## Step 4 — Read-Only Health Checks (Now Automatic on `ldw-beats-01`)
 
-Run any of these read-only commands from the repo root whenever you want a quick health snapshot:
+`relay_doctor.py`, `health_report.py`, and `pilot_check.py` now run **automatically** on `ldw-beats-01` via `.github/workflows/chat-relay-beats01-proof.yml` (`#389`) on every `push` to `main` touching `chat-relay/**` or the workflow (and on `workflow_dispatch`) — read-only, zero SSH passwords or secrets needed, no standing listener.
+
+You can still run them manually anytime from the repo root:
 
 ```bash
 # Overall health (27/27 core modules, config check, 8 bindings)
-PYTHONPATH=chat-relay python3 chat-relay/relay_doctor.py --format table --strict
+env -u PYTHONPATH python3 chat-relay/relay_doctor.py --format table --strict
 
 # Single redacted summary
-PYTHONPATH=chat-relay python3 chat-relay/health_report.py --format table
+env -u PYTHONPATH python3 chat-relay/health_report.py --format table --strict
+
+# Synthetic multi-surface pilot check (zero network)
+env -u PYTHONPATH python3 chat-relay/pilot_check.py --format table --surface all
 
 # Full synthetic test suite
 env -u PYTHONPATH python3 -W error::ResourceWarning -m unittest discover -s chat-relay -p 'test_*.py' -q
@@ -73,9 +78,9 @@ PYTHONPATH=chat-relay python3 chat-relay/unified_store_cli.py verify-restore --b
 
 ---
 
-## Step 5 — Author-Excluded PR Review Disposition (Q–Z)
+## Step 5 — Author-Excluded PR Review Disposition (Q–Z + `#389`/`#390`)
 
-Releases Q–Z (`#379`–`#388`) have automated `ldw-beats-01` CI/security proofs, but still need an independent author-excluded review (not Copilot quota-unavailable comments) before any production-acceptance claim.
+Releases Q–Z (`#379`–`#388`) and `#389`–`#390` have automated `ldw-beats-01` CI/security proofs, but still need an independent author-excluded review (not Copilot quota-unavailable comments) before any production-acceptance claim.
 
 Whenever ready, have an independent reviewer record approval on the release PRs or post a single disposition note on [infrastructure-tools `#207`](https://github.com/LowcountryDigitalWorks/infrastructure-tools/issues/207).
 
