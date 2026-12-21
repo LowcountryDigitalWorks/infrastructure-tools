@@ -21,6 +21,7 @@ Security & governance invariants:
 - NEVER auto-started on import, unit tests, or CI.
 
 Endpoints:
+  GET  /, GET /inbox                    Zero-JS HTML inbox (Bearer auth or --local-readonly-inbox)
   GET  /health                          Read-only JSON health (`ETag`/`304`)
   GET  /status                          Read-only HTML health (zero JS, strict CSP)
   GET  /api/rooms                       Bearer-auth room list for caller role
@@ -66,7 +67,15 @@ from relay import RelayError, canonical_id, role_name
 from relay_common import assert_no_secret_markers
 from relay_observability import format_event_jsonl, new_correlation_id, redact_sensitive
 from stage2_messenger import Stage2Messenger
-from web_inbox_v0 import _CSP, assert_loopback_host, render_error_html, render_status_html
+from message_board_ui_v0 import Stage2RoomBoardProjection
+from web_inbox_v0 import (
+    _CSP,
+    _render_landing_html,
+    assert_loopback_host,
+    render_error_html,
+    render_inbox_html,
+    render_status_html,
+)
 
 SERVER_VERSION = "0.1"
 DEFAULT_HOST = "127.0.0.1"
@@ -189,6 +198,7 @@ class RelayServerApp:
         cf_client: CfSignalClient | None = None,
         log_stream: Any = None,
         clock: Any = None,
+        local_readonly_inbox: bool = False,
     ) -> None:
         if not bindings:
             raise RelayError(400, "EMPTY_TOKEN_BINDINGS")
@@ -198,6 +208,7 @@ class RelayServerApp:
         self.signal_file = signal_file
         self.cf_client = cf_client
         self._log_stream = log_stream if log_stream is not None else sys.stderr
+        self.local_readonly_inbox = bool(local_readonly_inbox)
         self._log_lock = threading.Lock()
         self._clock = clock if clock is not None else time.time
         self._signaler = EventSignaler(clock=self._clock)
@@ -389,7 +400,7 @@ def _make_handler(app: RelayServerApp) -> type[BaseHTTPRequestHandler]:
             if want_html:
                 self._send_html(
                     exc.status,
-                    render_error_html(status=exc.status, code=exc.code),
+                    render_error_html(code=exc.code, message=exc.code.replace("_", " ").capitalize() + "."),
                     correlation_id=correlation_id,
                 )
                 return
@@ -421,6 +432,113 @@ def _make_handler(app: RelayServerApp) -> type[BaseHTTPRequestHandler]:
                         "registry_bindings": report["doctor"]["registry_bindings"],
                     },
                     conditional=True,
+                    correlation_id=cid,
+                )
+                return
+
+            if path in ("/", "/inbox"):
+                auth_header = self.headers.get("Authorization")
+                role: str | None = None
+                allowed_rooms: set[str] | None = None
+                if auth_header:
+                    try:
+                        binding = app.authenticate_header(auth_header)
+                        if "read_room" not in binding.allowed_actions and "poll_mailbox" not in binding.allowed_actions:
+                            raise RelayError(403, "ACTION_NOT_ALLOWED")
+                        role = binding.principal_id
+                        allowed_rooms = set(binding.allowed_rooms)
+                    except RelayError as exc:
+                        self._handle_error(exc, want_html=True, correlation_id=cid)
+                        return
+                elif app.local_readonly_inbox:
+                    role_raw = qs.get("role", [None])[0]
+                    if isinstance(role_raw, str) and _ROOM_ID_RE.match(role_raw):
+                        for b in app.bindings:
+                            if b.principal_id == role_raw or b.role == role_raw:
+                                role = b.principal_id
+                                allowed_rooms = set(b.allowed_rooms)
+                                break
+                    if role is None:
+                        # Local-only readonly landing with role links for convenience
+                        roles_links = "".join(
+                            f"<li><a class='room-link' href='/?role={b.principal_id}'>"
+                            f"<code class='id-chip'>{b.principal_id}</code></a></li>"
+                            for b in app.bindings
+                        )
+                        from web_inbox_v0 import _page_shell
+                        body = (
+                            "<div class='card'>"
+                            "<p>Loopback read-only inbox mode enabled. Select a role:</p>"
+                            f"<ul class='rooms'>{roles_links}</ul>"
+                            "</div>"
+                        )
+                        self._send_html(
+                            200,
+                            _page_shell(
+                                title="LDW Relay Local Inbox (v0)",
+                                heading="LDW Relay Local Inbox (v0 — Read-Only)",
+                                body_html=body,
+                                active_nav="inbox",
+                            ),
+                            correlation_id=cid,
+                        )
+                        return
+                else:
+                    if qs.get("room_id"):
+                        self._handle_error(RelayError(401, "UNAUTHORIZED"), want_html=True, correlation_id=cid)
+                        return
+                    self._send_html(200, _render_landing_html(), correlation_id=cid)
+                    return
+
+                proj = Stage2RoomBoardProjection(role, app.messenger)
+                raw_rooms = proj.list_room_summaries()["rooms"]
+                rooms = [
+                    r for r in raw_rooms
+                    if allowed_rooms is None or r.get("room_id") in allowed_rooms
+                ]
+                presence = app.messenger.get_presence(role, role)
+                selected = qs.get("room_id", [None])[0]
+                rows: list[dict[str, Any]] | None = None
+                if selected is not None:
+                    if not _ROOM_ID_RE.match(selected):
+                        self._handle_error(RelayError(400, "INVALID_ROOM_ID"), want_html=True, correlation_id=cid)
+                        return
+                    if allowed_rooms is not None and selected not in allowed_rooms:
+                        self._send_html(
+                            403,
+                            render_error_html(
+                                code="ROOM_NOT_ALLOWED",
+                                message=f"Room '{selected}' is not accessible for this role.",
+                                role=role,
+                            ),
+                            correlation_id=cid,
+                        )
+                        return
+                    try:
+                        room_page = proj.read_room_rows(selected)
+                    except RelayError as exc:
+                        self._send_html(
+                            exc.status,
+                            render_error_html(
+                                code=exc.code,
+                                message=f"Room '{selected}' is not accessible for this role.",
+                                role=role,
+                            ),
+                            correlation_id=cid,
+                        )
+                        return
+                    rows = room_page.get("rows", []) if isinstance(room_page, dict) else room_page
+                raw_q = qs.get("q", [None])[0]
+                self._send_html(
+                    200,
+                    render_inbox_html(
+                        role=role,
+                        rooms=rooms,
+                        selected_room=selected,
+                        room_rows=rows,
+                        presence=presence,
+                        search_query=raw_q,
+                    ),
                     correlation_id=cid,
                 )
                 return
@@ -625,6 +743,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Create any missing rooms declared in --tokens-file on startup.",
     )
     parser.add_argument(
+        "--local-readonly-inbox",
+        action="store_true",
+        help="Allow unauthenticated read-only HTML inbox view on strict loopback binds only.",
+    )
+    parser.add_argument(
         "--secret-env",
         default="LDW_RELAY_MASTER_SECRET",
         help="Environment variable holding the Stage 2 master secret (never logged).",
@@ -647,6 +770,12 @@ def main(argv: list[str] | None = None) -> int:
     except RelayError as exc:
         print(f"[ERR] refused bind host: {exc.code}", file=sys.stderr)
         return 2
+    if args.local_readonly_inbox:
+        try:
+            assert_loopback_host(bind_host)
+        except RelayError:
+            print("[ERR] --local-readonly-inbox is only permitted on strict loopback binds", file=sys.stderr)
+            return 2
 
     raw_secret = os.environ.get(args.secret_env, "")
     if not raw_secret or len(raw_secret) < 16:
@@ -684,6 +813,7 @@ def main(argv: list[str] | None = None) -> int:
         store_dir=store_dir,
         signal_file=Path(args.signal_file) if args.signal_file else None,
         cf_client=cf_client,
+        local_readonly_inbox=args.local_readonly_inbox,
     )
     if args.ensure_rooms:
         app.ensure_allowed_rooms()
