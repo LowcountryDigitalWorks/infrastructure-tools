@@ -1,0 +1,70 @@
+"""Unit tests for read-only redacted health_report.py."""
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from io import StringIO
+from pathlib import Path
+
+from dead_letter import DeadLetterQueue
+from health_report import build_health_report, main
+from webhook_dedupe import WebhookDedupeStore
+
+
+class TestHealthReport(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="ldw-health-")
+        self.root = Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_build_health_report_ok_and_redacted(self) -> None:
+        dedupe_path = self.root / "wh_dedupe.json"
+        store = WebhookDedupeStore(dedupe_path, ttl_s=3600, max_entries=10)
+        store.check_and_record("evt-secret-free-1")
+
+        dlq = DeadLetterQueue()
+        dlq.record_failure("m-1", "muse", "timeout")
+
+        report = build_health_report(
+            store_dir=self.root,
+            webhook_dedupe_path=dedupe_path,
+            dlq=dlq,
+            env={},
+        )
+        self.assertEqual(report["schema_version"], "ldw-relay-health-v1")
+        self.assertTrue(report["ok"])
+        self.assertEqual(report["status"], "READY_READ_ONLY")
+        self.assertEqual(report["wake_authority"], "NONE")
+        self.assertFalse(report["standing_listener_started"])
+        self.assertTrue(report["doctor"]["poll_only_ok"])
+        self.assertTrue(report["doctor"]["wake_none_ok"])
+        self.assertTrue(report["webhook_dedupe"]["ok"])
+        self.assertEqual(report["webhook_dedupe"]["entry_count"], 1)
+        self.assertEqual(report["dead_letter"]["counts"]["total"], 1)
+
+        # Ensure raw event ID does not leak into summary.
+        self.assertNotIn("evt-secret-free-1", json.dumps(report))
+
+    def test_build_health_report_fails_closed_on_bad_env(self) -> None:
+        report = build_health_report(
+            env={"LDW_RELAY_STANDING_LISTENER_ENABLED": "true"},
+        )
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["status"], "DEGRADED")
+        self.assertFalse(report["config"]["ok"])
+
+    def test_cli_json_exit_zero(self) -> None:
+        buf = StringIO()
+        with redirect_stdout(buf):
+            code = main(["--json"])
+        self.assertEqual(code, 0)
+        data = json.loads(buf.getvalue())
+        self.assertEqual(data["schema_version"], "ldw-relay-health-v1")
+
+
+if __name__ == "__main__":
+    unittest.main()

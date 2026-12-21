@@ -4,7 +4,7 @@ Checks runtime health without mutating state, printing secrets, or starting
 any standing listener:
 - Python & SQLite runtime versions and hardening PRAGMA support.
 - POSIX `O_NOFOLLOW` / `open_safe_dir` availability.
-- Import integrity of all core `chat-relay` stdlib modules (`23/23`).
+- Import integrity of all core `chat-relay` stdlib modules (`26/26`).
 - Strict `LDW_RELAY_*` config validation (`relay_config.load_relay_config()`).
 - Stage 3 registry guardrails (all admitted participants `poll_only` /
   `wake_authority == "NONE"`, including lifted `muse`/`vesper` and `codex`).
@@ -58,6 +58,9 @@ CORE_MODULES = (
     "relay_config",
     "release_manifest",
     "webhook_dedupe",
+    "webhook_pipeline",
+    "bench_hot_paths",
+    "health_report",
 )
 
 SQLITE_DB_SUFFIXES = (".sqlite", ".sqlite3", ".db")
