@@ -35,5 +35,21 @@ class PilotCheckTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "UNKNOWN_SURFACE")
 
 
+    def test_format_table_and_json_alias(self) -> None:
+        buf_t = io.StringIO()
+        with redirect_stdout(buf_t):
+            rc_t = pilot_check.main(["--format", "table"])
+        self.assertEqual(rc_t, 0)
+        self.assertIn("[OK]", buf_t.getvalue())
+        self.assertIn("Stage 4 Smoke", buf_t.getvalue())
+        self.assertIn("Exit codes:", pilot_check.build_parser().epilog or "")
+
+        buf_j = io.StringIO()
+        with redirect_stdout(buf_j):
+            rc_j = pilot_check.main(["--format", "json"])
+        self.assertEqual(rc_j, 0)
+        self.assertTrue(json.loads(buf_j.getvalue())["ok"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -152,5 +152,35 @@ class TestReleaseManifest(unittest.TestCase):
             )
 
 
+    def test_cli_format_table_generate_and_verify(self) -> None:
+        import io
+        import release_manifest
+        from contextlib import redirect_stdout
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root_dir = Path(tmp) / "src"
+            root_dir.mkdir(mode=0o700)
+            (root_dir / "a.txt").write_text("hello", encoding="utf-8")
+            mpath = Path(tmp) / "manifest.json"
+
+            buf_g = io.StringIO()
+            with redirect_stdout(buf_g):
+                rc_g = release_manifest.main(
+                    ["--format", "table", "generate", "--root", str(root_dir), "--out", str(mpath)]
+                )
+            self.assertEqual(rc_g, 0)
+            self.assertIn("[OK]", buf_g.getvalue())
+            self.assertIn("Root SHA-256", buf_g.getvalue())
+
+            buf_v = io.StringIO()
+            with redirect_stdout(buf_v):
+                rc_v = release_manifest.main(
+                    ["--format", "table", "verify", "--root", str(root_dir), "--manifest", str(mpath)]
+                )
+            self.assertEqual(rc_v, 0)
+            self.assertIn("[OK]", buf_v.getvalue())
+            self.assertIn("Expected", buf_v.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

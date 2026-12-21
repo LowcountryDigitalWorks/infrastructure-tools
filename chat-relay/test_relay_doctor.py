@@ -95,7 +95,8 @@ class RelayDoctorTests(unittest.TestCase):
             with redirect_stdout(buf2):
                 rc_strict = relay_doctor.main(["--store-dir", str(sdir), "--strict"])
             self.assertEqual(rc_strict, 1)
-            self.assertIn("WARN:", buf2.getvalue())
+            self.assertIn("[WARN]", buf2.getvalue())
+            self.assertIn("Hint:", buf2.getvalue())
 
     def test_import_failure_surfaces_honestly(self) -> None:
         with patch("relay_doctor.importlib.import_module", side_effect=ImportError("boom")):
@@ -122,6 +123,22 @@ class RelayDoctorTests(unittest.TestCase):
             self.assertFalse(bad_report["ok"])
             self.assertFalse(bad_report["manifest"]["ok"])
             self.assertIn("a.py", bad_report["manifest"]["modified"])
+
+
+    def test_cli_format_table_and_json_epilog(self) -> None:
+        buf_t = io.StringIO()
+        with redirect_stdout(buf_t):
+            rc = relay_doctor.main(["--format", "table", "--strict"])
+        self.assertEqual(rc, 0)
+        self.assertIn("[OK]", buf_t.getvalue())
+        self.assertIn("Imports", buf_t.getvalue())
+        self.assertIn("Exit codes:", relay_doctor.build_parser().epilog or "")
+
+        buf_j = io.StringIO()
+        with redirect_stdout(buf_j):
+            rc_j = relay_doctor.main(["--format", "json", "--strict"])
+        self.assertEqual(rc_j, 0)
+        self.assertTrue(json.loads(buf_j.getvalue())["strict_ok"])
 
 
 if __name__ == "__main__":

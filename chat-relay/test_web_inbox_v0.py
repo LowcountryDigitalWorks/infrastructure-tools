@@ -184,5 +184,35 @@ class WebInboxV0Tests(unittest.TestCase):
                 messenger.close()
 
 
+    def test_print_css_status_quick_links_and_empty_state(self) -> None:
+        import web_inbox_v0
+        page = web_inbox_v0.render_inbox_html(role="gm-dot", rooms=[])
+        self.assertIn("@media print", page)
+        self.assertIn("No rooms available yet for this role.", page)
+
+        status_page = web_inbox_v0.render_status_html(
+            {
+                "ok": True,
+                "status": "READY_READ_ONLY",
+                "correlation_id": "abc123",
+                "generated_at": 1700000000,
+                "wake_authority": "NONE",
+                "standing_listener_started": False,
+                "doctor": {
+                    "loaded_modules": 26,
+                    "total_modules": 26,
+                    "registry_bindings": 8,
+                    "poll_only_ok": True,
+                    "wake_none_ok": True,
+                    "warnings": [],
+                },
+                "config": {"ok": True},
+            }
+        )
+        self.assertIn("quick-links", status_page)
+        self.assertIn("Back to Inbox", status_page)
+        self.assertIn("/api/health", status_page)
+
+
 if __name__ == "__main__":
     unittest.main()

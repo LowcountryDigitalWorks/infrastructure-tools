@@ -128,6 +128,29 @@ class UnifiedStoreCliTests(unittest.TestCase):
             self.assertEqual(s2_db.read_bytes(), before_bytes)
 
 
+    def test_cli_format_table_status(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = unified_store_cli.main(
+                    [
+                        "--format",
+                        "table",
+                        "--opt-in",
+                        UNIFIED_STORE_OPT_IN,
+                        "--unified-dir",
+                        tmp,
+                        "--synthetic-dev-key",
+                        "status",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            out = buf.getvalue()
+            self.assertIn("[OK]", out)
+            self.assertIn("LDW Relay Unified Store CLI", out)
+            self.assertIn("Exit codes:", unified_store_cli.build_parser().epilog or "")
+
+
 if __name__ == "__main__":
     unittest.main()
 
