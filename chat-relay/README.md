@@ -56,7 +56,7 @@ Gate D: non-GitHub IR candidates may carry a separately verifiable immutable art
 
 Related authority: infrastructure-tools #207, #43, #52; business-operations #470, #720. Source merge would not authorize deployment, plugin installation, remote message exposure, new privileged authority or spending. Target incremental cash: $0.
 
-## Module & Operator CLI Map (Release U)
+## Module & Operator CLI Map (Release V)
 
 All modules are Python 3.11+ standard-library only (`$0` incremental spend, zero external dependencies, synthetic/public data only, zero secrets committed, no standing listener started).
 
@@ -68,7 +68,7 @@ All modules are Python 3.11+ standard-library only (`$0` incremental spend, zero
 ### Operator CLIs
 
 ```bash
-# Diagnostics (23/23 core modules, config check, POSIX safety, SQLite quick_check, Stage 3 guardrails)
+# Diagnostics (26/26 core modules, config check, POSIX safety, SQLite quick_check, Stage 3 guardrails)
 PYTHONPATH=chat-relay python3 chat-relay/relay_doctor.py --strict
 
 # Synthetic end-to-end pilot & hardening smoke (zero network)
@@ -87,3 +87,8 @@ PYTHONPATH=chat-relay python3 chat-relay/unified_store_cli.py --help
 - `deploy/ldw-relay-beats01.service.template` remains disabled by default; do not start a standing listener.
 - Grokbot webhook variant (`whsec_` HMAC-SHA256 vs. Cursor-hosted `Authorization: Bearer`) remains flagged for Eddie before live wake admission; both verifiers are ready offline in `webhook_verify.py`.
 - Rerun and Tailscale ACL tightening remain deferred.
+
+### Release V Additions
+- `webhook_pipeline.py` — offline end-to-end webhook verify + digest-only dedupe + monotonic signal emit
+- `bench_hot_paths.py` — zero-dep `time.perf_counter()` latency sanity benchmark (isolated temp dir)
+- `health_report.py` — single read-only redacted JSON/text operator health snapshot

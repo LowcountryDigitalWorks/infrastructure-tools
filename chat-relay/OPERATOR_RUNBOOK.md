@@ -1,6 +1,6 @@
 # LDW Chat Relay — Operator Runbook & Pre-Admission Checklist
 
-**Status:** Internal development baseline (**Releases A–U**, zero external deps, `$0` spend, **no standing listener**).
+**Status:** Internal development baseline (**Releases A–V**, zero external deps, `$0` spend, **no standing listener**).
 
 Use this runbook when verifying `chat-relay/` locally, on `ldw-beats-01`, or before admitting a Stage 3 pilot surface.
 
@@ -12,7 +12,7 @@ Run from repo root without setting real credentials or enabling any listener:
 # 1. Full zero-dependency stdlib unit + soak + multiprocess suite (zero ResourceWarnings)
 env -u PYTHONPATH python3 -W error::ResourceWarning -m unittest discover -s chat-relay -p 'test_*.py' -q
 
-# 2. Read-only runtime, config, module (23/23), and SQLite quick_check diagnostics
+# 2. Read-only runtime, config, module (26/26), and SQLite quick_check diagnostics
 PYTHONPATH=chat-relay python3 chat-relay/relay_doctor.py --strict
 
 # 3. Synthetic end-to-end pilot & hardening smoke (8/8 surfaces + Stage 4/5 + Hardening 9/9)
@@ -50,7 +50,7 @@ PYTHONPATH=chat-relay python3 chat-relay/unified_store_cli.py verify-restore --b
 
 Before lifting any `poll_only` / `wake_authority="NONE"` guardrail or admitting a live surface:
 
-1. **Author-excluded review:** Record independent approving review on the exact release PRs (`#379`–`#383+`) — CI host proofs on `ldw-beats-01` do not replace approving review.
+1. **Author-excluded review:** Record independent approving review on the exact release PRs (`#379`–`#384+`) — CI host proofs on `ldw-beats-01` do not replace approving review.
 2. **Grokbot webhook variant (Eddie decision):** Confirm whether Grokbot sends:
    - **Standard Webhooks v1** (`whsec_` base64 HMAC-SHA256 + `webhook-id` / `webhook-timestamp` / `webhook-signature`, `+/- 300s` skew), OR
    - **Cursor-hosted Bearer** (`Authorization: Bearer` verified via SHA-256 constant-time digest compare + `body_sha256` + `dedupe_check`).
@@ -64,3 +64,13 @@ Before lifting any `poll_only` / `wake_authority="NONE"` guardrail or admitting 
 - **Unknown outcome (`HOLD`):** Never blind-resend on timeout, partial commit, or witness mismatch. Reconcile exact `message_id` / `event_id` / `correlation_id` first.
 - **DLQ triage:** Inspect FIFO entries with `DeadLetterQueue.list_items()` and `quarantine_summary()`. `prune_resolved()` refuses to drop `RETRY_WAIT`, `DEAD_LETTERED`, or `REPLAY_APPROVED` entries.
 - **Deferred items:** Rerun & Tailscale ACL remain deferred until separately scheduled.
+
+## Release V Operator Commands (Read-Only / Offline)
+
+```bash
+# Single redacted health snapshot (doctor + config + optional dedupe/DLQ)
+PYTHONPATH=chat-relay python3 chat-relay/health_report.py --json
+
+# Isolated hot-path latency benchmark (p50/p95/max ms, zero live state)
+PYTHONPATH=chat-relay python3 chat-relay/bench_hot_paths.py --iterations 25 --json
+```
