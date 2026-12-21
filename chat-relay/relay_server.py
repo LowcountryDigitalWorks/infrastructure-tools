@@ -1,0 +1,725 @@
+"""Runnable zero-dependency HTTP relay server for LDW Chat Relay.
+
+Security & governance invariants:
+- Python stdlib only (`http.server.ThreadingHTTPServer`, `daemon_threads=True`,
+  per-connection `timeout=10`, `request_queue_size=32`).
+- Strictly binds to loopback (`127.0.0.1`, `localhost`, `::1`) by default.
+  Refuses `0.0.0.0` / `::` / non-loopback hosts unless explicit
+  `--bind-tailscale` is passed (and even then permits only Tailscale CGNAT
+  `100.64.0.0/10` or loopback addresses, never wildcard `0.0.0.0` / `::`).
+- Bearer authentication stores and compares ONLY lowercase 64-hex SHA-256
+  digests (`hmac.compare_digest`), loaded from a private `0600` JSON file
+  (`--tokens-file`). Zero plaintext tokens in source, logs, or responses.
+- Strict CSP (`default-src 'none'`), zero JS, `X-Frame-Options: DENY`,
+  `Referrer-Policy: no-referrer`, `Cross-Origin-Resource-Policy: same-origin`.
+- Durable storage backed by `Stage2Messenger` (SQLite `journal_mode=DELETE`,
+  `synchronous=EXTRA`, HMAC-SHA256 snapshot integrity, capture-before-ACK).
+- Structured JSONL request logs via `relay_observability.format_event_jsonl()`
+  (recursive secret redaction; never logs message bodies or auth headers).
+- Optional non-blocking `event_signal.EventSignaler` (+ `signal.json` snapshot)
+  and optional non-blocking `cf_signal_client.CfSignalClient` poke on `POST`.
+- NEVER auto-started on import, unit tests, or CI.
+
+Endpoints:
+  GET  /health                          Read-only JSON health (`ETag`/`304`)
+  GET  /status                          Read-only HTML health (zero JS, strict CSP)
+  GET  /api/rooms                       Bearer-auth room list for caller role
+  GET  /api/rooms/<room_id>/messages    Bearer-auth paginated read (`after_seq`, `limit`)
+  POST /api/rooms/<room_id>/messages    Bearer-auth durable post (capture-before-ACK)
+
+Exit codes:
+  0  Clean shutdown
+  1  Runtime / server startup error
+  2  Invalid CLI arguments, unsafe bind host, or missing/invalid config/secrets
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import hmac
+import ipaddress
+import json
+import os
+import re
+import signal
+import sys
+import threading
+import time
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, unquote, urlparse
+
+from cf_signal_client import CfSignalClient
+from durable_mailbox import OPT_IN as STAGE2_OPT_IN, STATUS_NOTICE, DurableRefused
+from event_signal import EventSignaler
+from frontdoor_bearer import (
+    MAX_BODY_BYTES,
+    MAX_JSON_BYTES,
+    BearerRoleBinding,
+    _extract_bearer_token,
+    digest_bearer_token,
+)
+from health_report import build_health_report
+from relay import RelayError, canonical_id, role_name
+from relay_common import assert_no_secret_markers
+from relay_observability import format_event_jsonl, new_correlation_id, redact_sensitive
+from stage2_messenger import Stage2Messenger
+from web_inbox_v0 import _CSP, assert_loopback_host, render_error_html, render_status_html
+
+SERVER_VERSION = "0.1"
+DEFAULT_HOST = "127.0.0.1"
+DEFAULT_PORT = 8787
+DEFAULT_LIMIT = 20
+MAX_LIMIT = 20
+DEFAULT_REQUEST_TIMEOUT_S = 10
+_TAILSCALE_NET = ipaddress.ip_network("100.64.0.0/10")
+_ROOM_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+_POST_FIELDS = frozenset({"message_id", "body", "reply_to"})
+
+
+def _etag_for_bytes(data: bytes) -> str:
+    return f'"sha256-{hashlib.sha256(data).hexdigest()[:32]}"'
+
+
+def _matches_if_none_match(header_value: str | None, etag: str) -> bool:
+    if not header_value:
+        return False
+    for candidate in header_value.split(","):
+        token = candidate.strip()
+        if token == "*":
+            return True
+        if token.startswith("W/"):
+            token = token[2:].strip()
+        if token == etag:
+            return True
+    return False
+
+
+def validate_bind_host(host: str, *, allow_tailscale: bool = False) -> str:
+    """Validate server bind address; fail closed against wildcard or WAN binds."""
+    if type(host) is not str or not host.strip():
+        raise RelayError(400, "NON_LOCAL_BIND_REFUSED")
+    cleaned = host.strip()
+    if not allow_tailscale:
+        return assert_loopback_host(cleaned)
+    if cleaned.casefold() == "localhost":
+        return cleaned
+    try:
+        ip = ipaddress.ip_address(cleaned)
+    except ValueError as exc:
+        raise RelayError(400, "NON_LOCAL_BIND_REFUSED") from exc
+    if ip.is_unspecified or ip.is_multicast:
+        raise RelayError(400, "WILDCARD_BIND_REFUSED")
+    if ip.is_loopback:
+        return cleaned
+    if isinstance(ip, ipaddress.IPv4Address) and ip in _TAILSCALE_NET:
+        return cleaned
+    raise RelayError(400, "NON_TAILSCALE_BIND_REFUSED")
+
+
+def load_token_bindings(tokens_path: str | Path) -> tuple[BearerRoleBinding, ...]:
+    """Load SHA-256 digest-only bearer bindings from a private JSON file."""
+    path = Path(tokens_path)
+    if path.is_symlink():
+        raise RelayError(400, "TOKENS_SYMLINK_REFUSED")
+    if not path.is_file():
+        raise RelayError(400, "TOKENS_FILE_MISSING")
+    raw = path.read_text(encoding="utf-8")
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise RelayError(400, "INVALID_TOKENS_JSON") from exc
+
+    entries = parsed.get("bindings") if isinstance(parsed, dict) else parsed
+    if not isinstance(entries, list) or not entries:
+        raise RelayError(400, "INVALID_TOKENS_SCHEMA")
+
+    bindings: list[BearerRoleBinding] = []
+    seen_roles: set[str] = set()
+    for item in entries:
+        if not isinstance(item, dict):
+            raise RelayError(400, "INVALID_TOKENS_SCHEMA")
+        if "token" in item or "bearer" in item or "secret" in item:
+            raise RelayError(400, "PLAINTEXT_TOKEN_FORBIDDEN")
+        role = item.get("role")
+        principal_id = item.get("principal_id", role)
+        token_sha256 = item.get("token_sha256")
+        allowed_rooms = item.get("allowed_rooms")
+        allowed_actions = item.get("allowed_actions")
+        expires_at = item.get("expires_at")
+        active = item.get("active", True)
+        if not isinstance(allowed_rooms, list) or not allowed_rooms:
+            raise RelayError(400, "EMPTY_ROOM_ALLOWLIST")
+        kwargs: dict[str, Any] = {
+            "role": role,
+            "principal_id": principal_id,
+            "token_sha256": token_sha256,
+            "allowed_rooms": frozenset(allowed_rooms),
+            "expires_at": expires_at,
+            "active": bool(active),
+        }
+        if allowed_actions is not None:
+            if not isinstance(allowed_actions, list) or not allowed_actions:
+                raise RelayError(400, "INVALID_ACTION_ALLOWLIST")
+            kwargs["allowed_actions"] = frozenset(allowed_actions)
+        binding = BearerRoleBinding(**kwargs)
+        if binding.role in seen_roles:
+            raise RelayError(400, "DUPLICATE_ROLE_BINDING")
+        seen_roles.add(binding.role)
+        bindings.append(binding)
+    return tuple(bindings)
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+class RelayServerApp:
+    """Thread-safe application state shared across HTTP handler threads."""
+
+    def __init__(
+        self,
+        *,
+        messenger: Stage2Messenger,
+        bindings: tuple[BearerRoleBinding, ...],
+        store_dir: Path | None = None,
+        signal_file: Path | None = None,
+        cf_client: CfSignalClient | None = None,
+        log_stream: Any = None,
+        clock: Any = None,
+    ) -> None:
+        if not bindings:
+            raise RelayError(400, "EMPTY_TOKEN_BINDINGS")
+        self.messenger = messenger
+        self.bindings = bindings
+        self.store_dir = store_dir
+        self.signal_file = signal_file
+        self.cf_client = cf_client
+        self._log_stream = log_stream if log_stream is not None else sys.stderr
+        self._log_lock = threading.Lock()
+        self._clock = clock if clock is not None else time.time
+        self._signaler = EventSignaler(clock=self._clock)
+        self._signal_lock = threading.Lock()
+
+    def log_event(self, event: str, *, level: str = "INFO", correlation_id: str | None = None, **fields: Any) -> None:
+        line = format_event_jsonl(
+            event,
+            correlation_id=correlation_id or new_correlation_id(),
+            level=level,
+            component="relay_server",
+            fields=redact_sensitive(fields),
+            clock=self._clock,
+        )
+        with self._log_lock:
+            self._log_stream.write(line + "\n")
+            try:
+                self._log_stream.flush()
+            except Exception:
+                pass
+
+    def authenticate_header(self, authorization_header: object) -> BearerRoleBinding:
+        """Constant-time SHA-256 digest lookup across all configured bindings."""
+        raw_token = _extract_bearer_token(authorization_header)
+        presented = digest_bearer_token(raw_token)
+        matched: BearerRoleBinding | None = None
+        for binding in self.bindings:
+            # Always scan every binding in constant time (no early return leak).
+            if hmac.compare_digest(presented, binding.token_sha256):
+                matched = binding
+        if matched is None:
+            hmac.compare_digest(presented, "0" * 64)
+            raise RelayError(401, "INVALID_BEARER_TOKEN")
+        if not matched.active:
+            raise RelayError(403, "TOKEN_REVOKED")
+        now = float(self._clock())
+        if matched.expires_at is not None and now >= float(matched.expires_at):
+            raise RelayError(401, "TOKEN_EXPIRED")
+        return matched
+
+    def build_health(self) -> dict[str, Any]:
+        return build_health_report(store_dir=self.store_dir)
+
+    def ensure_allowed_rooms(self) -> None:
+        """Ensure every room listed in token bindings exists in Stage2Messenger."""
+        room_members: dict[str, set[str]] = {}
+        for binding in self.bindings:
+            for room_id in binding.allowed_rooms:
+                if _ROOM_ID_RE.match(room_id):
+                    room_members.setdefault(room_id, set()).add(binding.principal_id)
+        for room_id, members in sorted(room_members.items()):
+            sorted_members = tuple(sorted(members))
+            actor = sorted_members[0]
+            try:
+                self.messenger.create_room(actor, room_id, "room", room_id, sorted_members)
+            except RelayError as exc:
+                if exc.code not in ("ROOM_EXISTS", "ROOM_ID_CONFLICT"):
+                    raise
+
+    def emit_signal_async(self, *, room_id: str, seq: int) -> None:
+        """Record a local payload-free poke and optionally push to CF Worker."""
+        poke = {
+            "room_id": room_id,
+            "seq": int(seq),
+            "changed_at": _utc_now_iso(),
+            "event_type": "message_persisted",
+        }
+
+        def _run() -> None:
+            try:
+                with self._signal_lock:
+                    self._signaler.record_poke(poke)
+                    if self.signal_file is not None:
+                        self._signaler.write_signal_snapshot(self.signal_file, room_id=room_id)
+            except Exception as exc:
+                self.log_event(
+                    "signal_local_error",
+                    level="WARN",
+                    room_id=room_id,
+                    error_type=type(exc).__name__,
+                )
+            if self.cf_client is not None:
+                try:
+                    res = self.cf_client.post_poke(room_id, poke)
+                    self.log_event(
+                        "signal_cf_push",
+                        level="INFO" if res.ok else "WARN",
+                        room_id=room_id,
+                        seq=seq,
+                        ok=res.ok,
+                        decision=res.decision,
+                        status_code=res.status_code,
+                    )
+                except Exception as exc:
+                    self.log_event(
+                        "signal_cf_error",
+                        level="WARN",
+                        room_id=room_id,
+                        error_type=type(exc).__name__,
+                    )
+
+        if self.cf_client is not None or self.signal_file is not None:
+            t = threading.Thread(target=_run, daemon=True, name="ldw-relay-poke")
+            t.start()
+
+
+class HardenedRelayHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+    request_queue_size = 32
+
+    def __init__(self, server_address: tuple[str, int], app: RelayServerApp) -> None:
+        self.app = app
+        super().__init__(server_address, _make_handler(app))
+
+
+def _make_handler(app: RelayServerApp) -> type[BaseHTTPRequestHandler]:
+    class RelayRequestHandler(BaseHTTPRequestHandler):
+        timeout = DEFAULT_REQUEST_TIMEOUT_S
+        protocol_version = "HTTP/1.1"
+        server_version = f"LDWRelayServer/{SERVER_VERSION}"
+        sys_version = ""
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            # Suppress default stderr plain-text access logs; emit redacted JSONL instead.
+            return
+
+        def _security_headers(self, content_type: str, content_length: int, *, etag: str | None = None) -> None:
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(content_length))
+            self.send_header("Content-Security-Policy", _CSP)
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+            self.send_header("Cache-Control", "no-store")
+            if etag is not None:
+                self.send_header("ETag", etag)
+
+        def _send_json(
+            self,
+            status: int,
+            payload: dict[str, Any],
+            *,
+            conditional: bool = False,
+            correlation_id: str | None = None,
+        ) -> None:
+            raw = (json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True) + "\n").encode("utf-8")
+            etag = _etag_for_bytes(raw) if conditional else None
+            if conditional and etag and _matches_if_none_match(self.headers.get("If-None-Match"), etag):
+                self.send_response(304)
+                self._security_headers("application/json; charset=utf-8", 0, etag=etag)
+                self.end_headers()
+                app.log_event(
+                    "http_request",
+                    correlation_id=correlation_id,
+                    method=self.command,
+                    path=urlparse(self.path).path,
+                    status=304,
+                )
+                return
+            self.send_response(status)
+            self._security_headers("application/json; charset=utf-8", len(raw), etag=etag)
+            self.end_headers()
+            self.wfile.write(raw)
+            app.log_event(
+                "http_request",
+                correlation_id=correlation_id,
+                method=self.command,
+                path=urlparse(self.path).path,
+                status=status,
+            )
+
+        def _send_html(self, status: int, html_text: str, *, correlation_id: str | None = None) -> None:
+            raw = html_text.encode("utf-8")
+            self.send_response(status)
+            self._security_headers("text/html; charset=utf-8", len(raw))
+            self.end_headers()
+            self.wfile.write(raw)
+            app.log_event(
+                "http_request",
+                correlation_id=correlation_id,
+                method=self.command,
+                path=urlparse(self.path).path,
+                status=status,
+            )
+
+        def _handle_error(self, exc: RelayError, *, want_html: bool = False, correlation_id: str | None = None) -> None:
+            if want_html:
+                self._send_html(
+                    exc.status,
+                    render_error_html(status=exc.status, code=exc.code),
+                    correlation_id=correlation_id,
+                )
+                return
+            self._send_json(
+                exc.status,
+                {"ok": False, "error": exc.code, "correlation_id": correlation_id},
+                correlation_id=correlation_id,
+            )
+
+        def do_GET(self) -> None:  # noqa: N802
+            cid = new_correlation_id()
+            parsed = urlparse(self.path)
+            path = parsed.path.rstrip("/") or "/"
+            qs = parse_qs(parsed.query, keep_blank_values=False)
+
+            if path == "/health":
+                report = app.build_health()
+                self._send_json(
+                    200 if report["ok"] else 503,
+                    {
+                        "ok": report["ok"],
+                        "status": report["status"],
+                        "schema_version": report["schema_version"],
+                        "server_version": SERVER_VERSION,
+                        "wake_authority": "NONE",
+                        "delivery_status": STATUS_NOTICE,
+                        "loaded_modules": report["doctor"]["loaded_modules"],
+                        "total_modules": report["doctor"]["total_modules"],
+                        "registry_bindings": report["doctor"]["registry_bindings"],
+                    },
+                    conditional=True,
+                    correlation_id=cid,
+                )
+                return
+
+            if path == "/status":
+                role_raw = qs.get("role", [None])[0]
+                safe_role = role_raw if (isinstance(role_raw, str) and _ROOM_ID_RE.match(role_raw)) else None
+                report = app.build_health()
+                self._send_html(200 if report["ok"] else 503, render_status_html(report, role=safe_role), correlation_id=cid)
+                return
+
+            if path == "/api/rooms":
+                try:
+                    binding = app.authenticate_header(self.headers.get("Authorization"))
+                    if "read_room" not in binding.allowed_actions and "poll_mailbox" not in binding.allowed_actions:
+                        raise RelayError(403, "ACTION_NOT_ALLOWED")
+                    listing = app.messenger.list_rooms(binding.principal_id)
+                    allowed_rooms = [
+                        r for r in listing.get("rooms", [])
+                        if r.get("room_id") in binding.allowed_rooms
+                    ]
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "principal_id": binding.principal_id,
+                            "role": binding.role,
+                            "rooms": allowed_rooms,
+                            "wake_authority": "NONE",
+                            "delivery_status": STATUS_NOTICE,
+                        },
+                        conditional=True,
+                        correlation_id=cid,
+                    )
+                except RelayError as exc:
+                    self._handle_error(exc, correlation_id=cid)
+                return
+
+            parts = [unquote(p) for p in path.strip("/").split("/")]
+            if len(parts) == 4 and parts[0] == "api" and parts[1] == "rooms" and parts[3] == "messages":
+                room_id = parts[2]
+                try:
+                    if not _ROOM_ID_RE.match(room_id):
+                        raise RelayError(400, "INVALID_ROOM_ID")
+                    binding = app.authenticate_header(self.headers.get("Authorization"))
+                    if "read_room" not in binding.allowed_actions and "poll_mailbox" not in binding.allowed_actions:
+                        raise RelayError(403, "ACTION_NOT_ALLOWED")
+                    if room_id not in binding.allowed_rooms:
+                        raise RelayError(403, "ROOM_NOT_ALLOWED")
+                    try:
+                        after_seq = int(qs.get("after_seq", ["0"])[0])
+                        limit = int(qs.get("limit", [str(DEFAULT_LIMIT)])[0])
+                    except ValueError as exc:
+                        raise RelayError(400, "INVALID_PAGINATION") from exc
+                    if after_seq < 0:
+                        raise RelayError(400, "INVALID_CURSOR")
+                    if not 1 <= limit <= MAX_LIMIT:
+                        raise RelayError(400, "INVALID_LIMIT")
+                    page = app.messenger.read_room_page(
+                        binding.principal_id,
+                        room_id,
+                        after_seq=after_seq,
+                        limit=limit,
+                    )
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "room_id": room_id,
+                            **page,
+                            "wake_authority": "NONE",
+                            "delivery_status": STATUS_NOTICE,
+                        },
+                        correlation_id=cid,
+                    )
+                except RelayError as exc:
+                    self._handle_error(exc, correlation_id=cid)
+                return
+
+            self._handle_error(RelayError(404, "NOT_FOUND"), want_html=(path == "/"), correlation_id=cid)
+
+        def do_POST(self) -> None:  # noqa: N802
+            cid = new_correlation_id()
+            parsed = urlparse(self.path)
+            path = parsed.path.rstrip("/") or "/"
+            parts = [unquote(p) for p in path.strip("/").split("/")]
+            if not (len(parts) == 4 and parts[0] == "api" and parts[1] == "rooms" and parts[3] == "messages"):
+                self._handle_error(RelayError(404, "NOT_FOUND"), correlation_id=cid)
+                return
+
+            room_id = parts[2]
+            try:
+                if not _ROOM_ID_RE.match(room_id):
+                    raise RelayError(400, "INVALID_ROOM_ID")
+                binding = app.authenticate_header(self.headers.get("Authorization"))
+                if "post_message" not in binding.allowed_actions:
+                    raise RelayError(403, "ACTION_NOT_ALLOWED")
+                if room_id not in binding.allowed_rooms:
+                    raise RelayError(403, "ROOM_NOT_ALLOWED")
+
+                cl_header = self.headers.get("Content-Length")
+                if cl_header is None:
+                    raise RelayError(411, "LENGTH_REQUIRED")
+                try:
+                    content_length = int(cl_header)
+                except ValueError as exc:
+                    raise RelayError(400, "INVALID_CONTENT_LENGTH") from exc
+                if content_length < 0 or content_length > MAX_JSON_BYTES:
+                    raise RelayError(413, "JSON_TOO_LARGE")
+
+                raw = self.rfile.read(content_length)
+                if len(raw) != content_length:
+                    raise RelayError(400, "INCOMPLETE_BODY")
+                try:
+                    text = raw.decode("utf-8")
+                    payload = json.loads(text)
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    raise RelayError(400, "INVALID_JSON") from exc
+
+                if not isinstance(payload, dict):
+                    raise RelayError(400, "INVALID_JSON_OBJECT")
+                if set(payload.keys()) - _POST_FIELDS:
+                    raise RelayError(400, "UNKNOWN_FIELD")
+
+                assert_no_secret_markers(text)
+
+                msg_id = canonical_id(payload.get("message_id"))
+                body = payload.get("body")
+                if type(body) is not str or not body:
+                    raise RelayError(400, "INVALID_BODY")
+                if len(body.encode("utf-8")) > MAX_BODY_BYTES:
+                    raise RelayError(413, "BODY_TOO_LARGE")
+
+                envelope: dict[str, Any] = {
+                    "message_id": msg_id,
+                    "room_id": room_id,
+                    "sender": binding.principal_id,
+                    "body": body,
+                }
+                if payload.get("reply_to") is not None:
+                    envelope["reply_to"] = canonical_id(payload["reply_to"])
+
+                result = app.messenger.post_message(binding.principal_id, envelope)
+                duplicate = bool(result.get("duplicate", False))
+                seq = result.get("seq")
+                if not duplicate and isinstance(seq, int):
+                    app.emit_signal_async(room_id=room_id, seq=seq)
+
+                self._send_json(
+                    200 if duplicate else 201,
+                    {
+                        "ok": True,
+                        "capture_before_ack": True,
+                        "duplicate": duplicate,
+                        "message_id": msg_id,
+                        "room_id": room_id,
+                        "seq": seq,
+                        "wake_authority": "NONE",
+                        "delivery_status": STATUS_NOTICE,
+                    },
+                    correlation_id=cid,
+                )
+            except RelayError as exc:
+                self._handle_error(exc, correlation_id=cid)
+            except DurableRefused as exc:
+                self._handle_error(RelayError(500, exc.code), correlation_id=cid)
+
+    return RelayRequestHandler
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="relay_server.py",
+        description="LDW Chat Relay hardened zero-dependency HTTP server (loopback default).",
+        epilog="Exit codes: 0=clean shutdown, 1=runtime error, 2=invalid args/bind/config.",
+    )
+    parser.add_argument("--host", default=DEFAULT_HOST, help=f"Bind address (default: {DEFAULT_HOST})")
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"Bind port (default: {DEFAULT_PORT})")
+    parser.add_argument(
+        "--bind-tailscale",
+        action="store_true",
+        help="Allow binding to a Tailscale 100.64.0.0/10 IP (never allows 0.0.0.0 or ::).",
+    )
+    parser.add_argument(
+        "--store-dir",
+        required=True,
+        help="Private (0700) directory holding stage2_messenger.sqlite.",
+    )
+    parser.add_argument(
+        "--tokens-file",
+        required=True,
+        help="Private (0600) JSON file mapping roles to SHA-256 token digests.",
+    )
+    parser.add_argument(
+        "--signal-file",
+        default=None,
+        help="Optional path for atomic payload-free signal.json snapshot.",
+    )
+    parser.add_argument(
+        "--ensure-rooms",
+        action="store_true",
+        help="Create any missing rooms declared in --tokens-file on startup.",
+    )
+    parser.add_argument(
+        "--secret-env",
+        default="LDW_RELAY_MASTER_SECRET",
+        help="Environment variable holding the Stage 2 master secret (never logged).",
+    )
+    return parser
+
+
+def _allowed_roles_from_bindings(bindings: tuple[BearerRoleBinding, ...]) -> tuple[str, ...]:
+    return tuple(sorted({role_name(b.principal_id) for b in bindings}))
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    if not (1 <= args.port <= 65535):
+        print("[ERR] --port must be between 1 and 65535", file=sys.stderr)
+        return 2
+    try:
+        bind_host = validate_bind_host(args.host, allow_tailscale=args.bind_tailscale)
+    except RelayError as exc:
+        print(f"[ERR] refused bind host: {exc.code}", file=sys.stderr)
+        return 2
+
+    raw_secret = os.environ.get(args.secret_env, "")
+    if not raw_secret or len(raw_secret) < 16:
+        print(f"[ERR] missing or too-short master secret env var {args.secret_env}", file=sys.stderr)
+        return 2
+
+    try:
+        bindings = load_token_bindings(args.tokens_file)
+    except RelayError as exc:
+        print(f"[ERR] invalid tokens file: {exc.code}", file=sys.stderr)
+        return 2
+
+    store_dir = Path(args.store_dir)
+    store_dir.mkdir(parents=True, exist_ok=True)
+    if os.name == "posix":
+        os.chmod(store_dir, 0o700)
+
+    cf_client: CfSignalClient | None = None
+    if os.environ.get("LDW_SIGNAL_WORKER_URL") and os.environ.get("LDW_SIGNAL_WRITE_TOKEN"):
+        try:
+            cf_client = CfSignalClient.from_env()
+        except RelayError as exc:
+            print(f"[ERR] invalid CF signal worker env config: {exc.code}", file=sys.stderr)
+            return 2
+
+    messenger = Stage2Messenger(
+        raw_secret.encode("utf-8"),
+        store_dir,
+        opt_in=STAGE2_OPT_IN,
+        allowed_roles=_allowed_roles_from_bindings(bindings),
+    )
+    app = RelayServerApp(
+        messenger=messenger,
+        bindings=bindings,
+        store_dir=store_dir,
+        signal_file=Path(args.signal_file) if args.signal_file else None,
+        cf_client=cf_client,
+    )
+    if args.ensure_rooms:
+        app.ensure_allowed_rooms()
+
+    try:
+        server = HardenedRelayHTTPServer((bind_host, args.port), app)
+    except OSError as exc:
+        messenger.close()
+        print(f"[ERR] failed to bind {bind_host}:{args.port}: {exc}", file=sys.stderr)
+        return 1
+
+    stop_event = threading.Event()
+
+    def _request_stop(signum: int, _frame: Any) -> None:
+        if not stop_event.is_set():
+            stop_event.set()
+            threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _request_stop)
+    signal.signal(signal.SIGINT, _request_stop)
+
+    app.log_event(
+        "server_started",
+        host=bind_host,
+        port=args.port,
+        bindings=len(bindings),
+        cf_signal_enabled=cf_client is not None,
+    )
+    try:
+        server.serve_forever(poll_interval=0.25)
+    finally:
+        server.server_close()
+        messenger.close()
+        app.log_event("server_stopped", host=bind_host, port=args.port)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
