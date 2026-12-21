@@ -6,8 +6,9 @@ Use this installer on `PC-Office-2023` and `Plex-HTPC`. It installs into
 
 ## Three-step setup
 
-1. Copy or checkout this repository onto the Windows PC, then open an elevated
-   PowerShell prompt in `deskpilot-hub\deploy\windows`.
+1. Copy or checkout this repository onto the Windows PC, then open a
+   **signed-in** PowerShell prompt (normal user) in `deskpilot-hub\deploy\windows`.
+   Elevation is only needed if Windows blocks firewall or scheduled-task registration.
 2. Run:
 
 ```powershell
@@ -20,8 +21,13 @@ Set-ExecutionPolicy -Scope Process Bypass
    the matching entry in `targets.json`. Do not paste the token into chat, Git,
    or tickets.
 
-The scheduled task `LDW-DeskPilot-Target` starts the agent at boot and logon.
-The Windows Firewall rule allows TCP `8741` only from `100.64.0.0/10`.
+The scheduled task `LDW-DeskPilot-Target` starts the agent **when you sign in**
+(`At log on` trigger, `LogonType Interactive`, `RunLevel Limited`, your Windows
+user). It does not run at startup before anyone is signed in. The Windows
+Firewall rule allows TCP `8741` only from `100.64.0.0/10`.
+
+Token and config ACLs are applied by `deskpilot-hub init-target` / private file
+writes (owner-only NTFS), not by separate `icacls` username grants.
 
 ## Optional allowlists
 

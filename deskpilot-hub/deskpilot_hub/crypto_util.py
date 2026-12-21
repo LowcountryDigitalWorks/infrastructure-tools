@@ -9,6 +9,7 @@ import os
 import secrets
 import stat
 import subprocess
+import tempfile
 from pathlib import Path
 
 SCRYPT_N = 2**14
@@ -171,6 +172,34 @@ def _windows_owner_only_acl(path: Path) -> None:
         raise PermissionError(f"INSECURE_PERMISSIONS:{path.name}")
 
 
+def _path_is_private(path: Path) -> bool:
+    if os.name == "nt":
+        return _windows_acl_is_private(path)
+    if not path.exists():
+        return False
+    mode = path.stat().st_mode
+    return not (mode & (stat.S_IRWXG | stat.S_IRWXO))
+
+
+def _ensure_private_dir_for_write(path: Path) -> None:
+    """Create the parent directory privately; refuse before write if it stays world-accessible."""
+    parent = path.resolve()
+    if not parent.exists():
+        missing: list[Path] = []
+        cursor = parent
+        while not cursor.exists() and cursor != cursor.parent:
+            missing.append(cursor)
+            cursor = cursor.parent
+        for directory in reversed(missing):
+            directory.mkdir()
+            if os.name == "nt":
+                _windows_owner_only_acl(directory)
+            else:
+                os.chmod(directory, 0o700)
+    if not _path_is_private(parent):
+        raise PermissionError(f"INSECURE_PERMISSIONS:{parent.name}")
+
+
 def _windows_acl_is_private(path: Path) -> bool:
     completed = _windows_powershell(_WINDOWS_READ_ACL, path)
     if completed.returncode != 0:
@@ -193,16 +222,34 @@ def _windows_acl_is_private(path: Path) -> bool:
 
 
 def write_private_file(path: Path, data: bytes | str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-    fd = os.open(path, flags, 0o600)
+    payload = data.encode("utf-8") if isinstance(data, str) else data
+    _ensure_private_dir_for_write(path.parent)
+    if path.exists():
+        require_private_file(path)
+    fd, temp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+        dir=path.parent,
+    )
+    temp_path = Path(temp_name)
     try:
-        payload = data.encode("utf-8") if isinstance(data, str) else data
         os.write(fd, payload)
-        if hasattr(os, "fchmod"):
-            os.fchmod(fd, 0o600)
-    finally:
         os.close(fd)
+        fd = -1
+        if os.name == "nt":
+            _windows_owner_only_acl(temp_path)
+        else:
+            os.chmod(temp_path, 0o600)
+        os.replace(temp_path, path)
+        temp_path = None  # type: ignore[assignment]
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        if temp_path is not None and temp_path.exists():
+            try:
+                temp_path.unlink()
+            except OSError:
+                pass
     if os.name == "nt":
         _windows_owner_only_acl(path)
     else:
