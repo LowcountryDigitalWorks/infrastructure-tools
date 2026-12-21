@@ -1,93 +1,58 @@
 # LDW Chat Relay — Owner Quickstart (`OWNER_STEPS.md`)
 
-A short, copy-paste checklist covering **only** the optional manual actions that require your credentials, dashboards, or approval. Zero secrets belong in Git or chat.
+Everything is ready as **two 1-command turnkey scripts** — zero secrets committed, zero external Python deps, and zero config hand-editing.
+
+> **Important:** Run these from your own machine/terminal (the cloud build sandbox does not have your Cloudflare login or persistent SSH/Tailscale access to `ldw-beats-01`). Neither the Cloudflare Worker nor the `ldw-beats-01` daemon is live yet until you run the commands below.
 
 ---
 
-## Step 1 — Deploy the Cloudflare Signal Worker (Optional, `$0/mo`)
+## Command 1 — Deploy the Cloudflare Signal Worker (`$0/mo` Free Tier)
 
-Keeps your SQLite database and private state on **`ldw-beats-01`** while giving remote pollers a fast, payload-free edge endpoint (`room_id`, `seq`, `changed_at`, `event_type`, `etag` — no message bodies or secrets).
-
-From your terminal inside `chat-relay/deploy/cf-signal-worker/`:
+Creates `SIGNAL_KV`, writes `wrangler.toml` locally (`0600`), generates a CSPRNG `SIGNAL_WRITE_TOKEN` (saved only to `~/.config/ldw-relay/cf-signal.env` `0600`, never printed), uploads the secret, deploys `worker.js`, and runs `cf_signal_client.py health --format table`:
 
 ```bash
-cp wrangler.toml.example wrangler.toml
-npx wrangler login
-npx wrangler kv namespace create SIGNAL_KV
-# Copy the printed namespace `id` into `wrangler.toml` (replace REPLACE_WITH_KV_NAMESPACE_ID)
-npx wrangler secret put SIGNAL_WRITE_TOKEN
-# Paste a random 32+ character token (save it only in your password manager)
-npx wrangler deploy
+bash chat-relay/deploy/cf-signal-worker/setup_cf_worker.sh
 ```
 
-Smoke test (replace `<your-subdomain>` with the URL printed by `wrangler deploy`):
-
-```bash
-export LDW_SIGNAL_WORKER_URL="https://ldw-relay-signal.<your-subdomain>.workers.dev"
-PYTHONPATH=chat-relay python3 chat-relay/cf_signal_client.py health --format table
-PYTHONPATH=chat-relay python3 chat-relay/cf_signal_client.py get pilot-room --format table
-```
-
-If you see `[OK] OK`, the edge poke relay is live.
+*(Note: run `chmod +x chat-relay/deploy/cf-signal-worker/setup_cf_worker.sh` if executing directly. Requires Node.js 18+ / `npx` and opens `wrangler login` only if you are not already signed in.)*
 
 ---
 
-## Step 2 — Point Muse-Vesper's `>=5s` Hook at `/signal/<room>` (Optional)
+## Command 2 — Set Up & Start the Relay Server on `ldw-beats-01`
 
-Keep the existing `BO#458` 5-minute `poll_only` floor until separately cleared. Once Step 1 is live, paste this into your Muse-Vesper hook/schedule setup:
+Creates `~/.config/ldw-relay/` (`0700`), writes SHA-256 digest-only `tokens.json` (`0600`), saves one-time generated role tokens in `~/.config/ldw-relay/generated-role-tokens.txt` (`0600` — move to your password manager and delete), creates `relay.env` (`0600`), auto-imports `cf-signal.env` if Command 1 ran first, and installs a hardened least-privilege `systemd --user` unit bound strictly to `127.0.0.1:8787`:
+
+```bash
+# Configure only (does NOT start automatically):
+bash chat-relay/deploy/setup_relay_server.sh
+
+# Or configure and start immediately:
+bash chat-relay/deploy/setup_relay_server.sh --start
+```
+
+*(Verify anytime: `curl -sf http://127.0.0.1:8787/health` · Logs: `journalctl --user -u ldw-relay-server.service -f` · Stop: `systemctl --user stop ldw-relay-server.service` · Rollback: `systemctl --user disable --now ldw-relay-server.service && rm -f ~/.config/systemd/user/ldw-relay-server.service`.)*
+
+---
+
+## Optional Follow-Ups (Copy-Paste)
+
+### Muse-Vesper `>=5s` Hook Prompt
+
+Keep the `BO#458` 5-minute `poll_only` floor until separately cleared. Once Command 1 prints your `workers.dev` URL, paste this into Muse-Vesper:
 
 > Watch `https://ldw-relay-signal.<your-subdomain>.workers.dev/signal/pilot-room` using `If-None-Match` with the last seen `ETag` (at most once every 5 seconds). Do nothing on `304 Not Modified`. Only when `seq` increases, treat it as a poke to check the authenticated mailbox (`wake_authority` is `NONE`; a poke does not contain message bodies or start authority).
 
----
+### Grokbot Routine Webhook Variant Check
 
-## Step 3 — Confirm Grokbot's Routine Webhook Variant
-
-Open your Grokbot Routine Webhook settings screen and check which format it sends:
-- **Option A (`whsec_` HMAC):** Header `webhook-signature` + `webhook-id` + `webhook-timestamp` and a secret starting with `whsec_`.
+Check your Grokbot Routine Webhook settings screen and reply on [`#207`](https://github.com/LowcountryDigitalWorks/infrastructure-tools/issues/207) with **Option A** or **Option B** (never paste the secret):
+- **Option A (`whsec_` HMAC):** Headers `webhook-signature` + `webhook-id` + `webhook-timestamp` and a secret starting with `whsec_`.
 - **Option B (Cursor Bearer):** Standard `Authorization: Bearer <token>` header.
 
-Reply in `#207` with **Option A** or **Option B** (never paste the actual secret). Both verifiers are already built and tested offline in `chat-relay/webhook_verify.py`.
+### Author-Excluded PR Review Disposition (`Q–AC`)
 
----
+Releases `Q–AC` (`#379`–`#392` + Release AC) need an independent author-excluded review (not Copilot quota-unavailable comments) before any production-acceptance claim.
 
-## Step 4 — Read-Only Health Checks (Now Automatic on `ldw-beats-01`)
+### What Runs Automatically / Stays Parked
 
-`relay_doctor.py`, `health_report.py`, and `pilot_check.py` now run **automatically** on `ldw-beats-01` via `.github/workflows/chat-relay-beats01-proof.yml` (`#389`) on every `push` to `main` touching `chat-relay/**` or the workflow (and on `workflow_dispatch`) — read-only, zero SSH passwords or secrets needed, no standing listener.
-
-You can still run them manually anytime from the repo root:
-
-```bash
-# Overall health (27/27 core modules, config check, 8 bindings)
-env -u PYTHONPATH python3 chat-relay/relay_doctor.py --format table --strict
-
-# Single redacted summary
-env -u PYTHONPATH python3 chat-relay/health_report.py --format table --strict
-
-# Synthetic multi-surface pilot check (zero network)
-env -u PYTHONPATH python3 chat-relay/pilot_check.py --format table --surface all
-
-# Full synthetic test suite
-env -u PYTHONPATH python3 -W error::ResourceWarning -m unittest discover -s chat-relay -p 'test_*.py' -q
-```
-
-If you later decide to consolidate into `UnifiedRelayStore` (`LDW_UNIFIED_STORE_OPT_IN_V1`), run:
-
-```bash
-PYTHONPATH=chat-relay python3 chat-relay/unified_store_cli.py verify-restore --backup /path/to/backup.sqlite --format table
-```
-
----
-
-## Step 5 — Author-Excluded PR Review Disposition (Q–AB, `#379`–`#391` + Release AB)
-
-Releases Q–AB (`#379`–`#391` + Release AB) have automated `ldw-beats-01` CI/security proofs (see `#207` for terminal vs. queued status), but still need an independent author-excluded review (not Copilot quota-unavailable comments) before any production-acceptance claim.
-
-Whenever ready, have an independent reviewer record approval on the release PRs or post a single disposition note on [infrastructure-tools `#207`](https://github.com/LowcountryDigitalWorks/infrastructure-tools/issues/207).
-
----
-
-## What Stays Parked (No Action Needed)
-
-- Standing listener stays **off** (`deploy/ldw-relay-beats01.service.template` disabled by default).
-- `BO#458` admission hold remains active (`muse`/`vesper` verified at 5-min `poll_only`).
-- Rerun & Tailscale ACL tightening remain deferred.
+- **Automatic on `ldw-beats-01` (`#389`):** `relay_doctor.py`, `health_report.py`, `pilot_check.py`, and `run_stage1_proof.sh` run on every `push` to `main` touching `chat-relay/**` (read-only, zero secrets).
+- **Parked:** `BO#458` admission hold (`muse`/`vesper` 5-min `poll_only`), Rerun, and Tailscale ACL tightening.

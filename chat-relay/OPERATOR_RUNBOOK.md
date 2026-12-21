@@ -1,7 +1,7 @@
 # LDW Chat Relay — Operator Runbook & Pre-Admission Checklist
 
-**Status:** Internal development baseline (**Releases A–AB**, zero external deps, `$0` spend, **no standing listener**).  
-**Owner action checklist:** See [`OWNER_STEPS.md`](OWNER_STEPS.md) for copy-paste steps requiring your credentials or decisions.
+**Status:** Internal development baseline (**Releases A–AC**, zero external deps, `$0` spend, **turnkey scripts ready; NOT auto-started or deployed**).  
+**Owner action checklist:** See [`OWNER_STEPS.md`](OWNER_STEPS.md) for the two 1-command setup scripts.
 
 Use this runbook when verifying `chat-relay/` locally, on `ldw-beats-01`, or before admitting a Stage 3 pilot surface.
 
@@ -10,28 +10,35 @@ Use this runbook when verifying `chat-relay/` locally, on `ldw-beats-01`, or bef
 Run from repo root without setting real credentials or enabling any listener:
 
 ```bash
-# 1. Full zero-dependency stdlib unit + soak + multiprocess + Worker/client suite
+# 1. Full zero-dependency stdlib unit + soak + multiprocess + Worker/client + server suite
 env -u PYTHONPATH python3 -W error::ResourceWarning -m unittest discover -s chat-relay -p 'test_*.py' -q
 
-# 2. Read-only runtime, config, module (27/27), and SQLite quick_check diagnostics
+# 2. Syntax-check turnkey deploy scripts
+bash -n chat-relay/deploy/cf-signal-worker/setup_cf_worker.sh chat-relay/deploy/setup_relay_server.sh
+
+# 3. Read-only runtime, config, module (28/28), and SQLite quick_check diagnostics
 PYTHONPATH=chat-relay python3 chat-relay/relay_doctor.py --format table --strict
 
-# 3. Synthetic end-to-end pilot & hardening smoke (9/9 surfaces + Stage 4/5 + Hardening)
+# 4. Synthetic end-to-end pilot & hardening smoke (9/9 surfaces + Stage 4/5 + Hardening)
 PYTHONPATH=chat-relay python3 chat-relay/pilot_check.py --surface all --format table
 
-# 4. Inspect effective validated LDW_RELAY_* config (secret-free table or JSON)
+# 5. Inspect effective validated LDW_RELAY_* config (secret-free table or JSON)
 PYTHONPATH=chat-relay python3 chat-relay/relay_cli.py config-show --format table
 
-# 5. Single redacted health snapshot & isolated hot-path latency benchmark
+# 6. Single redacted health snapshot & isolated hot-path latency benchmark
 PYTHONPATH=chat-relay python3 chat-relay/health_report.py --format table
 PYTHONPATH=chat-relay python3 chat-relay/bench_hot_paths.py --iterations 25 --format table
 ```
 
-All operator CLIs support uniform `--format json|table` (with backward-compatible defaults and `--json` aliases), `NO_COLOR`-safe `[OK]`/`[WARN]`/`[ERR]` tags, and explicit exit codes (`0` OK, `1` degraded/failed, `2` usage/config error).
+All non-server operator CLIs support uniform `--format json|table` (with backward-compatible defaults and `--json` aliases), `NO_COLOR`-safe `[OK]`/`[WARN]`/`[ERR]` tags, and explicit exit codes (`0` OK, `1` degraded/failed, `2` usage/config error).
 
-## 2. Release Manifest & Drift Verification
+## 2. Turnkey Deployment (Owner-Executed)
 
-Generate a deterministic SHA-256 baseline before staging, then verify exact directory closure (catches missing, modified, unexpected, and symlinked entries):
+- **Cloudflare Signal Worker (`$0/mo`):** `bash chat-relay/deploy/cf-signal-worker/setup_cf_worker.sh` (note: `chmod +x` if executing directly).
+- **`ldw-beats-01` Relay HTTP Server (`127.0.0.1:8787`, `systemd --user`):** `bash chat-relay/deploy/setup_relay_server.sh` (pass `--start` only when ready to start).
+- **`relay_server.py` endpoints:** `GET /health` (`ETag`/`304`), `GET /status` (zero-JS HTML, strict CSP), `GET /api/rooms`, `GET /api/rooms/<room_id>/messages`, `POST /api/rooms/<room_id>/messages` (digest-only bearer auth, `8 KiB` body / `16 KiB` JSON cap, capture-before-ACK). Never binds `0.0.0.0` / `::`.
+
+## 3. Release Manifest & Drift Verification
 
 ```bash
 PYTHONPATH=chat-relay python3 chat-relay/release_manifest.py generate --root chat-relay --out /tmp/chat-relay-manifest.json
@@ -39,7 +46,7 @@ PYTHONPATH=chat-relay python3 chat-relay/release_manifest.py verify --root chat-
 PYTHONPATH=chat-relay python3 chat-relay/relay_doctor.py --strict --manifest /tmp/chat-relay-manifest.json --format table
 ```
 
-## 3. SQLite Compaction, Backup & Isolated Restore Drill
+## 4. SQLite Compaction, Backup & Isolated Restore Drill
 
 Only applicable if opting into `UnifiedRelayStore` (`LDW_UNIFIED_STORE_OPT_IN_V1`):
 
@@ -49,25 +56,13 @@ PYTHONPATH=chat-relay python3 chat-relay/unified_store_cli.py backup --db /path/
 PYTHONPATH=chat-relay python3 chat-relay/unified_store_cli.py verify-restore --backup /path/to/backup.sqlite --format table
 ```
 
-## 4. Hybrid Edge Signal Relay (Optional, NOT Deployed)
-
-Recommended `$0` split: keep the durable SQLite store, mailbox, audit bundles, and private state on **`ldw-beats-01`**, and optionally deploy **`chat-relay/deploy/cf-signal-worker/`** strictly as a payload-free monotonic poke relay (`room_id`, `seq`, `changed_at`, `event_type`, `etag` — zero message bodies, zero secrets).
-
-- **Local syntax check (zero network):** `node --check chat-relay/deploy/cf-signal-worker/worker.js`
-- **Client CLI (once deployed, requires `LDW_SIGNAL_WORKER_URL`):**
-  ```bash
-  PYTHONPATH=chat-relay python3 chat-relay/cf_signal_client.py health --format table
-  PYTHONPATH=chat-relay python3 chat-relay/cf_signal_client.py get pilot-room --format table
-  ```
-- **Owner copy-paste setup:** See [`OWNER_STEPS.md`](OWNER_STEPS.md) and [`deploy/cf-signal-worker/README.md`](deploy/cf-signal-worker/README.md).
-
 ## 5. Pre-Admission Checklist (Owner-Gated)
 
-1. **Author-excluded review:** Record independent approving review on release PRs (**Q–AB**, `#379`–`#391` + Release AB).
+1. **Author-excluded review:** Record independent approving review on release PRs (**Q–AC**, `#379`–`#392` + Release AC).
 2. **Grokbot webhook variant:** Confirm `whsec_` HMAC-SHA256 vs. Cursor-hosted `Authorization: Bearer` (both ready offline in `webhook_verify.py`).
-3. **Cloudflare Worker deploy (optional):** `deploy/cf-signal-worker/` is ready-to-deploy source only — NOT deployed live.
+3. **Cloudflare Worker deploy:** Run `setup_cf_worker.sh` from your terminal (NOT deployed from cloud sandbox).
 4. **Muse-Vesper (`BO#458` hold):** Keep strictly `poll_only` at **5-min** floor (`300s`).
-5. **No standing listener by default:** `LDW_RELAY_STANDING_LISTENER_ENABLED=true` is hard-blocked; `deploy/ldw-relay-beats01.service.template` stays disabled.
+5. **Loopback default:** `relay_server.py` defaults strictly to `127.0.0.1:8787`; never auto-started by tests or CI.
 
 ## 6. Reconciliation & Rollback Rules
 
