@@ -1,11 +1,11 @@
 # LDW Chat Relay — Roadmap (`#207`)
 
-**Status:** Internal development — Stages 1–5 + Releases A–Z (`#307`–`#388`). No standing listener; not production-approved.  
+**Status:** Internal development — Stages 1–5 + Releases A–Z + BEATS read-only checks (`#307`–`#390`). No standing listener; not production-approved.  
 **Last updated:** 2026-12-20  
 **Quickstart for Eddie:** [`OWNER_STEPS.md`](OWNER_STEPS.md) (numbered copy-paste checklist, zero secrets).  
 **Governance:** `$0` incremental spend · zero external dependencies · synthetic/public data only · zero secrets · `systemd --user` template disabled · CF Worker signal package ready-to-deploy (NOT deployed live) · `BO#458` admission hold active (`muse`/`vesper` 5-min `poll_only`, `wake_authority="NONE"`).
 
-Detailed logs of earlier releases (A–T) live in GitBook (`TJYWvAvxCyquoBTc5kVY`) and `#207`; this roadmap stays `<12 KB`.
+Detailed logs of earlier releases (A–T) live in GitBook (`TJYWvAvxCyquoBTc5kVY`) and `#207`; this roadmap stays `<10 KB`.
 
 ## Merged Baseline Table (`main`)
 
@@ -43,24 +43,29 @@ Detailed logs of earlier releases (A–T) live in GitBook (`TJYWvAvxCyquoBTc5kVY
 | `#383` | Release U: `webhook_dedupe.py`, fault matrix, doctor `23/23` + `--manifest`, CF blueprint | `eafde9b6` | `success` (`50693485140`) |
 | `#384` | Release V: `webhook_pipeline.py`, `bench_hot_paths.py`, `health_report.py`, doctor `26/26` | `5fb5d99c` | `success` (`50701713015`) |
 | `#385` | Release W: WCAG 2.2 zero-JS web inbox UX + `/status`, CLI `--format table\|json` | `51ec47f5` | `success` (`50713348737`) |
-| `#386` | Release X: Uniform `--format json\|table` across 4 CLIs + print CSS | `5f3e68fe` | `50714994422` `success` (3/4; C# CodeQL `in_progress` at `21:35 ET`) |
-| `#387` | Release Y: Hybrid `ldw-beats-01` + CF Worker signal package (NOT deployed), contract tests | `b5179360` | automatic post-merge |
-| `#388` | Release Z: `cf_signal_client.py` (stdlib, zero-retry HOLD), `OWNER_STEPS.md`, doctor `27/27` | *in PR* | automatic post-merge |
+| `#386` | Release X: Uniform `--format json\|table` across 4 CLIs + print CSS | `5f3e68fe` | `success` (`50714994422`, 4/4 green) |
+| `#387` | Release Y: Hybrid `ldw-beats-01` + CF Worker signal package (NOT deployed), contract tests | `b5179360` | `success` (`50716289729`, 4/4 green) |
+| `#388` | Release Z: `cf_signal_client.py` (stdlib, zero-retry HOLD), `OWNER_STEPS.md`, doctor `27/27` | `1c36a980` | `50717321960` `queued` at `21:57 ET` (3/4 green) |
+| `#389` | CI: Add read-only `relay_doctor`, `health_report`, `pilot_check` to `ldw-beats-01` proof workflow | `d0647c9e` | automatic post-merge |
+| `#390` | Docs: Update `OWNER_STEPS.md` Step 4 + `ROADMAP.md` (O–Y terminal `success`, Z 3/4) | *in PR* | automatic post-merge |
 
-## Confirmed `ldw-beats-01` Exact-Merge Proofs (O–W All Terminal `success`)
+## Confirmed `ldw-beats-01` Exact-Merge Proofs (O–Y All Terminal `success`)
 
 - **O–V:** `50666930754`, `50668926888`, `50670253978`, `50671795994`, `50679164220`, `50687262045`, `50693485140`, `50701713015` (all terminal `success`, `#207` comments `7894074729`, `7894524257`, `7895831948`, `7896782955`, `7898235087`).
 - **W** (`51ec47f5`): BEATS `50713348737`, Secret Scan `50713349096`, JS CodeQL `50713349059`, C# CodeQL `50713348708` — all terminal `success` (`#207` comment `7899744459`).
-- **X** (`5f3e68fe`): BEATS `50714994422` (`success`), Secret Scan `50714994837` (`success`), JS CodeQL `50714994772` (`success`), C# CodeQL `50714994468` (`in_progress` at `21:35 ET`; no newer comment on `#207` as of Release Z).
-- **Y** (`b5179360`): No post-merge proof comment posted on `#207` yet as of Release Z.
+- **X** (`5f3e68fe`): BEATS `50714994422`, Secret Scan `50714994837`, JS CodeQL `50714994772`, C# CodeQL `50714994468` — all terminal `success` (`#207` comment `7900080770`, `21:57 ET`).
+- **Y** (`b5179360`): BEATS `50716289729`, Secret Scan `50716290086`, JS CodeQL `50716290090`, C# CodeQL `50716289888` — all terminal `success` (`#207` comment `7900080770`, `21:57 ET`).
+- **Z** (`1c36a980`): Secret Scan `50717322317`, JS CodeQL `50717322290`, C# CodeQL `50717321921` (`success`); BEATS `50717321960` (`queued` at `21:57 ET`, `#207` comment `7900080770`).
 
 Automated CI host proofs do **not** supply missing author-excluded approving reviews or authorize a standing listener / production acceptance.
 
-## Release Z Summary (CF Signal Client, Owner Quickstart & Doctor `27/27`)
+## Automated `ldw-beats-01` Read-Only Checks (`#389`)
 
-- **`cf_signal_client.py` + `test_cf_signal_client.py`:** Zero-dependency `urllib.request` client for `deploy/cf-signal-worker/worker.js` — no hardcoded URLs/tokens, never logs secrets, enforces `https://` unless strict loopback, validates `event_signal.py` v0 payload allowlist, supports `If-None-Match` → `304`, bounded `10s` timeout, and returns `HOLD_UNKNOWN_TIMEOUT` with zero blind retries on timeout/network failure. Includes `--format table|json` CLI (`health` / `get`).
-- **`OWNER_STEPS.md`:** Numbered, copy-paste owner quickstart covering optional CF Worker deploy, Muse-Vesper `>=5s` hook prompt, Grokbot webhook variant check, local read-only checks, and review disposition.
-- **`relay_doctor.py` (`27/27`):** Registered `cf_signal_client` in `CORE_MODULES`; refreshed `OPERATOR_RUNBOOK.md` and `README.md` to link straight to `OWNER_STEPS.md`.
+`.github/workflows/chat-relay-beats01-proof.yml` preserves `contents: read`, zero secrets, zero `pull_request` triggers, `workflow_dispatch` + `push` on `main` (path-filtered to `chat-relay/**` and the workflow), and the 10-minute timeout. It now runs:
+- `env -u PYTHONPATH bash chat-relay/run_stage1_proof.sh`
+- `env -u PYTHONPATH python3 chat-relay/relay_doctor.py --format table --strict`
+- `env -u PYTHONPATH python3 chat-relay/health_report.py --format table --strict`
+- `env -u PYTHONPATH python3 chat-relay/pilot_check.py --format table --surface all`
 
 ## Open Owner Gates
 
@@ -68,5 +73,5 @@ See [`OWNER_STEPS.md`](OWNER_STEPS.md) for copy-paste steps on all 5 gates:
 1. Optional CF Worker deploy (`deploy/cf-signal-worker/`).
 2. Optional Muse-Vesper `>=5s` ETag hook pointing at `/signal/<room>`.
 3. Grokbot webhook variant confirmation (`whsec_` vs. Bearer).
-4. Optional local health check / `UnifiedRelayStore` restore drill.
-5. Author-excluded review disposition for Releases Q–Z (`#379`–`#388`).
+4. Optional manual local health check / `UnifiedRelayStore` restore drill (read-only checks now automatic on `ldw-beats-01` via `#389`).
+5. Author-excluded review disposition for Releases Q–Z (`#379`–`#388`) + `#389`/`#390`.
