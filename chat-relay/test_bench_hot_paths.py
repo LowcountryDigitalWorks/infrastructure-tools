@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 
 from bench_hot_paths import main, run_benchmarks
@@ -30,17 +30,40 @@ class TestBenchHotPaths(unittest.TestCase):
             # Generous upper bound so low-power / busy CI never flakes
             self.assertLess(stats["p95_ms"], 5000.0, name)
 
-    def test_cli_json_output(self) -> None:
+    def test_cli_json_output_and_alias(self) -> None:
+        for flag in (["--json"], ["--format", "json"]):
+            buf = StringIO()
+            with redirect_stdout(buf):
+                code = main(["--iterations", "5", *flag])
+            self.assertEqual(code, 0)
+            parsed = json.loads(buf.getvalue())
+            self.assertEqual(parsed["iterations"], 5)
+
+    def test_cli_table_output_no_color_safe(self) -> None:
         buf = StringIO()
         with redirect_stdout(buf):
-            code = main(["--iterations", "5", "--json"])
+            code = main(["--iterations", "5", "--format", "table"])
         self.assertEqual(code, 0)
-        parsed = json.loads(buf.getvalue())
-        self.assertEqual(parsed["iterations"], 5)
+        out = buf.getvalue()
+        self.assertIn("[OK]", out)
+        self.assertIn("BENCHMARK", out)
+        self.assertIn("OPS/S", out)
+        self.assertNotIn("\x1b[", out)
 
-    def test_invalid_iterations_rejected(self) -> None:
+    def test_invalid_iterations_exit_code_2(self) -> None:
         with self.assertRaises(ValueError):
             run_benchmarks(iterations=1)
+        err = StringIO()
+        with redirect_stderr(err):
+            code = main(["--iterations", "1"])
+        self.assertEqual(code, 2)
+        self.assertIn("[ERR]", err.getvalue())
+        out = StringIO()
+        with redirect_stdout(out):
+            code_json = main(["--iterations", "1", "--format", "json"])
+        self.assertEqual(code_json, 2)
+        parsed = json.loads(out.getvalue())
+        self.assertFalse(parsed["ok"])
 
 
 if __name__ == "__main__":

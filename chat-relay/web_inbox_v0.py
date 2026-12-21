@@ -26,6 +26,7 @@ import ipaddress
 import json
 import os
 import re
+import sys
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -73,7 +74,7 @@ _BASE_CSS = (
     "border-color:var(--focus);font-weight:600}"
     ".meta{color:var(--muted);font-size:13px;margin:0 0 14px}"
     ".pill-row{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 12px}"
-    ".badge{display:inline-block;padding:2px 9px;border-radius:999px;background:var(--badge);"
+    ".badge{display:inline-block;padding:2px 9px;border-radius:999px;background:var(--badge);font-variant-numeric:tabular-nums;"
     "font-size:12px;color:var(--fg);border:1px solid transparent}"
     ".badge-unread{background:var(--accent);color:var(--accent-fg);font-weight:600}"
     ".badge-ok{background:var(--ok);color:var(--ok-fg);font-weight:600}"
@@ -86,12 +87,12 @@ _BASE_CSS = (
     ".room-link{text-decoration:none;color:var(--fg);display:inline-flex;align-items:center;"
     "min-height:28px;font-weight:600}"
     ".id-chip{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;"
-    "background:var(--badge);padding:1px 6px;border-radius:6px;user-select:all}"
+    "background:var(--badge);padding:1px 6px;border-radius:6px;user-select:all;overflow-wrap:anywhere}"
     ".muted{color:var(--muted);font-size:13px}"
     ".card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 14px}"
     ".table-wrap{overflow-x:auto;background:var(--card);border:1px solid var(--line);border-radius:10px}"
     "table{border-collapse:collapse;width:100%;font-size:13px}"
-    "th,td{border-bottom:1px solid var(--line);padding:8px 10px;text-align:left;vertical-align:top}"
+    "th,td{border-bottom:1px solid var(--line);padding:8px 10px;text-align:left;vertical-align:top;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}"
     "th{font-weight:600;background:var(--badge)}"
     "tr:last-child td{border-bottom:none}"
     "footer{margin-top:28px;padding-top:12px;border-top:1px solid var(--line);"
@@ -325,7 +326,8 @@ def render_status_html(report: dict[str, Any]) -> str:
         f"{warn_html}"
         "<p class='meta quick-links'>"
         "Quick links: <a href='/'>Back to Inbox</a> &middot; "
-        "<a href='/api/health'>JSON Health</a>"
+        "<a href='/api/health'>JSON Health</a> &middot; "
+        "<code>GET /api/rooms?role=&lt;role&gt;</code> (Bearer auth)"
         "</p>"
     )
     return _page_shell(
@@ -333,6 +335,31 @@ def render_status_html(report: dict[str, Any]) -> str:
         heading="LDW Relay Operator Status (Read-Only)",
         body_html=body,
         active_nav="status",
+    )
+
+
+def render_error_html(
+    *,
+    code: str,
+    message: str,
+    role: str | None = None,
+) -> str:
+    """Render a minimal, XSS-escaped HTML error page with a safe return link."""
+    esc_code = html.escape(code, quote=True)
+    esc_msg = html.escape(message, quote=True)
+    back_href = f"/?role={quote(role, safe='')}" if role else "/"
+    body = (
+        "<div class='card' role='alert'>"
+        f"<p><span class='badge badge-warn'>{esc_code}</span> {esc_msg}</p>"
+        f"<p class='muted'><a href='{back_href}'>Return to Inbox</a></p>"
+        "</div>"
+    )
+    return _page_shell(
+        title=f"LDW Relay — {code}",
+        heading="LDW Relay Local Inbox (v0 — Poll-Only)",
+        body_html=body,
+        active_nav="inbox",
+        role=role,
     )
 
 
@@ -492,7 +519,18 @@ def make_inbox_handler(messenger: Stage2Messenger, *, config: Any | None = None)
                 selected = query.get("room_id", [None])[0]
                 rows = None
                 if selected is not None and _SAFE_ID_RE.match(selected):
-                    room_page = proj.read_room_rows(selected)
+                    try:
+                        room_page = proj.read_room_rows(selected)
+                    except RelayError as exc:
+                        self._send_html(
+                            exc.status,
+                            render_error_html(
+                                code=exc.code,
+                                message=f"Room '{selected}' is not accessible for this role.",
+                                role=role,
+                            ),
+                        )
+                        return
                     rows = room_page.get("rows", []) if isinstance(room_page, dict) else room_page
                 else:
                     selected = None
@@ -579,17 +617,23 @@ def create_loopback_server(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="LDW Chat Relay loopback-only local web inbox (v0, poll-only)"
+        description="LDW Chat Relay loopback-only local web inbox (v0, poll-only)",
+        epilog="Exit codes: 0=clean shutdown, 2=usage/config error (non-loopback bind or missing secret).",
     )
-    parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=8765)
-    parser.add_argument("--journal-dir", required=True)
+    parser.add_argument("--host", default="127.0.0.1", help="Loopback host only (127.0.0.1, localhost, ::1).")
+    parser.add_argument("--port", type=int, default=8765, help="Loopback TCP port (default: 8765).")
+    parser.add_argument("--journal-dir", required=True, help="Path to Stage 2 journal directory.")
     args = parser.parse_args(argv)
 
-    safe_host = assert_loopback_host(args.host)
+    try:
+        safe_host = assert_loopback_host(args.host)
+    except RelayError as exc:
+        print(f"[ERR] {exc.code}: refusing non-loopback bind host", file=sys.stderr)
+        return 2
     secret_env = os.environ.get("LDW_RELAY_MASTER_SECRET")
     if not secret_env:
-        raise SystemExit("LDW_RELAY_MASTER_SECRET environment variable is required")
+        print("[ERR] LDW_RELAY_MASTER_SECRET environment variable is required", file=sys.stderr)
+        return 2
     messenger = Stage2Messenger(
         secret_env.encode("utf-8"), Path(args.journal_dir), opt_in=STAGE2_OPT_IN
     )
