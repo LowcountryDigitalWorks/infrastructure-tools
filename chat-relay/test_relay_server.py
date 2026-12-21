@@ -214,6 +214,160 @@ class TestRelayServerHTTP(unittest.TestCase):
         self.assertNotIn(self.raw_token_a, logs)
         self.assertNotIn("hello relay", logs)
 
+    def test_html_inbox_routes_and_search_filter(self) -> None:
+        # Unauthenticated landing -> 200 HTML, zero JS, strict CSP
+        code, hdrs, raw = self._req("GET", "/")
+        self.assertEqual(code, 200)
+        self.assertIn("text/html", hdrs.get("Content-Type", ""))
+        self.assertIn("default-src 'none'", hdrs.get("Content-Security-Policy", ""))
+        self.assertNotIn(b"<script", raw.lower())
+
+        # Unauthenticated room_id -> 401 HTML
+        code, _, raw = self._req("GET", "/?room_id=pilot-room")
+        self.assertEqual(code, 401)
+        self.assertIn(b"UNAUTHORIZED", raw)
+
+        # Post a message, then fetch authenticated HTML inbox on / and /inbox
+        msg_payload = json.dumps({
+            "message_id": "00000000-0000-4000-8000-000000000010",
+            "body": "Alpha status check",
+        }).encode("utf-8")
+        code, _, _ = self._req("POST", "/api/rooms/pilot-room/messages", token=self.raw_token_a, body=msg_payload)
+        self.assertEqual(code, 201)
+
+        for route in ("/?room_id=pilot-room", "/inbox?room_id=pilot-room&q=alpha"):
+            code, hdrs, raw = self._req("GET", route, token=self.raw_token_a)
+            self.assertEqual(code, 200)
+            self.assertIn("default-src 'none'", hdrs.get("Content-Security-Policy", ""))
+            body = raw.decode("utf-8")
+            self.assertIn("pilot-room", body)
+            self.assertIn("id-chip", body)
+            self.assertIn("Alpha status check", body)
+            self.assertNotIn("<script", body.lower())
+
+        # Forbidden room -> 403 HTML
+        code, _, raw = self._req("GET", "/?room_id=other-room", token=self.raw_token_a)
+        self.assertEqual(code, 403)
+        self.assertIn(b"ROOM_NOT_ALLOWED", raw)
+
+        # Missing room (bad token) -> 401 HTML
+        code, _, raw = self._req("GET", "/inbox", token="bad-" + "x" * 24)
+        self.assertEqual(code, 401)
+        self.assertIn(b"INVALID_BEARER_TOKEN", raw)
+
+    def test_fault_injection_payloads_and_auth_states(self) -> None:
+        # Malformed JSON -> 400
+        code, _, raw = self._req("POST", "/api/rooms/pilot-room/messages", token=self.raw_token_a, body=b"{bad")
+        self.assertEqual(code, 400)
+        self.assertEqual(json.loads(raw)["error"], "INVALID_JSON")
+
+        # Non-object JSON -> 400
+        code, _, raw = self._req("POST", "/api/rooms/pilot-room/messages", token=self.raw_token_a, body=b"[1,2,3]")
+        self.assertEqual(code, 400)
+        self.assertEqual(json.loads(raw)["error"], "INVALID_JSON_OBJECT")
+
+        # Oversized body (> 8 KiB) -> 413
+        big_body = json.dumps({
+            "message_id": "00000000-0000-4000-8000-000000000020",
+            "body": "x" * 9000,
+        }).encode("utf-8")
+        code, _, raw = self._req("POST", "/api/rooms/pilot-room/messages", token=self.raw_token_a, body=big_body)
+        self.assertEqual(code, 413)
+        self.assertEqual(json.loads(raw)["error"], "BODY_TOO_LARGE")
+
+        # Oversized JSON (> 16 KiB) -> 413
+        huge = b"{" + (b" " * 17000) + b"}"
+        code, _, raw = self._req("POST", "/api/rooms/pilot-room/messages", token=self.raw_token_a, body=huge)
+        self.assertEqual(code, 413)
+        self.assertEqual(json.loads(raw)["error"], "JSON_TOO_LARGE")
+
+        # Bad bearer token -> 401
+        code, _, raw = self._req("GET", "/api/rooms", token="wrong-" + "z" * 24)
+        self.assertEqual(code, 401)
+        self.assertEqual(json.loads(raw)["error"], "INVALID_BEARER_TOKEN")
+
+    def test_revoked_and_expired_tokens_and_tailscale_readonly_refusal(self) -> None:
+        revoked_tok = "tok-revoked-" + ("r" * 20)
+        expired_tok = "tok-expired-" + ("e" * 20)
+        app = RelayServerApp(
+            messenger=self.messenger,
+            bindings=(
+                BearerRoleBinding(
+                    role="gm-dot",
+                    principal_id="gm-dot",
+                    token_sha256=digest_bearer_token(revoked_tok),
+                    allowed_rooms=frozenset({"pilot-room"}),
+                    active=False,
+                ),
+                BearerRoleBinding(
+                    role="gemini",
+                    principal_id="gemini",
+                    token_sha256=digest_bearer_token(expired_tok),
+                    allowed_rooms=frozenset({"pilot-room"}),
+                    expires_at=100.0,
+                ),
+            ),
+            store_dir=self.store_dir,
+            log_stream=StringIO(),
+            clock=lambda: 200.0,
+        )
+        with self.assertRaises(RelayError) as ctx_rev:
+            app.authenticate_header(f"Bearer {revoked_tok}")
+        self.assertEqual(ctx_rev.exception.code, "TOKEN_REVOKED")
+        self.assertEqual(ctx_rev.exception.status, 403)
+
+        with self.assertRaises(RelayError) as ctx_exp:
+            app.authenticate_header(f"Bearer {expired_tok}")
+        self.assertEqual(ctx_exp.exception.code, "TOKEN_EXPIRED")
+        self.assertEqual(ctx_exp.exception.status, 401)
+
+        # CLI refuses --local-readonly-inbox on Tailscale bind
+        rc = main([
+            "--host", "100.96.22.78",
+            "--bind-tailscale",
+            "--local-readonly-inbox",
+            "--store-dir", str(self.store_dir),
+            "--tokens-file", str(self.store_dir / "missing.json"),
+        ])
+        self.assertEqual(rc, 2)
+
+    def test_concurrent_post_idempotency_and_cf_poke_failure_isolation(self) -> None:
+        class _FailingCfClient:
+            def __init__(self) -> None:
+                self.called = threading.Event()
+
+            def post_poke(self, room_id: str, poke: dict) -> None:
+                self.called.set()
+                raise RuntimeError("simulated CF outage")
+
+        failing_cf = _FailingCfClient()
+        self.app.cf_client = failing_cf
+
+        payload = json.dumps({
+            "message_id": "00000000-0000-4000-8000-000000000099",
+            "body": "concurrent idempotency check",
+        }).encode("utf-8")
+        barrier = threading.Barrier(6)
+        statuses: list[int] = []
+        lock = threading.Lock()
+
+        def _worker() -> None:
+            barrier.wait(timeout=5)
+            st, _, _ = self._req("POST", "/api/rooms/pilot-room/messages", token=self.raw_token_a, body=payload)
+            with lock:
+                statuses.append(st)
+
+        threads = [threading.Thread(target=_worker) for _ in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10)
+
+        self.assertEqual(sorted(statuses), [200, 200, 200, 200, 200, 201])
+        self.assertTrue(failing_cf.called.wait(timeout=5))
+        # Ensure CF poke failure was logged without failing durable capture
+        self.assertIn("signal_cf_error", self.log_buf.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

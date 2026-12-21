@@ -371,5 +371,48 @@ class WebInboxV0Tests(unittest.TestCase):
                 messenger.close()
 
 
+
+class TestWebInboxSearchFilter(unittest.TestCase):
+    def test_search_query_filters_case_insensitive_and_escapes_html(self) -> None:
+        from web_inbox_v0 import MAX_SEARCH_QUERY_LEN, filter_room_rows, normalize_search_query, render_inbox_html
+
+        self.assertIsNone(normalize_search_query(None))
+        self.assertIsNone(normalize_search_query("   "))
+        self.assertEqual(normalize_search_query("  Hello   World "), "Hello World")
+        self.assertEqual(len(normalize_search_query("a" * 300) or ""), MAX_SEARCH_QUERY_LEN)
+
+        rows = [
+            {"message_id": "m1", "sender": "gm-dot", "preview": "Deploy approved", "created_at": 1700000000},
+            {"message_id": "m2", "sender": "gemini", "preview": "Smoke check pending", "created_at": 1700000060},
+        ]
+        self.assertEqual(len(filter_room_rows(rows, "DEPLOY")), 1)
+        self.assertEqual(filter_room_rows(rows, "gemini")[0]["message_id"], "m2")
+        self.assertEqual(filter_room_rows(rows, None), rows)
+
+        html_out = render_inbox_html(
+            role="gm-dot",
+            rooms=[{"room_id": "pilot-room", "title": "Pilot", "unread_count": 1, "room_kind": "room"}],
+            selected_room="pilot-room",
+            room_rows=rows,
+            search_query="DEPLOY",
+        )
+        self.assertIn("showing 1 of 2 messages", html_out)
+        self.assertIn("Deploy approved", html_out)
+        self.assertNotIn("Smoke check pending", html_out)
+        self.assertIn("Clear filter", html_out)
+        self.assertNotIn("<form", html_out.lower())
+
+        xss_html = render_inbox_html(
+            role="gm-dot",
+            rooms=[{"room_id": "pilot-room", "title": "Pilot", "unread_count": 0, "room_kind": "room"}],
+            selected_room="pilot-room",
+            room_rows=rows,
+            search_query="<script>alert(1)</script>",
+        )
+        self.assertNotIn("<script>alert(1)</script>", xss_html)
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", xss_html)
+        self.assertIn("No messages matched that filter.", xss_html)
+
+
 if __name__ == "__main__":
     unittest.main()

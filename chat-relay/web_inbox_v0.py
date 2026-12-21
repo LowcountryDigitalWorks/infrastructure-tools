@@ -40,6 +40,7 @@ from relay import RelayError
 from stage2_messenger import OPT_IN as STAGE2_OPT_IN, Stage2Messenger
 
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+MAX_SEARCH_QUERY_LEN = 128
 _CSP = (
     "default-src 'none'; "
     "style-src 'unsafe-inline'; "
@@ -135,6 +136,34 @@ def format_utc_timestamp(value: Any) -> str:
     return str(value)
 
 
+def normalize_search_query(raw: str | None) -> str | None:
+    """Normalize and bound a zero-JS `?q=` message search query."""
+    if not isinstance(raw, str):
+        return None
+    cleaned = " ".join(raw.split())
+    if not cleaned:
+        return None
+    return cleaned[:MAX_SEARCH_QUERY_LEN]
+
+
+def filter_room_rows(rows: list[dict[str, Any]], query: str | None) -> list[dict[str, Any]]:
+    """Case-insensitive substring filter over bounded message row fields."""
+    norm = normalize_search_query(query)
+    if norm is None:
+        return rows
+    needle = norm.casefold()
+    matched: list[dict[str, Any]] = []
+    for row in rows:
+        haystack = " ".join(
+            str(row.get(k, ""))
+            for k in ("message_id", "sender", "preview", "body_preview", "body")
+            if row.get(k) is not None
+        ).casefold()
+        if needle in haystack:
+            matched.append(row)
+    return matched
+
+
 def _page_shell(
     *,
     title: str,
@@ -180,6 +209,7 @@ def render_inbox_html(
     selected_room: str | None = None,
     room_rows: list[dict[str, Any]] | None = None,
     presence: dict[str, Any] | None = None,
+    search_query: str | None = None,
 ) -> str:
     """Render a self-contained, zero-script, accessible, XSS-escaped HTML inbox page."""
     esc_role = html.escape(role, quote=True)
@@ -215,10 +245,28 @@ def render_inbox_html(
     )
 
     rows_html = ""
+    norm_query = normalize_search_query(search_query)
     if selected_room is not None:
         esc_sel = html.escape(selected_room, quote=True)
+        all_rows = list(room_rows or [])
+        filtered_rows = filter_room_rows(all_rows, norm_query)
+        filter_html = ""
+        if norm_query is not None:
+            esc_q = html.escape(norm_query, quote=True)
+            clear_href = f"/?role={quote(role, safe='')}&amp;room_id={quote(selected_room, safe='')}"
+            filter_html = (
+                "<p class='meta' role='status'>"
+                f"Filter <code class='id-chip'>{esc_q}</code>: "
+                f"showing {len(filtered_rows)} of {len(all_rows)} messages &middot; "
+                f"<a href='{clear_href}'>Clear filter</a></p>"
+            )
+        else:
+            filter_html = (
+                "<p class='meta'>Filter messages with "
+                "<code>?q=&lt;term&gt;</code> in the URL (zero-JS, case-insensitive).</p>"
+            )
         row_items: list[str] = []
-        for row in room_rows or []:
+        for row in filtered_rows:
             sender = html.escape(str(row.get("sender", "UNKNOWN")), quote=True)
             mid = html.escape(str(row.get("message_id", "")), quote=True)
             preview = html.escape(str(row.get("preview", row.get("body_preview", ""))), quote=True)
@@ -234,11 +282,12 @@ def render_inbox_html(
             )
         body_rows = (
             "\n".join(row_items)
-            or "<tr><td colspan='5' class='muted'>No messages in this room yet.</td></tr>"
+            or ("<tr><td colspan='5' class='muted'>No messages matched that filter.</td></tr>" if norm_query is not None else "<tr><td colspan='5' class='muted'>No messages in this room yet.</td></tr>")
         )
         rows_html = (
             f"<section aria-labelledby='room-heading'>"
             f"<h2 id='room-heading'>Room: <code class='id-chip'>{esc_sel}</code></h2>"
+            f"{filter_html}"
             "<div class='table-wrap'><table>"
             f"<caption class='sr-only'>Messages in room {esc_sel}</caption>"
             "<thead><tr><th scope='col'>Message ID</th><th scope='col'>Sender</th>"
@@ -521,7 +570,7 @@ def make_inbox_handler(messenger: Stage2Messenger, *, config: Any | None = None)
                 )
                 return
 
-            if path == "/":
+            if path in ("/", "/inbox"):
                 role = self._auth_role(query)
                 if role is None:
                     self._send_html(200, _render_landing_html())
@@ -547,6 +596,7 @@ def make_inbox_handler(messenger: Stage2Messenger, *, config: Any | None = None)
                     rows = room_page.get("rows", []) if isinstance(room_page, dict) else room_page
                 else:
                     selected = None
+                raw_q = query.get("q", [None])[0]
                 self._send_html(
                     200,
                     render_inbox_html(
@@ -555,6 +605,7 @@ def make_inbox_handler(messenger: Stage2Messenger, *, config: Any | None = None)
                         selected_room=selected,
                         room_rows=rows,
                         presence=presence,
+                        search_query=raw_q,
                     ),
                 )
                 return
