@@ -9,7 +9,7 @@ from io import StringIO
 from pathlib import Path
 
 from dead_letter import DeadLetterQueue
-from health_report import build_health_report, main
+from health_report import _format_human, build_health_report, main
 from webhook_dedupe import WebhookDedupeStore
 
 
@@ -56,14 +56,30 @@ class TestHealthReport(unittest.TestCase):
         self.assertFalse(report["ok"])
         self.assertEqual(report["status"], "DEGRADED")
         self.assertFalse(report["config"]["ok"])
+        human = _format_human(report)
+        self.assertIn("[ERR] DEGRADED", human)
+        self.assertIn("Hint:", human)
 
-    def test_cli_json_exit_zero(self) -> None:
+    def test_cli_json_and_table_exit_zero(self) -> None:
         buf = StringIO()
         with redirect_stdout(buf):
             code = main(["--json"])
         self.assertEqual(code, 0)
         data = json.loads(buf.getvalue())
         self.assertEqual(data["schema_version"], "ldw-relay-health-v1")
+
+        buf_fmt = StringIO()
+        with redirect_stdout(buf_fmt):
+            code_fmt = main(["--format", "json"])
+        self.assertEqual(code_fmt, 0)
+        self.assertEqual(json.loads(buf_fmt.getvalue())["status"], "READY_READ_ONLY")
+
+        buf_tbl = StringIO()
+        with redirect_stdout(buf_tbl):
+            code_tbl = main(["--format", "table"])
+        self.assertEqual(code_tbl, 0)
+        self.assertIn("[OK] READY_READ_ONLY", buf_tbl.getvalue())
+        self.assertIn("Wake Authority", buf_tbl.getvalue())
 
 
 if __name__ == "__main__":

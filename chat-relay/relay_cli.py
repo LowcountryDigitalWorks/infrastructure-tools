@@ -13,8 +13,14 @@ Commands:
   signal-check    Check signal.json + ETag to gate lightweight poll hooks
   config-show     Display validated, secret-free LDW_RELAY_* configuration
 
+Exit codes:
+  0  Success
+  1  Runtime or validation failure
+  2  Invalid CLI usage / arguments
+
 All operations are local/synthetic by default, never start a standing listener,
-and never print master secrets or role tokens.
+and never print master secrets or role tokens. Pass `--format table` for aligned
+human-readable output (default remains `--format json` for script compatibility).
 """
 from __future__ import annotations
 
@@ -23,6 +29,7 @@ import json
 import os
 import sys
 from pathlib import Path
+from typing import Any
 
 from audit_export import AuditSection, dumps_audit_bundle, export_audit_bundle
 from dead_letter import DeadLetterQueue
@@ -57,8 +64,47 @@ def _ensure_private_dir(path_str: str) -> Path:
     return path
 
 
-def _emit(payload: dict) -> None:
+def _format_table_output(payload: dict[str, Any]) -> str:
+    """Render a compact, NO_COLOR-safe human-readable summary for CLI dicts."""
+    if "bindings" in payload and isinstance(payload["bindings"], dict):
+        lines = [
+            f"LDW Relay Poll-Only Registry (default_mode={payload.get('default_mode', 'poll_only')})",
+            f"  {'PRINCIPAL':<14} {'MODE':<11} {'WAKE':<6} {'EXCLUDED':<9} DELIVERY",
+        ]
+        for pid, info in payload["bindings"].items():
+            lines.append(
+                f"  {pid:<14} {str(info.get('adapter_mode', '')):<11} "
+                f"{str(info.get('wake_authority', '')):<6} "
+                f"{str(info.get('excluded', '')):<9} {info.get('delivery_status', '')}"
+            )
+        return "\n".join(lines)
+
+    if "config" in payload and isinstance(payload["config"], dict):
+        cfg = payload["config"]
+        width = max((len(str(k)) for k in cfg), default=8)
+        lines = [
+            f"LDW Relay Config (corr={payload.get('correlation_id', '')})",
+            *[f"  {str(k):<{width}} : {v}" for k, v in sorted(cfg.items())],
+        ]
+        return "\n".join(lines)
+
+    tag = "[OK]" if payload.get("ok", True) else "[ERR]"
+    items = [(str(k), v) for k, v in sorted(payload.items()) if k != "ok"]
+    if not items:
+        return tag
+    width = max(len(k) for k, _ in items)
+    return "\n".join([f"{tag} Result", *[f"  {k:<{width}} : {v}" for k, v in items]])
+
+
+def _emit(payload: dict[str, Any], *, output_format: str = "json") -> None:
+    if output_format == "table":
+        print(_format_table_output(payload))
+        return
     print(json.dumps(payload, sort_keys=True, ensure_ascii=True))
+
+
+def _fmt(args: argparse.Namespace) -> str:
+    return str(getattr(args, "format", "json") or "json")
 
 
 def _cmd_init(args: argparse.Namespace) -> int:
@@ -68,7 +114,10 @@ def _cmd_init(args: argparse.Namespace) -> int:
         secret, jdir, opt_in=STAGE2_OPT_IN, allowed_roles=("codex", "gemini")
     )
     messenger.close()
-    _emit({"ok": True, "journal_dir": str(jdir), "mode": "synthetic_poll_only"})
+    _emit(
+        {"ok": True, "journal_dir": str(jdir), "mode": "synthetic_poll_only"},
+        output_format=_fmt(args),
+    )
     return 0
 
 
@@ -91,7 +140,10 @@ def _cmd_send_dm(args: argparse.Namespace) -> int:
                 "body": args.body,
             },
         )
-        _emit({"ok": True, "message_id": res["message_id"], "status": "IN_MAILBOX"})
+        _emit(
+            {"ok": True, "message_id": res["message_id"], "status": "IN_MAILBOX"},
+            output_format=_fmt(args),
+        )
     finally:
         box.close()
     return 0
@@ -108,7 +160,7 @@ def _cmd_room(args: argparse.Namespace) -> int:
     try:
         if args.action == "create":
             res = messenger.create_room(args.actor, args.room_id, args.kind, args.title, members)
-            _emit({"ok": True, "room": res})
+            _emit({"ok": True, "room": res}, output_format=_fmt(args))
         elif args.action == "post":
             res = messenger.post_message(
                 args.actor,
@@ -130,11 +182,18 @@ def _cmd_room(args: argparse.Namespace) -> int:
                     min_interval_override_s=0,
                 )
                 snap = signaler.write_signal_snapshot(args.signal_file, room_id=args.room_id)
-                signal_info = {"decision": sig_res["decision"], "etag": snap["etag"], "signal_file": args.signal_file}
-            _emit({"ok": True, "posted": res, **({"signal": signal_info} if signal_info else {})})
+                signal_info = {
+                    "decision": sig_res["decision"],
+                    "etag": snap["etag"],
+                    "signal_file": args.signal_file,
+                }
+            _emit(
+                {"ok": True, "posted": res, **({"signal": signal_info} if signal_info else {})},
+                output_format=_fmt(args),
+            )
         elif args.action == "read":
             page = messenger.read_room_page(args.actor, args.room_id)
-            _emit({"ok": True, "page": page})
+            _emit({"ok": True, "page": page}, output_format=_fmt(args))
         else:
             raise SystemExit(f"Unsupported room action: {args.action}")
     finally:
@@ -142,7 +201,7 @@ def _cmd_room(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_poll(_args: argparse.Namespace) -> int:
+def _cmd_poll(args: argparse.Namespace) -> int:
     reg = default_participant_registry()
     bindings = {
         pid: {
@@ -159,7 +218,8 @@ def _cmd_poll(_args: argparse.Namespace) -> int:
             "default_mode": "poll_only",
             "excluded": sorted(EXCLUDED_PRINCIPALS),
             "bindings": bindings,
-        }
+        },
+        output_format=_fmt(args),
     )
     return 0
 
@@ -176,7 +236,7 @@ def _cmd_handoff(args: argparse.Namespace) -> int:
         candidate_id=args.candidate_id,
         scope_digest=args.scope_digest,
     )
-    _emit({"ok": True, "task": handoff})
+    _emit({"ok": True, "task": handoff}, output_format=_fmt(args))
     return 0
 
 
@@ -214,7 +274,10 @@ def _cmd_verify_witness(args: argparse.Namespace) -> int:
         )
         witness.commit(head.seq if head is not None else None, cp)
         head = witness.head()
-    _emit({"ok": True, "head": head.to_dict() if head is not None else None})
+    _emit(
+        {"ok": True, "head": head.to_dict() if head is not None else None},
+        output_format=_fmt(args),
+    )
     return 0
 
 
@@ -226,7 +289,7 @@ def _cmd_dead_letter(args: argparse.Namespace) -> int:
         while item["state"] == "RETRY_WAIT":
             item = dlq.record_failure(args.message_id, args.target, args.reason)
         item = dlq.approve_manual_replay(args.message_id, args.approve_by)
-    _emit({"ok": True, "item": item, "counts": dlq.counts()})
+    _emit({"ok": True, "item": item, "counts": dlq.counts()}, output_format=_fmt(args))
     return 0
 
 
@@ -240,15 +303,18 @@ def _cmd_signal_emit(args: argparse.Namespace) -> int:
         min_interval_override_s=0,
     )
     snap = signaler.write_signal_snapshot(args.signal_file, room_id=args.room_id)
-    _emit({
-        "ok": True,
-        "signal_file": args.signal_file,
-        "decision": res["decision"],
-        "etag": snap["etag"],
-        "room_id": args.room_id,
-        "seq": args.seq,
-        "wake_authority": "NONE",
-    })
+    _emit(
+        {
+            "ok": True,
+            "signal_file": args.signal_file,
+            "decision": res["decision"],
+            "etag": snap["etag"],
+            "room_id": args.room_id,
+            "seq": args.seq,
+            "wake_authority": "NONE",
+        },
+        output_format=_fmt(args),
+    )
     return 0
 
 
@@ -256,34 +322,51 @@ def _cmd_signal_check(args: argparse.Namespace) -> int:
     snap = json.loads(Path(args.signal_file).read_text(encoding="utf-8"))
     etag_changed = (args.last_seen_etag is None) or (snap.get("etag") != args.last_seen_etag)
     should_poll = should_wake_from_signal(args.last_seen_seq, snap, args.room_id) and etag_changed
-    _emit({
-        "ok": True,
-        "room_id": args.room_id,
-        "etag": snap.get("etag"),
-        "should_poll": should_poll,
-        "wake_authority": "NONE",
-    })
+    _emit(
+        {
+            "ok": True,
+            "room_id": args.room_id,
+            "etag": snap.get("etag"),
+            "should_poll": should_poll,
+            "wake_authority": "NONE",
+        },
+        output_format=_fmt(args),
+    )
     return 0
 
 
-
-def _cmd_config_show(_args: argparse.Namespace) -> int:
+def _cmd_config_show(args: argparse.Namespace) -> int:
     cfg = load_relay_config(fail_closed=True)
     _emit(
         {
             "ok": True,
             "correlation_id": new_correlation_id(),
             "config": cfg.to_safe_dict(),
-        }
+        },
+        output_format=_fmt(args),
     )
     return 0
+
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="relay_cli",
         description="Unified LDW Chat Relay CLI (Stages 1-5, witness, audit export, DLQ)",
+        epilog=(
+            "Exit codes: 0=ok, 1=error, 2=usage error.\n"
+            "Examples:\n"
+            "  python3 relay_cli.py --format table poll\n"
+            "  python3 relay_cli.py --format table config-show"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("--synthetic-dev-key", action="store_true")
+    parser.add_argument(
+        "--format",
+        choices=("json", "table"),
+        default="json",
+        help="Output format (default: json for scripts; use table for readable summaries).",
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_init = sub.add_parser("init", help="Initialize a private synthetic journal directory")

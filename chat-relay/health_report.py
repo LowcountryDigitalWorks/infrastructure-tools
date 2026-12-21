@@ -1,12 +1,17 @@
 """Read-only redacted operator health report combining key LDW Relay checks.
 
-Combines into a single JSON or compact text snapshot (zero external deps,
+Combines into a single JSON or compact human-readable table (zero external deps,
 zero secrets, no standing listener):
 - ``relay_doctor.run_doctor()`` (runtime, module imports, registry, optional store/manifest)
 - ``relay_config.load_relay_config().to_safe_dict()``
 - Optional ``WebhookDedupeStore.summary()`` (counts only, never IDs or payloads)
 - Optional ``DeadLetterQueue.quarantine_summary()``
 - Full recursive redaction via ``relay_observability.redact_sensitive()``
+
+Exit codes:
+  0  Healthy (and warning-free when --strict is set)
+  1  Degraded (or warnings present when --strict is set)
+  2  Invalid CLI usage / arguments
 """
 from __future__ import annotations
 
@@ -39,7 +44,7 @@ def build_health_report(
         manifest_path=Path(manifest_path) if manifest_path else None,
         manifest_root=Path(manifest_root) if manifest_root else None,
     )
-    correlation_id = doctor.get('correlation_id') or new_correlation_id()
+    correlation_id = doctor.get("correlation_id") or new_correlation_id()
 
     cfg_status: dict[str, Any]
     try:
@@ -97,21 +102,46 @@ def build_health_report(
 def _format_human(report: dict[str, Any]) -> str:
     doc = report["doctor"]
     cfg = report["config"]
-    lines = [
-        f"LDW Relay Health Report: {report['status']} (ok={report['ok']}, corr={report['correlation_id']})",
-        f"  Doctor: {doc['loaded_modules']}/{doc['total_modules']} modules | {doc['registry_bindings']} bindings | poll_only_ok={doc['poll_only_ok']} | wake_none_ok={doc['wake_none_ok']}",
-        f"  Config: ok={cfg['ok']}" + (f" ({cfg['error']})" if cfg["error"] else ""),
+    tag = "[OK]" if report["ok"] else "[ERR]"
+    rows: list[tuple[str, str]] = [
+        ("Status", f"{tag} {report['status']}"),
+        ("Correlation ID", str(report["correlation_id"])),
+        (
+            "Core Modules",
+            f"{doc['loaded_modules']}/{doc['total_modules']} loaded",
+        ),
+        (
+            "Registry",
+            f"{doc['registry_bindings']} bindings (poll_only_ok={doc['poll_only_ok']}, wake_none_ok={doc['wake_none_ok']})",
+        ),
+        (
+            "Config",
+            "OK" if cfg["ok"] else f"ERROR: {cfg['error']}",
+        ),
+        ("Wake Authority", str(report["wake_authority"])),
+        ("Standing Listener", str(report["standing_listener_started"])),
     ]
     if report["webhook_dedupe"] is not None:
         wd = report["webhook_dedupe"]
-        lines.append(f"  Webhook dedupe: ok={wd['ok']} count={wd.get('entry_count', 'n/a')}")
+        rows.append(
+            ("Webhook Dedupe", f"ok={wd['ok']} entries={wd.get('entry_count', 'n/a')}")
+        )
     if report["dead_letter"] is not None:
         dl = report["dead_letter"]
-        lines.append(
-            f"  Dead letter: total={dl.get('counts', {}).get('total', 0)} dead_lettered={dl.get('counts', {}).get('DEAD_LETTERED', 0)}"
+        counts = dl.get("counts", {})
+        rows.append(
+            (
+                "Dead Letter",
+                f"total={counts.get('total', 0)} dead_lettered={counts.get('DEAD_LETTERED', 0)}",
+            )
         )
+
+    width = max(len(k) for k, _ in rows)
+    lines = ["LDW Relay Health Report", *[f"  {k:<{width}} : {v}" for k, v in rows]]
     for w in doc["warnings"]:
-        lines.append(f"  WARN: {w}")
+        lines.append(f"  [WARN] {w}")
+    if not report["ok"]:
+        lines.append("  Hint: Re-run with --format json for full redacted diagnostics.")
     return "\n".join(lines)
 
 
@@ -119,12 +149,25 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="health_report",
         description="Read-only redacted operator health report for LDW Chat Relay.",
+        epilog=(
+            "Exit codes: 0=healthy, 1=degraded (or warnings with --strict), 2=usage error.\n"
+            "Examples:\n"
+            "  python3 health_report.py --strict\n"
+            "  python3 health_report.py --format json --store-dir ./journal"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("--store-dir", default=None, help="Optional directory to inspect read-only.")
     parser.add_argument("--manifest", default=None, help="Optional release manifest JSON to verify.")
     parser.add_argument("--manifest-root", default=None, help="Optional root dir for --manifest.")
     parser.add_argument("--webhook-dedupe", default=None, help="Optional webhook dedupe JSON path.")
-    parser.add_argument("--json", action="store_true", help="Emit redacted JSON output.")
+    parser.add_argument(
+        "--format",
+        choices=("table", "json"),
+        default="table",
+        help="Output format (default: table).",
+    )
+    parser.add_argument("--json", action="store_true", help="Emit redacted JSON output (alias for --format json).")
     parser.add_argument("--strict", action="store_true", help="Exit non-zero on warnings.")
     return parser
 
@@ -137,7 +180,8 @@ def main(argv: list[str] | None = None) -> int:
         manifest_root=args.manifest_root,
         webhook_dedupe_path=args.webhook_dedupe,
     )
-    if args.json:
+    use_json = bool(args.json) or args.format == "json"
+    if use_json:
         print(json.dumps(report, sort_keys=True, ensure_ascii=True))
     else:
         print(_format_human(report))

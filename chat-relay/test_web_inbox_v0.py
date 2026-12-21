@@ -11,7 +11,13 @@ from pathlib import Path
 
 from relay import RelayError
 from stage2_messenger import OPT_IN as STAGE2_OPT_IN, Stage2Messenger
-from web_inbox_v0 import assert_loopback_host, create_loopback_server, render_inbox_html
+from web_inbox_v0 import (
+    assert_loopback_host,
+    create_loopback_server,
+    format_utc_timestamp,
+    render_inbox_html,
+    render_status_html,
+)
 
 
 class WebInboxV0Tests(unittest.TestCase):
@@ -22,12 +28,31 @@ class WebInboxV0Tests(unittest.TestCase):
         self.assertEqual(assert_loopback_host("127.0.0.1"), "127.0.0.1")
         self.assertEqual(assert_loopback_host("localhost"), "localhost")
 
-    def test_html_xss_escaped_and_no_external_assets(self) -> None:
+    def test_format_utc_timestamp(self) -> None:
+        self.assertEqual(format_utc_timestamp(None), "—")
+        self.assertEqual(format_utc_timestamp(1700000000), "2023-11-14 22:13:20Z")
+        self.assertEqual(format_utc_timestamp(1700000000000), "2023-11-14 22:13:20Z")
+
+    def test_html_xss_escaped_accessible_and_no_external_assets(self) -> None:
         html_doc = render_inbox_html(
             role="gemini",
-            rooms=[{"room_id": "room-1", "title": "<script>alert(1)</script>", "unread_count": 2, "room_kind": "group"}],
+            rooms=[
+                {
+                    "room_id": "room-1",
+                    "title": "<script>alert(1)</script>",
+                    "unread_count": 2,
+                    "room_kind": "group",
+                }
+            ],
             selected_room="room-1",
-            room_rows=[{"message_id": "m1", "sender": "codex", "preview": "<img src=x onerror=alert(1)>"}],
+            room_rows=[
+                {
+                    "message_id": "m1",
+                    "sender": "codex",
+                    "preview": "<img src=x onerror=alert(1)>",
+                    "created_at": 1700000000,
+                }
+            ],
             presence={"state": "ONLINE"},
         )
         self.assertNotIn("<script>", html_doc)
@@ -35,8 +60,41 @@ class WebInboxV0Tests(unittest.TestCase):
         self.assertIn("&lt;script&gt;", html_doc)
         self.assertNotIn("http://", html_doc)
         self.assertNotIn("https://", html_doc)
+        # WCAG 2.2 landmarks & zero-JS navigation
+        self.assertIn("class='skip-link' href='#main'", html_doc)
+        self.assertIn("<main id='main' tabindex='-1'>", html_doc)
+        self.assertIn("aria-current='page'", html_doc)
+        self.assertIn("role='status'", html_doc)
+        self.assertIn("id-chip", html_doc)
+        self.assertIn("2023-11-14 22:13:20Z", html_doc)
+        self.assertIn("Total unread: 2", html_doc)
 
-    def test_loopback_server_auth_csp_and_rooms_api(self) -> None:
+    def test_render_status_html_escaped(self) -> None:
+        doc = render_status_html(
+            {
+                "ok": False,
+                "status": "DEGRADED",
+                "correlation_id": "corr-123",
+                "generated_at": 1700000000,
+                "wake_authority": "NONE",
+                "standing_listener_started": False,
+                "doctor": {
+                    "loaded_modules": 25,
+                    "total_modules": 26,
+                    "registry_bindings": 8,
+                    "poll_only_ok": True,
+                    "wake_none_ok": True,
+                    "warnings": ["<bad>warning"],
+                },
+                "config": {"ok": False, "error": "invalid <key>"},
+            }
+        )
+        self.assertIn("DEGRADED", doc)
+        self.assertIn("&lt;bad&gt;warning", doc)
+        self.assertIn("invalid &lt;key&gt;", doc)
+        self.assertNotIn("<script>", doc)
+
+    def test_loopback_server_auth_csp_status_and_rooms_api(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             jdir = Path(tmp) / "journal"
             jdir.mkdir(mode=0o700)
@@ -69,6 +127,13 @@ class WebInboxV0Tests(unittest.TestCase):
                         self.assertEqual(resp.headers.get("X-Content-Type-Options"), "nosniff")
                         health = json.loads(resp.read().decode("utf-8"))
                         self.assertEqual(health["wake_authority"], "NONE")
+
+                    with urllib.request.urlopen(f"{base}/status", timeout=5) as resp:
+                        self.assertEqual(resp.status, 200)
+                        self.assertIn("default-src 'none'", resp.headers.get("Content-Security-Policy", ""))
+                        status_page = resp.read().decode("utf-8")
+                        self.assertIn("READY_READ_ONLY", status_page)
+                        self.assertIn("aria-current='page'", status_page)
 
                     with self.assertRaises(urllib.error.HTTPError) as err:
                         urllib.request.urlopen(f"{base}/api/rooms?role=gemini", timeout=5)
@@ -110,6 +175,7 @@ class WebInboxV0Tests(unittest.TestCase):
                         page = resp.read().decode("utf-8")
                         self.assertIn("&lt;hello&gt;", page)
                         self.assertNotIn("<hello>", page)
+                        self.assertIn("href='/?role=gemini&amp;room_id=ops-room'", page)
                 finally:
                     server.shutdown()
                     server.server_close()

@@ -1,10 +1,10 @@
 # LDW Chat Relay — Roadmap (`#207`)
 
-**Status:** Internal development — Stages 1–5 + Releases A–V (`#307`–`#384`). No standing listener; not production-approved.  
+**Status:** Internal development — Stages 1–5 + Releases A–W (`#307`–`#385`). No standing listener; not production-approved.  
 **Last updated:** 2026-12-20  
 **Governance:** `$0` incremental spend · zero external dependencies · synthetic/public data only · zero secrets · `systemd --user` template disabled · Cloudflare signal blueprint static only (not deployed) · `BO#458` admission hold active (`muse`/`vesper` 5-min `poll_only`, `wake_authority="NONE"`).
 
-For detailed narrative logs of earlier releases (A–T), see GitBook (`TJYWvAvxCyquoBTc5kVY`) and `#207` closeout comments; this roadmap stays concise so every PR updates it cleanly.
+For detailed narrative logs of earlier releases (A–T), see GitBook (`TJYWvAvxCyquoBTc5kVY`) and `#207` closeout comments; this roadmap stays concise (<25 KB) so every PR updates it cleanly.
 
 ## Merged Baseline Table (`main`)
 
@@ -40,9 +40,10 @@ For detailed narrative logs of earlier releases (A–T), see GitBook (`TJYWvAvxC
 | `#381` | Release S: fail-closed `relay_config.py`, DST/thread soak tests | `eb198974` | `success` (`50679164220`) |
 | `#382` | Release T: `release_manifest.py` (PEP 706), OS subprocess soak, runbook | `845680ff` | `success` (`50687262045`) |
 | `#383` | Release U: `webhook_dedupe.py`, fault matrix, doctor `23/23` + `--manifest`, CF blueprint (NOT deployed) | `eafde9b6` | `success` (`50693485140`) |
-| `#384` | Release V: `webhook_pipeline.py`, `bench_hot_paths.py`, `health_report.py`, doctor `26/26`, concise roadmap | *in PR* | automatic post-merge |
+| `#384` | Release V: `webhook_pipeline.py`, `bench_hot_paths.py`, `health_report.py`, doctor `26/26`, concise roadmap | `5fb5d99c` | `success` (`50701713015`) |
+| `#385` | Release W: WCAG 2.2 zero-JS web inbox UX + `/status`, CLI `--format table\|json` & exit-code help | *in PR* | automatic post-merge |
 
-## Confirmed `ldw-beats-01` Exact-Merge Proofs (O–U All Terminal `success`)
+## Confirmed `ldw-beats-01` Exact-Merge Proofs (O–V All Terminal `success`)
 
 - **O** (`dfe00e22`): run `50666930754` (`#207` comment `7894074729`)
 - **P** (`c3e34da4`): run `50668926888` (`#207` comment `7894074729`)
@@ -51,20 +52,19 @@ For detailed narrative logs of earlier releases (A–T), see GitBook (`TJYWvAvxC
 - **S** (`eb198974`): run `50679164220` (`#207` comment `7894524257`)
 - **T** (`845680ff`): run `50687262045` (`#207` comment `7895831948`)
 - **U** (`eafde9b6`): run `50693485140` (`#207` comment `7896782955`)
+- **V** (`5fb5d99c`): run `50701713015` (`#207` comment `7898235087`)
 
-All seven exact-merge runs (plus Secret Scan, JS CodeQL, and C# CodeQL) reached terminal `success` without redispatch. Note: automated CI host proofs do **not** supply missing author-excluded approving reviews or authorize a standing listener / production acceptance.
+All eight exact-merge runs (plus Secret Scan, JS CodeQL, and C# CodeQL) reached terminal `success` without redispatch. Note: automated CI host proofs do **not** supply missing author-excluded approving reviews or authorize a standing listener / production acceptance.
 
-## Release V Summary (Zero External Deps, `$0` Spend)
+## Release W Summary (Zero-JS UX, Accessibility & CLI Ergonomics)
 
-- **`webhook_pipeline.py` (+ `test_webhook_pipeline.py`):** Offline end-to-end contract tying `verify_standard_webhook()` / `verify_bearer_webhook()`, persisted digest-only `WebhookDedupeStore`, monotonic `EventSignaler` (+ optional `write_signal_snapshot()`), and redacted `relay_observability` audit events. Returns structured `202` (`ACCEPTED`) / `200` (`DUPLICATE_SUPPRESSED`) / `401` (`REJECTED`) with `wake_authority="NONE"`. Zero port binding, zero secret storage.
-- **`bench_hot_paths.py` (+ `test_bench_hot_paths.py`):** Zero-dep `time.perf_counter()` micro-benchmark (p50/p95/max ms + ops/s) covering `EventSignaler` atomic writes, `WebhookDedupeStore`, end-to-end `webhook_pipeline`, and `UnifiedRelayStore` (`DELETE` + `EXTRA`) in an isolated temp dir.
-- **`health_report.py` (+ `test_health_report.py`):** Single read-only operator snapshot (`ldw-relay-health-v1`) combining `relay_doctor.run_doctor()`, `relay_config.load_relay_config().to_safe_dict()`, optional `WebhookDedupeStore.summary()`, and optional `DeadLetterQueue.quarantine_summary()`, recursively redacted via `redact_sensitive()`.
-- **`relay_doctor.py`:** Registered all three new modules (`26/26` core modules).
-- **Roadmap compaction:** Replaced oversized 46 KB `ROADMAP.md` with this concise index so every PR commits cleanly.
+- **Research grounding:** Applied WCAG 2.2 (skip link 2.4.1, semantic landmarks, `:focus-visible` 2.4.7, `aria-current='page'`, minimum target sizes 2.5.8, native HTML over redundant ARIA) and `clig.dev` CLI ergonomics (`--format json|table`, `NO_COLOR`-safe ASCII markers, explicit exit codes `0`/`1`/`2`, actionable error hints).
+- **Loopback web inbox (`web_inbox_v0.py` + `test_web_inbox_v0.py`):** Zero-JS, strict CSP (`default-src 'none'`), loopback-only (still disabled by default). Added skip link (`#main` `tabindex='-1'`), `<header>`/`<nav>`/`<main>`/`<footer>`, clickable room links, total-unread summary badge, copy-friendly `.id-chip` (`user-select: all`), UTC timestamp formatting (`format_utc_timestamp()`), styled unauthenticated landing page, and read-only HTML `/status` view backed by `health_report.build_health_report()`.
+- **CLI ergonomics (`relay_cli.py`, `health_report.py`, `test_health_report.py`):** Added `--format json|table` (default `json` in `relay_cli.py` for script compatibility; default `table` in `health_report.py` with `--json` alias preserved), `NO_COLOR`-safe `[OK]`/`[WARN]`/`[ERR]` tags, aligned registry/config tables, exit-code epilogs, and degraded diagnostic hints.
 
 ## Open Owner Gates
 
-1. **Author-excluded review disposition** for Releases Q, R, S, T, U, and V (`#379`–`#384`) prior to any production-acceptance claim.
+1. **Author-excluded review disposition** for Releases Q–W (`#379`–`#385`) prior to any production-acceptance claim.
 2. **Grokbot webhook variant confirmation** (`whsec_` HMAC-SHA256 vs. Cursor-hosted `Authorization: Bearer`) — both verifiers + dedupe pipeline ready offline.
 3. **Optional loopback inbox smoke test** (`chat-relay/deploy/README.md`; disabled by default, `127.0.0.1` only).
 4. **Unified SQLite store decision** (keep separate DBs vs. opt into `LDW_UNIFIED_STORE_OPT_IN_V1` after read-only parity verification).
