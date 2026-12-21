@@ -1,6 +1,6 @@
 # LDW Chat Relay — Operator Runbook & Pre-Admission Checklist
 
-**Status:** Internal development baseline (**Releases A–Z**, zero external deps, `$0` spend, **no standing listener**).  
+**Status:** Internal development baseline (**Releases A–AB**, zero external deps, `$0` spend, **no standing listener**).  
 **Owner action checklist:** See [`OWNER_STEPS.md`](OWNER_STEPS.md) for copy-paste steps requiring your credentials or decisions.
 
 Use this runbook when verifying `chat-relay/` locally, on `ldw-beats-01`, or before admitting a Stage 3 pilot surface.
@@ -24,7 +24,7 @@ PYTHONPATH=chat-relay python3 chat-relay/relay_cli.py config-show --format table
 
 # 5. Single redacted health snapshot & isolated hot-path latency benchmark
 PYTHONPATH=chat-relay python3 chat-relay/health_report.py --format table
-PYTHONPATH=chat-relay python3 chat-relay/bench_hot_paths.py --iterations 25 --json
+PYTHONPATH=chat-relay python3 chat-relay/bench_hot_paths.py --iterations 25 --format table
 ```
 
 All operator CLIs support uniform `--format json|table` (with backward-compatible defaults and `--json` aliases), `NO_COLOR`-safe `[OK]`/`[WARN]`/`[ERR]` tags, and explicit exit codes (`0` OK, `1` degraded/failed, `2` usage/config error).
@@ -63,7 +63,7 @@ Recommended `$0` split: keep the durable SQLite store, mailbox, audit bundles, a
 
 ## 5. Pre-Admission Checklist (Owner-Gated)
 
-1. **Author-excluded review:** Record independent approving review on release PRs (`#379`–`#388`).
+1. **Author-excluded review:** Record independent approving review on release PRs (**Q–AB**, `#379`–`#391` + Release AB).
 2. **Grokbot webhook variant:** Confirm `whsec_` HMAC-SHA256 vs. Cursor-hosted `Authorization: Bearer` (both ready offline in `webhook_verify.py`).
 3. **Cloudflare Worker deploy (optional):** `deploy/cf-signal-worker/` is ready-to-deploy source only — NOT deployed live.
 4. **Muse-Vesper (`BO#458` hold):** Keep strictly `poll_only` at **5-min** floor (`300s`).

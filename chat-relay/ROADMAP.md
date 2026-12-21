@@ -1,6 +1,6 @@
 # LDW Chat Relay — Roadmap (`#207`)
 
-**Status:** Internal development — Stages 1–5 + Releases A–AA + BEATS read-only checks (`#307`–`#390` + Release AA). No standing listener; not production-approved.  
+**Status:** Internal development — Stages 1–5 + Releases A–AB + BEATS read-only checks (`#307`–`#391` + Release AB). No standing listener; not production-approved.  
 **Last updated:** 2026-12-20  
 **Quickstart for Eddie:** [`OWNER_STEPS.md`](OWNER_STEPS.md) (numbered copy-paste checklist, zero secrets).  
 **Governance:** `$0` incremental spend · zero external dependencies · synthetic/public data only · zero secrets · `systemd --user` template disabled · CF Worker signal package ready-to-deploy (NOT deployed live) · `BO#458` admission hold active (`muse`/`vesper` 5-min `poll_only`, `wake_authority="NONE"`).
@@ -45,10 +45,11 @@ Detailed logs of earlier releases (A–T) live in GitBook (`TJYWvAvxCyquoBTc5kVY
 | `#385` | Release W: WCAG 2.2 zero-JS web inbox UX + `/status`, CLI `--format table\|json` | `51ec47f5` | `success` (`50713348737`) |
 | `#386` | Release X: Uniform `--format json\|table` across 4 CLIs + print CSS | `5f3e68fe` | `success` (`50714994422`, 4/4 green) |
 | `#387` | Release Y: Hybrid `ldw-beats-01` + CF Worker signal package (NOT deployed), contract tests | `b5179360` | `success` (`50716289729`, 4/4 green) |
-| `#388` | Release Z: `cf_signal_client.py` (stdlib, zero-retry HOLD), `OWNER_STEPS.md`, doctor `27/27` | `1c36a980` | `50717321960` `queued` at `21:57 ET` (3/4 green) |
-| `#389` | CI: Add read-only `relay_doctor`, `health_report`, `pilot_check` to `ldw-beats-01` proof workflow | `d0647c9e` | automatic post-merge |
-| `#390` | Docs: Update `OWNER_STEPS.md` Step 4 + `ROADMAP.md` (O–Y terminal `success`, Z 3/4) | `5c8880e8` | automatic post-merge |
-| AA | Release AA: uniform `--format table\|json` in `bench_hot_paths.py` (8/8 CLIs done), WCAG 2.2 SC 1.4.10 reflow & 404 HTML error view in `web_inbox_v0.py`, `/status` API rooms hint | *in PR* | automatic post-merge |
+| `#388` | Release Z: `cf_signal_client.py` (stdlib, zero-retry HOLD), `OWNER_STEPS.md`, doctor `27/27` | `1c36a980` | `50717321960` `queued` at `22:27 ET` (3/4 green) |
+| `#389` | CI: Read-only `relay_doctor`, `health_report`, `pilot_check` on `ldw-beats-01` | `d0647c9e` | `50720264570` `queued` at `22:27 ET` (3/4 green) |
+| `#390` | Docs: `OWNER_STEPS.md` Step 4 + `ROADMAP.md` sync | `5c8880e8` | `50720721931` `queued` at `22:27 ET` (3/4 green) |
+| `#391` | Release AA: `bench_hot_paths.py` `--format table\|json` (8/8 CLIs), WCAG 2.2 reflow, `404`/`403` HTML, `/status` hint | `edfd3a12` | automatic post-merge |
+| AB | Release AB: `health_report.py` table parity (`Store Dir`/`Manifest`), `cf_signal_client.py` `isfinite` timeout guard, `web_inbox_v0.py` `?role=` nav + `/api/health` ETag `304`, docs audit | *in PR* | automatic post-merge |
 
 ## Confirmed `ldw-beats-01` Exact-Merge Proofs (O–Y All Terminal `success`)
 
@@ -56,7 +57,7 @@ Detailed logs of earlier releases (A–T) live in GitBook (`TJYWvAvxCyquoBTc5kVY
 - **W** (`51ec47f5`): BEATS `50713348737`, Secret Scan `50713349096`, JS CodeQL `50713349059`, C# CodeQL `50713348708` — all terminal `success` (`#207` comment `7899744459`).
 - **X** (`5f3e68fe`): BEATS `50714994422`, Secret Scan `50714994837`, JS CodeQL `50714994772`, C# CodeQL `50714994468` — all terminal `success` (`#207` comment `7900080770`, `21:57 ET`).
 - **Y** (`b5179360`): BEATS `50716289729`, Secret Scan `50716290086`, JS CodeQL `50716290090`, C# CodeQL `50716289888` — all terminal `success` (`#207` comment `7900080770`, `21:57 ET`).
-- **Z** (`1c36a980`): Secret Scan `50717322317`, JS CodeQL `50717322290`, C# CodeQL `50717321921` (`success`); BEATS `50717321960` (`queued` at `21:57 ET`, `#207` comment `7900080770`).
+- **Z** (`1c36a980`), **`#389`** (`d0647c9e`), **`#390`** (`5c8880e8`): Secret Scan & JS/C# CodeQL `success`; BEATS `50717321960`, `50720264570`, `50720721931` `queued` at `22:27 ET` (`#207` comment `7900582005`). **`#391`** (`edfd3a12`): triggered post-merge.
 
 Automated CI host proofs do **not** supply missing author-excluded approving reviews or authorize a standing listener / production acceptance.
 
@@ -75,4 +76,4 @@ See [`OWNER_STEPS.md`](OWNER_STEPS.md) for copy-paste steps on all 5 gates:
 2. Optional Muse-Vesper `>=5s` ETag hook pointing at `/signal/<room>`.
 3. Grokbot webhook variant confirmation (`whsec_` vs. Bearer).
 4. Optional manual local health check / `UnifiedRelayStore` restore drill (read-only checks now automatic on `ldw-beats-01` via `#389`).
-5. Author-excluded review disposition for Releases Q–AA (`#379`–`#388`, `#389`/`#390`, Release AA).
+5. Author-excluded review disposition for Releases Q–AB (`#379`–`#391` + Release AB).

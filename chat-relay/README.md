@@ -56,7 +56,7 @@ Gate D: non-GitHub IR candidates may carry a separately verifiable immutable art
 
 Related authority: infrastructure-tools #207, #43, #52; business-operations #470, #720. Source merge would not authorize deployment, plugin installation, remote message exposure, new privileged authority or spending. Target incremental cash: $0.
 
-## Module & Operator CLI Map (Release Z)
+## Module & Operator CLI Map (Release AB)
 
 All modules are Python 3.11+ standard-library only (`$0` incremental spend, zero external dependencies, synthetic/public data only, zero secrets committed, no standing listener started).
 
@@ -79,7 +79,13 @@ PYTHONPATH=chat-relay python3 chat-relay/pilot_check.py --surface all --format t
 
 # Single redacted health snapshot & hot-path benchmark
 PYTHONPATH=chat-relay python3 chat-relay/health_report.py --format table
-PYTHONPATH=chat-relay python3 chat-relay/bench_hot_paths.py --iterations 25 --json
+PYTHONPATH=chat-relay python3 chat-relay/bench_hot_paths.py --iterations 25 --format table
+
+# Release manifest generation & verification (PEP 706 safe tar)
+PYTHONPATH=chat-relay python3 chat-relay/release_manifest.py verify --root chat-relay --manifest /tmp/chat-relay-manifest.json --format table
+
+# Optional Cloudflare Worker signal client (requires LDW_SIGNAL_WORKER_URL)
+PYTHONPATH=chat-relay python3 chat-relay/cf_signal_client.py health --format table
 
 # Opt-in unified store CLI (status, verify-parity, verify-integrity, compact, backup, verify-restore)
 PYTHONPATH=chat-relay python3 chat-relay/unified_store_cli.py --help

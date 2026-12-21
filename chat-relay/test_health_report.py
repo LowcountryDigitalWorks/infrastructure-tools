@@ -81,6 +81,49 @@ class TestHealthReport(unittest.TestCase):
         self.assertIn("[OK] READY_READ_ONLY", buf_tbl.getvalue())
         self.assertIn("Wake Authority", buf_tbl.getvalue())
 
+    def test_format_human_includes_store_dir_and_manifest_when_present(self) -> None:
+        report = {
+            "ok": True,
+            "status": "READY_READ_ONLY",
+            "correlation_id": "corr-1",
+            "wake_authority": "NONE",
+            "standing_listener_started": False,
+            "doctor": {
+                "loaded_modules": 27,
+                "total_modules": 27,
+                "registry_bindings": 8,
+                "poll_only_ok": True,
+                "wake_none_ok": True,
+                "warnings": [],
+                "store_dir": {
+                    "ok": True,
+                    "exists": True,
+                    "sqlite_files": ["a.sqlite"],
+                    "symlinks": [],
+                },
+                "manifest": {
+                    "ok": True,
+                    "error": None,
+                    "missing": [],
+                    "modified": [],
+                    "unexpected": [],
+                    "symlinks": [],
+                },
+            },
+            "config": {"ok": True, "error": None},
+            "webhook_dedupe": None,
+            "dead_letter": None,
+        }
+        human = _format_human(report)
+        self.assertIn("Store Dir", human)
+        self.assertIn("sqlite=1", human)
+        self.assertIn("Manifest", human)
+        self.assertIn("missing=0", human)
+
+        report["doctor"]["manifest"] = {"ok": False, "error": "BAD_JSON"}
+        human_err = _format_human(report)
+        self.assertIn("error=BAD_JSON", human_err)
+
 
 if __name__ == "__main__":
     unittest.main()
