@@ -1,7 +1,7 @@
 # LDW Chat Relay — Roadmap (`#207`)
 
-**Status:** Internal development — Stages 1–5 + Releases A–AD (`#307`–`#393` + Release AD). Turnkey server & CF Worker scripts ready; not auto-started or live-deployed.  
-**Last updated:** 2026-12-20  
+**Status:** Internal development — Stages 1–5 + Releases A–AE (`#307`–`#394` + Release AE). Turnkey server & CF Worker scripts ready; not auto-started or live-deployed.  
+**Last updated:** 2026-12-21  
 **Quickstart for Eddie:** [`OWNER_STEPS.md`](OWNER_STEPS.md) (two 1-command turnkey blocks, zero secrets).  
 **Governance:** `$0` incremental spend · zero external dependencies · synthetic/public data only · zero secrets · `systemd --user` service NOT auto-started · CF Worker NOT deployed from sandbox · `BO#458` admission hold active (`muse`/`vesper` 5-min `poll_only`, `wake_authority="NONE"`).
 
@@ -35,7 +35,8 @@ Detailed logs of earlier releases (A–T) live in GitBook (`TJYWvAvxCyquoBTc5kVY
 | `#391` | Release AA: `bench_hot_paths.py` `--format table\|json` (8/8 CLIs), WCAG 2.2 reflow, `404`/`403` HTML | `edfd3a12` | `50721927333` `queued` (`22:59 ET`) |
 | `#392` | Release AB: `health_report.py` table parity, `cf_signal_client.py` timeout guard, `?role=` nav + ETag `304`, docs audit | `72d48da7` | `50724553300` `queued` (`22:59 ET`) |
 | `#393` | Release AC: `relay_server.py` (`28/28`), `test_relay_server.py`, turnkey `setup_cf_worker.sh` & `setup_relay_server.sh`, simplified `OWNER_STEPS.md` | `83b2fdd6` | automatic post-merge |
-| AD | Release AD: wired `web_inbox_v0` HTML (`GET /`, `/inbox`, `?q=` search), `render_error_html` fix, `--local-readonly-inbox` loopback flag, concurrent/fault tests | *in PR* | automatic post-merge |
+| `#394` | Release AD: wired `web_inbox_v0` HTML (`GET /`, `/inbox`, `?q=` search), `render_error_html` fix, `--local-readonly-inbox` loopback flag, concurrent/fault tests | `11a827e6` | automatic post-merge |
+| AE | Release AE: `relay_tokens.py` (`29/29`), `previous_tokens` grace-window auth in `relay_server.py`, `setup_relay_server.sh` & docs audit | *in PR* | automatic post-merge |
 
 ## Confirmed `ldw-beats-01` Exact-Merge Proofs (`22:59 ET`, `#207` comment `7901087129`)
 
@@ -64,4 +65,4 @@ See [`OWNER_STEPS.md`](OWNER_STEPS.md) for the two 1-command blocks:
 2. Run `bash chat-relay/deploy/setup_relay_server.sh [--start]` on `ldw-beats-01` to install/start `ldw-relay-server.service`.
 3. Paste Muse-Vesper `>=5s` ETag hook prompt (`BO#458` 5-min `poll_only` floor remains active).
 4. Confirm Grokbot webhook variant (`whsec_` HMAC vs. Cursor Bearer).
-5. Author-excluded review disposition for Releases **Q–AD** (`#379`–`#393` + Release AD).
+5. Author-excluded review disposition for Releases **Q–AE** (`#379`–`#394` + Release AE).
