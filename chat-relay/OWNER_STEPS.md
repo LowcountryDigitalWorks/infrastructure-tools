@@ -20,7 +20,7 @@ bash chat-relay/deploy/cf-signal-worker/setup_cf_worker.sh
 
 ## Command 2 — Set Up & Start the Relay Server on `ldw-beats-01`
 
-Creates `~/.config/ldw-relay/` (`0700`), writes SHA-256 digest-only `tokens.json` (`0600`), saves one-time generated role tokens in `~/.config/ldw-relay/generated-role-tokens.txt` (`0600` — move to your password manager and delete), creates `relay.env` (`0600`), auto-imports `cf-signal.env` if Command 1 ran first, and installs a hardened least-privilege `systemd --user` unit bound strictly to `127.0.0.1:8787`:
+Creates `~/.config/ldw-relay/` (`0700`), writes SHA-256 digest-only `tokens.json` (`0600`) via `relay_tokens.py`, saves one-time generated role tokens in `~/.config/ldw-relay/generated-role-tokens.txt` (`0600` — move to your password manager and delete), creates `relay.env` (`0600`), auto-imports `cf-signal.env` if Command 1 ran first, and installs a hardened least-privilege `systemd --user` unit bound strictly to `127.0.0.1:8787`:
 
 ```bash
 # Configure only (does NOT start automatically):
@@ -48,9 +48,22 @@ Check your Grokbot Routine Webhook settings screen and reply on [`#207`](https:/
 - **Option A (`whsec_` HMAC):** Headers `webhook-signature` + `webhook-id` + `webhook-timestamp` and a secret starting with `whsec_`.
 - **Option B (Cursor Bearer):** Standard `Authorization: Bearer <token>` header.
 
-### Author-Excluded PR Review Disposition (`Q–AC`)
+### Token Rotation & Revocation (`relay_tokens.py`)
 
-Releases `Q–AC` (`#379`–`#392` + Release AC) need an independent author-excluded review (not Copilot quota-unavailable comments) before any production-acceptance claim.
+```bash
+# List digest prefixes (never prints plaintext secrets):
+PYTHONPATH=chat-relay python3 chat-relay/relay_tokens.py list --tokens-file ~/.config/ldw-relay/tokens.json --format table
+
+# Zero-downtime rotation with 1-hour overlap grace window:
+PYTHONPATH=chat-relay python3 chat-relay/relay_tokens.py rotate --tokens-file ~/.config/ldw-relay/tokens.json --role gm-dot --grace-seconds 3600 --out-secret-file ~/.config/ldw-relay/rotated-gm-dot.txt
+
+# Immediate revocation (clears active and grace digests):
+PYTHONPATH=chat-relay python3 chat-relay/relay_tokens.py revoke --tokens-file ~/.config/ldw-relay/tokens.json --role gm-dot
+```
+
+### Author-Excluded PR Review Disposition (`Q–AE`)
+
+Releases `Q–AE` (`#379`–`#394` + Release AE) need an independent author-excluded review (not Copilot quota-unavailable comments) before any production-acceptance claim.
 
 ### What Runs Automatically / Stays Parked
 

@@ -60,45 +60,18 @@ umask 077
 mkdir -p "${CONFIG_DIR}" "${DATA_DIR}" "${SYSTEMD_DIR}"
 chmod 700 "${CONFIG_DIR}" "${DATA_DIR}"
 
-echo "[1/3] Preparing ${TOKENS_FILE} (SHA-256 digests only)..."
+echo "[1/3] Preparing ${TOKENS_FILE} (SHA-256 digests only via relay_tokens.py)..."
 if [[ ! -f "${TOKENS_FILE}" ]]; then
-  RAW_GM_DOT="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
-  RAW_GEMINI="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
-  RAW_MUSE="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
-  RAW_VESPER="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
-
-  python3 - "${TOKENS_FILE}" "${ROOM_ID}" "${RAW_GM_DOT}" "${RAW_GEMINI}" "${RAW_MUSE}" "${RAW_VESPER}" <<'PY'
-import hashlib, json, sys
-from pathlib import Path
-
-out_path, room_id, tok_gm, tok_gem, tok_muse, tok_ves = sys.argv[1:7]
-
-def digest(tok: str) -> str:
-    return hashlib.sha256(tok.encode("utf-8")).hexdigest()
-
-doc = {
-    "schema_version": "ldw-relay-tokens-v1",
-    "bindings": [
-        {"role": "gm-dot", "principal_id": "gm-dot", "token_sha256": digest(tok_gm), "allowed_rooms": [room_id]},
-        {"role": "gemini", "principal_id": "gemini", "token_sha256": digest(tok_gem), "allowed_rooms": [room_id]},
-        {"role": "muse", "principal_id": "muse", "token_sha256": digest(tok_muse), "allowed_rooms": [room_id]},
-        {"role": "vesper", "principal_id": "vesper", "token_sha256": digest(tok_ves), "allowed_rooms": [room_id]},
-    ],
-}
-Path(out_path).write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
-PY
-  chmod 600 "${TOKENS_FILE}"
-  # Save generated role tokens once in a 0600 local file for the owner to move to a password manager.
   SECRETS_HANDOFF="${CONFIG_DIR}/generated-role-tokens.txt"
-  cat > "${SECRETS_HANDOFF}" <<EOF
-# Move these into your password manager and delete this file.
-# NEVER commit or paste into chat/GitHub.
-gm-dot=${RAW_GM_DOT}
-gemini=${RAW_GEMINI}
-muse=${RAW_MUSE}
-vesper=${RAW_VESPER}
-EOF
-  chmod 600 "${SECRETS_HANDOFF}"
+  for ROLE in gm-dot gemini muse vesper; do
+    PYTHONPATH="${REPO_DIR}/chat-relay" python3 "${REPO_DIR}/chat-relay/relay_tokens.py" issue \
+      --tokens-file "${TOKENS_FILE}" \
+      --role "${ROLE}" \
+      --room "${ROOM_ID}" \
+      --out-secret-file "${SECRETS_HANDOFF}" \
+      --append-secret
+  done
+  chmod 600 "${TOKENS_FILE}" "${SECRETS_HANDOFF}"
   echo "      Created digest file and one-time handoff file: ${SECRETS_HANDOFF} (0600)"
 else
   echo "      Reusing existing ${TOKENS_FILE}"
@@ -183,5 +156,7 @@ echo "  Start:    systemctl --user enable --now ${UNIT_NAME}"
 echo "  Status:   systemctl --user status ${UNIT_NAME}"
 echo "  Logs:     journalctl --user -u ${UNIT_NAME} -f"
 echo "  Health:   curl -sf http://127.0.0.1:${PORT}/health"
+echo "  Tokens:   PYTHONPATH=${REPO_DIR}/chat-relay python3 ${REPO_DIR}/chat-relay/relay_tokens.py list --tokens-file ${TOKENS_FILE}"
+echo "  Rotate:   PYTHONPATH=${REPO_DIR}/chat-relay python3 ${REPO_DIR}/chat-relay/relay_tokens.py rotate --tokens-file ${TOKENS_FILE} --role <role> --grace-seconds 3600"
 echo "  Stop:     systemctl --user stop ${UNIT_NAME}"
 echo "  Rollback: systemctl --user disable --now ${UNIT_NAME} && rm -f ${UNIT_FILE}"

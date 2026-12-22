@@ -178,6 +178,20 @@ def load_token_bindings(tokens_path: str | Path) -> tuple[BearerRoleBinding, ...
             raise RelayError(400, "DUPLICATE_ROLE_BINDING")
         seen_roles.add(binding.role)
         bindings.append(binding)
+        prev_entries = item.get("previous_tokens")
+        if prev_entries is not None:
+            if not isinstance(prev_entries, list):
+                raise RelayError(400, "INVALID_TOKENS_SCHEMA")
+            for prev in prev_entries:
+                if not isinstance(prev, dict):
+                    raise RelayError(400, "INVALID_TOKENS_SCHEMA")
+                if "token" in prev or "bearer" in prev or "secret" in prev:
+                    raise RelayError(400, "PLAINTEXT_TOKEN_FORBIDDEN")
+                prev_kwargs = dict(kwargs)
+                prev_kwargs["token_sha256"] = prev.get("token_sha256")
+                prev_kwargs["expires_at"] = prev.get("expires_at")
+                prev_kwargs["active"] = bool(active)
+                bindings.append(BearerRoleBinding(**prev_kwargs))
     return tuple(bindings)
 
 

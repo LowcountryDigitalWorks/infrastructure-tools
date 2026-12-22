@@ -1,6 +1,6 @@
 # LDW Chat Relay — Operator Runbook & Pre-Admission Checklist
 
-**Status:** Internal development baseline (**Releases A–AC**, zero external deps, `$0` spend, **turnkey scripts ready; NOT auto-started or deployed**).  
+**Status:** Internal development baseline (**Releases A–AE**, zero external deps, `$0` spend, **turnkey scripts ready; NOT auto-started or deployed**).  
 **Owner action checklist:** See [`OWNER_STEPS.md`](OWNER_STEPS.md) for the two 1-command setup scripts.
 
 Use this runbook when verifying `chat-relay/` locally, on `ldw-beats-01`, or before admitting a Stage 3 pilot surface.
@@ -16,7 +16,7 @@ env -u PYTHONPATH python3 -W error::ResourceWarning -m unittest discover -s chat
 # 2. Syntax-check turnkey deploy scripts
 bash -n chat-relay/deploy/cf-signal-worker/setup_cf_worker.sh chat-relay/deploy/setup_relay_server.sh
 
-# 3. Read-only runtime, config, module (28/28), and SQLite quick_check diagnostics
+# 3. Read-only runtime, config, module (29/29), and SQLite quick_check diagnostics
 PYTHONPATH=chat-relay python3 chat-relay/relay_doctor.py --format table --strict
 
 # 4. Synthetic end-to-end pilot & hardening smoke (9/9 surfaces + Stage 4/5 + Hardening)
@@ -36,7 +36,7 @@ All non-server operator CLIs support uniform `--format json|table` (with backwar
 
 - **Cloudflare Signal Worker (`$0/mo`):** `bash chat-relay/deploy/cf-signal-worker/setup_cf_worker.sh` (note: `chmod +x` if executing directly).
 - **`ldw-beats-01` Relay HTTP Server (`127.0.0.1:8787`, `systemd --user`):** `bash chat-relay/deploy/setup_relay_server.sh` (pass `--start` only when ready to start).
-- **`relay_server.py` endpoints:** `GET /health` (`ETag`/`304`), `GET /status` (zero-JS HTML, strict CSP), `GET /api/rooms`, `GET /api/rooms/<room_id>/messages`, `POST /api/rooms/<room_id>/messages` (digest-only bearer auth, `8 KiB` body / `16 KiB` JSON cap, capture-before-ACK). Never binds `0.0.0.0` / `::`.
+- **`relay_server.py` endpoints:** `GET /`, `GET /inbox` (zero-JS HTML inbox with `?q=` search; Bearer auth or loopback-only `--local-readonly-inbox`), `GET /health` (`ETag`/`304`), `GET /status` (zero-JS HTML, strict CSP), `GET /api/rooms`, `GET /api/rooms/<room_id>/messages`, `POST /api/rooms/<room_id>/messages` (digest-only bearer auth, `8 KiB` body / `16 KiB` JSON cap, capture-before-ACK). Never binds `0.0.0.0` / `::`.
 
 ## 3. Release Manifest & Drift Verification
 
@@ -44,6 +44,14 @@ All non-server operator CLIs support uniform `--format json|table` (with backwar
 PYTHONPATH=chat-relay python3 chat-relay/release_manifest.py generate --root chat-relay --out /tmp/chat-relay-manifest.json
 PYTHONPATH=chat-relay python3 chat-relay/release_manifest.py verify --root chat-relay --manifest /tmp/chat-relay-manifest.json --format table
 PYTHONPATH=chat-relay python3 chat-relay/relay_doctor.py --strict --manifest /tmp/chat-relay-manifest.json --format table
+```
+
+## 3b. Zero-Secret Token Rotation & Revocation (`relay_tokens.py`)
+
+```bash
+PYTHONPATH=chat-relay python3 chat-relay/relay_tokens.py list --tokens-file ~/.config/ldw-relay/tokens.json --format table
+PYTHONPATH=chat-relay python3 chat-relay/relay_tokens.py rotate --tokens-file ~/.config/ldw-relay/tokens.json --role <role> --grace-seconds 3600 --out-secret-file /tmp/<role>-rotated.txt
+PYTHONPATH=chat-relay python3 chat-relay/relay_tokens.py revoke --tokens-file ~/.config/ldw-relay/tokens.json --role <role>
 ```
 
 ## 4. SQLite Compaction, Backup & Isolated Restore Drill
@@ -58,7 +66,7 @@ PYTHONPATH=chat-relay python3 chat-relay/unified_store_cli.py verify-restore --b
 
 ## 5. Pre-Admission Checklist (Owner-Gated)
 
-1. **Author-excluded review:** Record independent approving review on release PRs (**Q–AC**, `#379`–`#392` + Release AC).
+1. **Author-excluded review:** Record independent approving review on release PRs (**Q–AE**, `#379`–`#394` + Release AE).
 2. **Grokbot webhook variant:** Confirm `whsec_` HMAC-SHA256 vs. Cursor-hosted `Authorization: Bearer` (both ready offline in `webhook_verify.py`).
 3. **Cloudflare Worker deploy:** Run `setup_cf_worker.sh` from your terminal (NOT deployed from cloud sandbox).
 4. **Muse-Vesper (`BO#458` hold):** Keep strictly `poll_only` at **5-min** floor (`300s`).
