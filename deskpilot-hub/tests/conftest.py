@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -25,7 +26,7 @@ class HubClient:
         self.port = port
 
     def request(self, method: str, path: str, body: bytes | None = None, headers: dict | None = None):
-        conn = HTTPConnection(self.host, self.port, timeout=5)
+        conn = HTTPConnection(self.host, self.port, timeout=30 if os.name == "nt" else 5)
         try:
             conn.request(method, path, body=body, headers=headers or {})
             response = conn.getresponse()
