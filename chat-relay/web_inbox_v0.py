@@ -694,9 +694,9 @@ def main(argv: list[str] | None = None) -> int:
     except RelayError as exc:
         print(f"[ERR] {exc.code}: refusing non-loopback bind host", file=sys.stderr)
         return 2
-    secret_env = os.environ.get("LDW_RELAY_MASTER_SECRET")
+    secret_env = os.environ.get("RELAY_MASTER_SECRET")
     if not secret_env:
-        print("[ERR] LDW_RELAY_MASTER_SECRET environment variable is required", file=sys.stderr)
+        print("[ERR] RELAY_MASTER_SECRET environment variable is required", file=sys.stderr)
         return 2
     messenger = Stage2Messenger(
         secret_env.encode("utf-8"), Path(args.journal_dir), opt_in=STAGE2_OPT_IN
