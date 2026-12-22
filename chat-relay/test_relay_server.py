@@ -15,8 +15,10 @@ from durable_mailbox import OPT_IN as STAGE2_OPT_IN
 from frontdoor_bearer import BearerRoleBinding, digest_bearer_token
 from relay import RelayError
 from relay_server import (
+    DEFAULT_PORT,
     HardenedRelayHTTPServer,
     RelayServerApp,
+    build_arg_parser,
     load_token_bindings,
     main,
     validate_bind_host,
@@ -58,6 +60,15 @@ class TestRelayServerValidation(unittest.TestCase):
             with self.assertRaises(RelayError) as ctx:
                 load_token_bindings(p)
             self.assertEqual(ctx.exception.code, "PLAINTEXT_TOKEN_FORBIDDEN")
+
+    def test_default_port_and_secret_env(self) -> None:
+        self.assertEqual(DEFAULT_PORT, 8788)
+        args = build_arg_parser().parse_args([
+            "--store-dir", "/tmp/synthetic-store",
+            "--tokens-file", "/tmp/synthetic-tokens.json",
+        ])
+        self.assertEqual(args.port, 8788)
+        self.assertEqual(args.secret_env, "RELAY_MASTER_SECRET")
 
     def test_main_refuses_non_loopback_without_flag(self) -> None:
         with tempfile.TemporaryDirectory() as td:
