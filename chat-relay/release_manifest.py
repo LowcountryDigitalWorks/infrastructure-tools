@@ -89,10 +89,10 @@ def _collect_tree(
     excluded_suffixes: frozenset[str] = DEFAULT_EXCLUDED_SUFFIXES,
     allow_symlinks: bool = False,
 ) -> tuple[dict[str, dict[str, Any]], list[str]]:
-    if not root.exists() or not root.is_dir():
-        raise ManifestError(f"Root directory does not exist: {root}")
     if root.is_symlink():
         raise ManifestError(f"Root directory must not be a symlink: {root}")
+    if not root.exists() or not root.is_dir():
+        raise ManifestError(f"Root directory does not exist: {root}")
 
     entries: dict[str, dict[str, Any]] = {}
     symlinks_seen: list[str] = []
@@ -292,6 +292,41 @@ def verify_manifest(
     }
 
 
+def _inspect_tarfile(
+    tf: tarfile.TarFile,
+    *,
+    max_members: int = 500,
+    max_total_bytes: int = 50 * 1024 * 1024,
+) -> list[tarfile.TarInfo]:
+    """Validate open tarfile members (blocks traversal, links, devices, negative sizes)."""
+    safe_members: list[tarfile.TarInfo] = []
+    total_bytes = 0
+    members = tf.getmembers()
+    if len(members) > max_members:
+        raise ManifestError(
+            f"Archive member count {len(members)} exceeds limit {max_members}"
+        )
+    for m in members:
+        if m.issym() or m.islnk():
+            raise ManifestError(f"Tar link member refused: {m.name!r}")
+        if m.ischr() or m.isblk() or m.isfifo() or m.isdev():
+            raise ManifestError(f"Tar special/device member refused: {m.name!r}")
+        if not (m.isfile() or m.isdir()):
+            raise ManifestError(f"Unsupported tar member type: {m.name!r}")
+        if m.size < 0:
+            raise ManifestError(f"Negative tar member size refused: {m.name!r}")
+        norm_name = m.name.rstrip("/") if m.isdir() and m.name != "." else m.name
+        if norm_name != ".":
+            _validate_rel_posix(norm_name)
+        total_bytes += m.size
+        if total_bytes > max_total_bytes:
+            raise ManifestError(
+                f"Archive uncompressed size exceeds limit {max_total_bytes}"
+            )
+        safe_members.append(m)
+    return safe_members
+
+
 def inspect_tar_archive(
     tar_path: str | Path,
     *,
@@ -299,31 +334,10 @@ def inspect_tar_archive(
     max_total_bytes: int = 50 * 1024 * 1024,
 ) -> list[tarfile.TarInfo]:
     """Validate tar members before extraction (blocks traversal, links, devices)."""
-    safe_members: list[tarfile.TarInfo] = []
-    total_bytes = 0
     with tarfile.open(tar_path, "r:*") as tf:
-        members = tf.getmembers()
-        if len(members) > max_members:
-            raise ManifestError(
-                f"Archive member count {len(members)} exceeds limit {max_members}"
-            )
-        for m in members:
-            if m.issym() or m.islnk():
-                raise ManifestError(f"Tar link member refused: {m.name!r}")
-            if m.ischr() or m.isblk() or m.isfifo() or m.isdev():
-                raise ManifestError(f"Tar special/device member refused: {m.name!r}")
-            if not (m.isfile() or m.isdir()):
-                raise ManifestError(f"Unsupported tar member type: {m.name!r}")
-            norm_name = m.name.rstrip("/") if m.isdir() and m.name != "." else m.name
-            if norm_name != ".":
-                _validate_rel_posix(norm_name)
-            total_bytes += m.size
-            if total_bytes > max_total_bytes:
-                raise ManifestError(
-                    f"Archive uncompressed size exceeds limit {max_total_bytes}"
-                )
-            safe_members.append(m)
-    return safe_members
+        return _inspect_tarfile(
+            tf, max_members=max_members, max_total_bytes=max_total_bytes
+        )
 
 
 def extract_tar_safely(
@@ -334,14 +348,14 @@ def extract_tar_safely(
     max_total_bytes: int = 50 * 1024 * 1024,
 ) -> dict[str, Any]:
     """Extract a validated tar archive using PEP 706 ``filter='data'``."""
-    safe_members = inspect_tar_archive(
-        tar_path, max_members=max_members, max_total_bytes=max_total_bytes
-    )
     dest = Path(dest_dir)
     dest.mkdir(parents=True, exist_ok=True, mode=0o700)
     dest_resolved = dest.resolve()
     supports_filter = "filter" in inspect.signature(tarfile.TarFile.extract).parameters
     with tarfile.open(tar_path, "r:*") as tf:
+        safe_members = _inspect_tarfile(
+            tf, max_members=max_members, max_total_bytes=max_total_bytes
+        )
         for m in safe_members:
             if supports_filter:
                 tf.extract(m, path=dest, filter="data")

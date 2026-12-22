@@ -88,6 +88,14 @@ class RelayObservabilityTests(unittest.TestCase):
         self.assertEqual(sink.snapshot(), [])
 
 
+    def test_rejects_nonfinite_timestamp_and_fields(self):
+        import math
+        from relay_observability import format_event_jsonl
+        with self.assertRaises(ValueError):
+            format_event_jsonl("bad_ts", clock=lambda: math.nan)
+        with self.assertRaises(ValueError):
+            format_event_jsonl("bad_field", fields={"x": math.inf})
+
 if __name__ == "__main__":
     unittest.main()
 

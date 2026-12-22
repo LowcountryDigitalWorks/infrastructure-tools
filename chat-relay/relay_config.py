@@ -90,7 +90,7 @@ class RelayConfig:
 
 def _parse_int_bounded(key: str, raw: str, min_val: int, max_val: int) -> int:
     text = raw.strip()
-    if not text or not re.fullmatch(r"-?\d+", text):
+    if not text or not re.fullmatch(r"-?[0-9]+", text):
         raise ConfigError(f"{key} must be an integer within [{min_val}, {max_val}]")
     value = int(text)
     if value < min_val or value > max_val:
@@ -113,7 +113,7 @@ def _validate_timezone(key: str, raw: str) -> str:
         raise ConfigError(f"{key} must be a non-empty IANA timezone name")
     try:
         ZoneInfo(tz_name)
-    except ZoneInfoNotFoundError as exc:
+    except (ZoneInfoNotFoundError, ValueError) as exc:
         raise ConfigError(f"{key} is not a recognized IANA timezone") from exc
     return tz_name
 

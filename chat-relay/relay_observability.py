@@ -16,6 +16,7 @@ external logging frameworks or network egress:
 from __future__ import annotations
 
 import json
+import math
 import re
 import secrets
 import time
@@ -133,6 +134,8 @@ def format_event_jsonl(
     if type(component) is not str or not _EVENT_NAME_RE.match(component):
         raise ValueError("invalid component name")
     ts = float(clock()) if clock is not None else time.time()
+    if not math.isfinite(ts):
+        raise ValueError("timestamp must be finite")
     cid = correlation_id if correlation_id is not None else new_correlation_id()
     safe_fields = (
         redact_sensitive(fields, extra_secrets=extra_secrets)
@@ -149,7 +152,9 @@ def format_event_jsonl(
         "wake_authority": "NONE",
         "fields": safe_fields,
     }
-    return json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return json.dumps(
+        record, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False
+    )
 
 
 class JsonlEventSink:
@@ -240,7 +245,7 @@ class RotatingJsonlFileSink:
         for idx in range(self._backup_count - 1, 0, -1):
             src = self._path.with_name(f"{self._path.name}.{idx}")
             dst = self._path.with_name(f"{self._path.name}.{idx + 1}")
-            if src.exists():
+            if src.exists() and not src.is_symlink():
                 src.replace(dst)
         if self._path.exists() and not self._path.is_symlink():
             first = self._path.with_name(f"{self._path.name}.1")
@@ -257,7 +262,7 @@ class RotatingJsonlFileSink:
     ) -> str:
         import os
         import stat
-        from posix_open_safe import advisory_file_lock, fsync_directory, open_safe_dir, supports_posix_nofollow
+        from posix_open_safe import advisory_file_lock, open_safe_dir, supports_posix_nofollow
 
         line = format_event_jsonl(
             event,
@@ -287,6 +292,8 @@ class RotatingJsonlFileSink:
                 with open_safe_dir(self._path.parent) as dir_fd:
                     fd = os.open(self._path.name, flags, 0o600, dir_fd=dir_fd)
                     try:
+                        if not stat.S_ISREG(os.fstat(fd).st_mode):
+                            raise ValueError("refusing non-regular log target")
                         os.fchmod(fd, 0o600)
                         view = memoryview(encoded)
                         while view:
@@ -297,7 +304,7 @@ class RotatingJsonlFileSink:
                         os.fsync(fd)
                     finally:
                         os.close(fd)
-                    fsync_directory(self._path.parent)
+                    os.fsync(dir_fd)
             else:
                 with self._path.open("ab") as fh:
                     fh.write(encoded)

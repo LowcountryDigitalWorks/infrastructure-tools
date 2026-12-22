@@ -182,5 +182,33 @@ class TestReleaseManifest(unittest.TestCase):
             self.assertIn("Expected", buf_v.getvalue())
 
 
+    def test_broken_root_symlink_and_negative_tar_size_refused(self):
+        import io
+        import release_manifest
+        with tempfile.TemporaryDirectory() as tmp:
+            if os.name == "posix":
+                broken = Path(tmp) / "broken_root"
+                broken.symlink_to(Path(tmp) / "does_not_exist")
+                with self.assertRaises(release_manifest.ManifestError) as ctx:
+                    release_manifest.generate_manifest(broken)
+                self.assertIn("symlink", str(ctx.exception).lower())
+
+            # Validate negative tar member size is refused by _inspect_tarfile.
+            fake_tar = Path(tmp) / "neg.tar"
+            with tarfile.open(fake_tar, "w") as tf:
+                info = tarfile.TarInfo("a.txt")
+                info.size = 1
+                tf.addfile(info, io.BytesIO(b"x"))
+            with tarfile.open(fake_tar, "r") as tf:
+                orig_getmembers = tf.getmembers
+                def _neg_members():
+                    ms = orig_getmembers()
+                    ms[0].size = -1
+                    return ms
+                tf.getmembers = _neg_members
+                with self.assertRaises(release_manifest.ManifestError) as ctx:
+                    release_manifest._inspect_tarfile(tf)
+                self.assertIn("Negative", str(ctx.exception))
+
 if __name__ == "__main__":
     unittest.main()

@@ -95,6 +95,22 @@ class AtomicWriteBytesTests(unittest.TestCase):
             self.assertEqual(ctx.exception.status, 403)
             self.assertEqual(victim.read_bytes(), b"keep-me")
 
+    def test_advisory_file_lock_rejects_nonfinite_timing(self):
+        import math
+        from posix_open_safe import advisory_file_lock
+        with tempfile.TemporaryDirectory() as tmp:
+            lp = Path(tmp) / "t.lock"
+            for bad_timeout in (math.nan, math.inf, -math.inf):
+                with self.assertRaises(RelayError) as ctx:
+                    with advisory_file_lock(lp, timeout_s=bad_timeout):
+                        pass
+                self.assertEqual(ctx.exception.code, "INVALID_LOCK_TIMEOUT")
+            for bad_poll in (math.nan, math.inf, -math.inf):
+                with self.assertRaises(RelayError) as ctx:
+                    with advisory_file_lock(lp, poll_interval_s=bad_poll):
+                        pass
+                self.assertEqual(ctx.exception.code, "INVALID_LOCK_POLL_INTERVAL")
+
 if __name__ == "__main__":
     unittest.main()
 

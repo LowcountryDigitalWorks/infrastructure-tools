@@ -25,6 +25,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import math
 import re
 import time
 from dataclasses import dataclass
@@ -99,6 +100,7 @@ class BearerRoleBinding:
         if self.expires_at is not None and (
             isinstance(self.expires_at, bool)
             or not isinstance(self.expires_at, (int, float))
+            or not math.isfinite(self.expires_at)
         ):
             raise RelayError(400, "INVALID_EXPIRY")
 
@@ -166,7 +168,12 @@ class FrontDoorBearerAdapter:
         if not binding.active:
             raise RelayError(403, "TOKEN_REVOKED")
 
-        now = float(self._clock())
+        raw_now = self._clock()
+        if isinstance(raw_now, bool) or not isinstance(raw_now, (int, float)):
+            raise RelayError(500, "INVALID_CLOCK_TIME")
+        now = float(raw_now)
+        if not math.isfinite(now):
+            raise RelayError(500, "INVALID_CLOCK_TIME")
         if binding.expires_at is not None and now >= float(binding.expires_at):
             raise RelayError(401, "TOKEN_EXPIRED")
 
@@ -179,10 +186,13 @@ class FrontDoorBearerAdapter:
             raise RelayError(403, "PRINCIPAL_EXCLUDED")
 
         # Strict JSON decode & unknown-field rejection.
+        def _reject_nonfinite(token: str) -> None:
+            raise ValueError(f"non-finite JSON constant: {token}")
+
         try:
             text = bytes(raw_json_bytes).decode("utf-8")
-            parsed = json.loads(text)
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            parsed = json.loads(text, parse_constant=_reject_nonfinite)
+        except (UnicodeDecodeError, ValueError) as exc:
             raise RelayError(400, "INVALID_JSON") from exc
 
         if not isinstance(parsed, dict):

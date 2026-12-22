@@ -179,21 +179,39 @@ def export_audit_bundle_file(
 
 def verify_audit_bundle_file(bundle_path: str | Any) -> dict[str, Any]:
     """Read and verify a saved audit bundle file (refuses symlinks/non-regular)."""
+    import errno
     import os
     import stat
     from pathlib import Path
 
     target = Path(bundle_path)
-    if not target.exists() and not target.is_symlink():
-        raise RelayError(404, "AUDIT_BUNDLE_NOT_FOUND")
-    info = os.lstat(target)
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
-        raise RelayError(403, "SYMLINK_OR_NON_REGULAR_BUNDLE_REFUSED")
-    raw_text = target.read_text(encoding="ascii")
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_CLOEXEC"):
+        flags |= os.O_CLOEXEC
+    try:
+        fd = os.open(str(target), flags)
+    except FileNotFoundError as exc:
+        raise RelayError(404, "AUDIT_BUNDLE_NOT_FOUND") from exc
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR, errno.EISDIR):
+            raise RelayError(403, "SYMLINK_OR_NON_REGULAR_BUNDLE_REFUSED") from exc
+        raise
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise RelayError(403, "SYMLINK_OR_NON_REGULAR_BUNDLE_REFUSED")
+        with os.fdopen(fd, "r", encoding="ascii", closefd=False) as fh:
+            raw_text = fh.read()
+    except UnicodeDecodeError as exc:
+        raise DurableRefused("DURABLE_TAMPER") from exc
+    finally:
+        os.close(fd)
     try:
         bundle = json.loads(raw_text)
     except json.JSONDecodeError as exc:
-        raise DurableRefused("DURABLE_TAMPER", "invalid audit bundle JSON") from exc
+        raise DurableRefused("DURABLE_TAMPER") from exc
     verify_audit_bundle(bundle)
     return {
         "verified": True,
