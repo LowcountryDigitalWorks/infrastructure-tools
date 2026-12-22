@@ -56,12 +56,19 @@ class RelayConfigTests(unittest.TestCase):
             "LDW_RELAY_API_KEY",
             "LDW_RELAY_TOKEN",
             "LDW_RELAY_HMAC_SECRET",
+            "LDW_RELAY_MASTER_SECRET",
             "LDW_RELAY_WEBHOOK_KEY",
             "LDW_RELAY_PASSWORD",
         ):
             with self.assertRaises(ConfigError) as ctx:
                 load_relay_config({key: sentinel})
             self.assertNotIn(sentinel, str(ctx.exception))
+
+    def test_allows_relay_master_secret_outside_ldw_relay_prefix(self) -> None:
+        sentinel = "synthetic-master-secret-not-in-prefix"
+        cfg = load_relay_config({"RELAY_MASTER_SECRET": sentinel})
+        self.assertEqual(cfg, RelayConfig())
+        self.assertNotIn(sentinel, repr(cfg.to_safe_dict()))
 
     def test_rejects_unknown_keys_fail_closed(self) -> None:
         with self.assertRaises(ConfigError):

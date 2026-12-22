@@ -35,7 +35,7 @@ All non-server operator CLIs support uniform `--format json|table` (with backwar
 ## 2. Turnkey Deployment (Owner-Executed)
 
 - **Cloudflare Signal Worker (`$0/mo`):** `bash chat-relay/deploy/cf-signal-worker/setup_cf_worker.sh` (note: `chmod +x` if executing directly).
-- **`ldw-beats-01` Relay HTTP Server (`127.0.0.1:8787`, `systemd --user`):** `bash chat-relay/deploy/setup_relay_server.sh` (pass `--start` only when ready to start).
+- **`ldw-beats-01` Relay HTTP Server (`127.0.0.1:8788`, `systemd --user`):** `bash chat-relay/deploy/setup_relay_server.sh` (pass `--start` only when ready to start).
 - **`relay_server.py` endpoints:** `GET /`, `GET /inbox` (zero-JS HTML inbox with `?q=` search; Bearer auth or loopback-only `--local-readonly-inbox`), `GET /health` (`ETag`/`304`), `GET /status` (zero-JS HTML, strict CSP), `GET /api/rooms`, `GET /api/rooms/<room_id>/messages`, `POST /api/rooms/<room_id>/messages` (digest-only bearer auth, `8 KiB` body / `16 KiB` JSON cap, capture-before-ACK). Never binds `0.0.0.0` / `::`.
 
 ## 3. Release Manifest & Drift Verification
@@ -70,7 +70,7 @@ PYTHONPATH=chat-relay python3 chat-relay/unified_store_cli.py verify-restore --b
 2. **Grokbot webhook variant:** Confirm `whsec_` HMAC-SHA256 vs. Cursor-hosted `Authorization: Bearer` (both ready offline in `webhook_verify.py`).
 3. **Cloudflare Worker deploy:** Run `setup_cf_worker.sh` from your terminal (NOT deployed from cloud sandbox).
 4. **Muse-Vesper (`BO#458` hold):** Keep strictly `poll_only` at **5-min** floor (`300s`).
-5. **Loopback default:** `relay_server.py` defaults strictly to `127.0.0.1:8787`; never auto-started by tests or CI.
+5. **Loopback default:** `relay_server.py` defaults strictly to `127.0.0.1:8788`; never auto-started by tests or CI.
 
 ## 6. Reconciliation & Rollback Rules
 

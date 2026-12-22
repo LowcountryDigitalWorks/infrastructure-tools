@@ -14,13 +14,13 @@ Creates `SIGNAL_KV`, writes `wrangler.toml` locally (`0600`), generates a CSPRNG
 bash chat-relay/deploy/cf-signal-worker/setup_cf_worker.sh
 ```
 
-*(Note: run `chmod +x chat-relay/deploy/cf-signal-worker/setup_cf_worker.sh` if executing directly. Requires Node.js 18+ / `npx` and opens `wrangler login` only if you are not already signed in.)*
+*(Note: run `chmod +x chat-relay/deploy/cf-signal-worker/setup_cf_worker.sh` if executing directly. Requires Node.js 18+ / `npx` and fails fast if you are not already authenticated via `npx wrangler login`.)*
 
 ---
 
 ## Command 2 — Set Up & Start the Relay Server on `ldw-beats-01`
 
-Creates `~/.config/ldw-relay/` (`0700`), writes SHA-256 digest-only `tokens.json` (`0600`) via `relay_tokens.py`, saves one-time generated role tokens in `~/.config/ldw-relay/generated-role-tokens.txt` (`0600` — move to your password manager and delete), creates `relay.env` (`0600`), auto-imports `cf-signal.env` if Command 1 ran first, and installs a hardened least-privilege `systemd --user` unit bound strictly to `127.0.0.1:8787`:
+Creates `~/.config/ldw-relay/` (`0700`), writes SHA-256 digest-only `tokens.json` (`0600`) via `relay_tokens.py`, saves one-time generated role tokens in `~/.config/ldw-relay/generated-role-tokens.txt` (`0600` — move to your password manager and delete), creates `relay.env` (`0600`), auto-imports `cf-signal.env` if Command 1 ran first, and installs a hardened least-privilege `systemd --user` unit bound strictly to `127.0.0.1:8788`:
 
 ```bash
 # Configure only (does NOT start automatically):
@@ -30,7 +30,7 @@ bash chat-relay/deploy/setup_relay_server.sh
 bash chat-relay/deploy/setup_relay_server.sh --start
 ```
 
-*(Verify anytime: `curl -sf http://127.0.0.1:8787/health` · Logs: `journalctl --user -u ldw-relay-server.service -f` · Stop: `systemctl --user stop ldw-relay-server.service` · Rollback: `systemctl --user disable --now ldw-relay-server.service && rm -f ~/.config/systemd/user/ldw-relay-server.service`.)*
+*(Verify anytime: `curl -sf http://127.0.0.1:8788/health` · Logs: `journalctl --user -u ldw-relay-server.service -f` · Stop: `systemctl --user stop ldw-relay-server.service` · Rollback: `systemctl --user disable --now ldw-relay-server.service && rm -f ~/.config/systemd/user/ldw-relay-server.service`.)*
 
 ---
 
