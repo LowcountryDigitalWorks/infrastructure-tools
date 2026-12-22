@@ -237,3 +237,120 @@ class TestUnifiedStoreCliReleaseO(unittest.TestCase):
             self.assertTrue(out["ok"])
             self.assertTrue(out["restore_drill"]["seal_verified"])
             self.assertEqual(len(out["correlation_id"]), 32)
+
+
+class TestUnifiedStoreCliReleaseAF(unittest.TestCase):
+    def test_backup_rotate_verifies_and_prunes_only_managed_snapshots(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            udir = base / "u"
+            bdir = base / "backups"
+            bdir.mkdir(mode=0o700)
+            unrelated = bdir / "keep-me.txt"
+            unrelated.write_text("do not prune", encoding="utf-8")
+
+            # Seed store with one synthetic row
+            store = UnifiedRelayStore(udir, unified_store_cli._SYNTHETIC_DEV_KEY, opt_in=UNIFIED_STORE_OPT_IN)
+            try:
+                store.apply_batch([("s2_rooms", "ops-rot", {"room_id": "ops-rot"})])
+            finally:
+                store.close()
+
+            # Pre-populate two older managed snapshots
+            old1 = bdir / "relay-backup-20250101T000000Z.sqlite"
+            old2 = bdir / "relay-backup-20250102T000000Z.sqlite"
+            old1.write_bytes(b"old1")
+            old2.write_bytes(b"old2")
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = unified_store_cli.main([
+                    "--opt-in", UNIFIED_STORE_OPT_IN,
+                    "--synthetic-dev-key",
+                    "--unified-dir", str(udir),
+                    "backup-rotate",
+                    "--backup-dir", str(bdir),
+                    "--keep", "2",
+                ])
+            self.assertEqual(rc, 0)
+            out = json.loads(buf.getvalue())
+            self.assertTrue(out["ok"])
+            self.assertEqual(out["rotation"]["quick_check"], "ok")
+            self.assertEqual(out["rotation"]["pruned"], ["relay-backup-20250101T000000Z.sqlite"])
+            self.assertEqual(len(out["rotation"]["retained"]), 2)
+            self.assertFalse(old1.exists())
+            self.assertTrue(old2.exists())
+            self.assertTrue(unrelated.exists())
+
+            # Table format smoke + keep<1 refusal
+            buf_tbl = io.StringIO()
+            with redirect_stdout(buf_tbl):
+                rc_tbl = unified_store_cli.main([
+                    "--format", "table",
+                    "--opt-in", UNIFIED_STORE_OPT_IN,
+                    "--synthetic-dev-key",
+                    "--unified-dir", str(udir),
+                    "backup-rotate",
+                    "--backup-dir", str(bdir),
+                    "--keep", "5",
+                ])
+            self.assertEqual(rc_tbl, 0)
+            self.assertIn("Quick Check", buf_tbl.getvalue())
+
+            with self.assertRaises(RelayError) as ctx:
+                unified_store_cli.main([
+                    "--opt-in", UNIFIED_STORE_OPT_IN,
+                    "--synthetic-dev-key",
+                    "--unified-dir", str(udir),
+                    "backup-rotate",
+                    "--backup-dir", str(bdir),
+                    "--keep", "0",
+                ])
+            self.assertEqual(ctx.exception.code, "INVALID_KEEP_COUNT")
+
+    def test_export_and_verify_audit_bundle_cli(self) -> None:
+        import os
+        import stat
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            udir = base / "u"
+            bundle_path = base / "audit.json"
+            store = UnifiedRelayStore(udir, unified_store_cli._SYNTHETIC_DEV_KEY, opt_in=UNIFIED_STORE_OPT_IN)
+            try:
+                store.apply_batch([("s2_rooms", "ops-audit", {"room_id": "ops-audit"})])
+            finally:
+                store.close()
+
+            buf_exp = io.StringIO()
+            with redirect_stdout(buf_exp):
+                rc_exp = unified_store_cli.main([
+                    "--opt-in", UNIFIED_STORE_OPT_IN,
+                    "--synthetic-dev-key",
+                    "--unified-dir", str(udir),
+                    "export-audit",
+                    "--dest", str(bundle_path),
+                    "--bundle-id", "bundle-af-01",
+                    "--repo-commit", "b95bfe235b8f57fdca8520e7c01b984e305233a2",
+                ])
+            self.assertEqual(rc_exp, 0)
+            exp = json.loads(buf_exp.getvalue())
+            self.assertTrue(exp["ok"])
+            self.assertEqual(len(exp["audit"]["bundle_sha256"]), 64)
+            if os.name == "posix":
+                mode = stat.S_IMODE(bundle_path.stat().st_mode)
+                self.assertEqual(mode, 0o600)
+
+            buf_ver = io.StringIO()
+            with redirect_stdout(buf_ver):
+                rc_ver = unified_store_cli.main([
+                    "--format", "table",
+                    "--opt-in", UNIFIED_STORE_OPT_IN,
+                    "--synthetic-dev-key",
+                    "--unified-dir", str(udir),
+                    "verify-audit",
+                    "--bundle", str(bundle_path),
+                ])
+            self.assertEqual(rc_ver, 0)
+            self.assertIn("Audit Verified", buf_ver.getvalue())
+            self.assertIn("[OK]", buf_ver.getvalue())

@@ -8,7 +8,10 @@ Subcommands:
   status            Print unified store sequence number and per-table counts.
   compact           Run VACUUM + integrity_check + sidecar/HMAC/witness checks.
   backup            Create a compacted 0600 backup via SQLite VACUUM INTO ?.
+  backup-rotate     Create verified ISO-timestamped backup and prune old snapshots.
   verify-restore    Restore backup into isolated temp dir and verify integrity/seal.
+  export-audit      Export HMAC-verified canonical 0600 SHA-256 audit bundle JSON.
+  verify-audit      Verify a previously exported audit bundle JSON file.
 
 Safety:
 - Requires explicit `--opt-in LDW_UNIFIED_STORE_OPT_IN_V1`.
@@ -20,18 +23,28 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
+import sqlite3
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
+from audit_export import AuditSection, export_audit_bundle_file, verify_audit_bundle_file
+from relay import RelayError
+from relay_common import verify_snapshot
 from relay_observability import new_correlation_id
 from snapshot_witness import FileBackedSnapshotWitness
 from unified_store import (
+    _UNIFIED_SNAPSHOT_DOMAIN,
     UNIFIED_STORE_OPT_IN,
     UnifiedRelayStore,
     verify_backup_restore_drill,
     verify_legacy_parity,
 )
+
+_BACKUP_NAME_RE = re.compile(r"^relay-backup-[0-9]{8}T[0-9]{6}(?:-[0-9]+)?Z\.sqlite$")
 
 _SYNTHETIC_DEV_KEY = b"ldw-unified-cli-synthetic-dev-only-key-32b"
 
@@ -85,6 +98,20 @@ def _format_table(payload: dict[str, Any]) -> str:
         rows.append(("Restore OK", str(bool(rd.get("ok")))))
         if "dedupe_verified" in rd:
             rows.append(("Dedupe Verified", str(bool(rd["dedupe_verified"]))))
+    if isinstance(payload.get("rotation"), dict):
+        rot = payload["rotation"]
+        rows.append(("Created", str(rot.get("created_name", ""))))
+        rows.append(("Quick Check", str(rot.get("quick_check", ""))))
+        rows.append(("Retained", str(len(rot.get("retained", [])))))
+        rows.append(("Pruned", str(len(rot.get("pruned", [])))))
+    if isinstance(payload.get("audit"), dict):
+        au = payload["audit"]
+        if "bundle_sha256" in au:
+            rows.append(("Bundle SHA256", str(au["bundle_sha256"])[:16] + "..."))
+        if "verified" in au:
+            rows.append(("Audit Verified", str(bool(au["verified"]))))
+        if "bytes" in au:
+            rows.append(("Bytes", str(au["bytes"])))
     width = max(len(k) for k, _ in rows)
     lines = ["LDW Relay Unified Store CLI", *[f"  {k:<{width}} : {v}" for k, v in rows]]
     if not ok:
@@ -199,6 +226,117 @@ def _cmd_verify_restore(args: argparse.Namespace) -> int:
     return 0 if result["ok"] else 1
 
 
+def _quick_check_readonly(sqlite_path: Path) -> str:
+    uri = f"file:{quote(str(sqlite_path.resolve()))}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+    try:
+        row = conn.execute("PRAGMA quick_check;").fetchone()
+        return str(row[0]) if row else "unknown"
+    finally:
+        conn.close()
+
+
+def _cmd_backup_rotate(args: argparse.Namespace) -> int:
+    keep = int(args.keep)
+    if keep < 1:
+        raise RelayError(400, "INVALID_KEEP_COUNT")
+    backup_dir = Path(args.backup_dir)
+    if backup_dir.is_symlink():
+        raise RelayError(403, "SYMLINK_BACKUP_DIR_REFUSED")
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    if os.name == "posix":
+        os.chmod(backup_dir, 0o700)
+
+    stamp = datetime.now(tz=timezone.utc).strftime("%Y%m%dT%H%M%S")
+    dest = backup_dir / f"relay-backup-{stamp}Z.sqlite"
+    suffix = 1
+    while dest.exists() or dest.is_symlink():
+        dest = backup_dir / f"relay-backup-{stamp}-{suffix}Z.sqlite"
+        suffix += 1
+
+    store = _open_store(args)
+    try:
+        bk = store.backup_to(dest)
+    finally:
+        store.close()
+
+    quick_check = _quick_check_readonly(dest)
+    verified = bool(bk.get("integrity_ok")) and quick_check == "ok"
+    pruned: list[str] = []
+    candidates = sorted(
+        (
+            p for p in backup_dir.iterdir()
+            if p.is_file() and not p.is_symlink() and _BACKUP_NAME_RE.match(p.name)
+        ),
+        key=lambda p: p.name,
+    )
+    retained = [p.name for p in candidates]
+    if verified and len(candidates) > keep:
+        to_prune = candidates[:-keep]
+        for old_file in to_prune:
+            old_file.unlink()
+            pruned.append(old_file.name)
+        retained = [p.name for p in candidates[-keep:]]
+
+    _emit(
+        {
+            "ok": verified,
+            "command": "backup-rotate",
+            "rotation": {
+                "created_name": dest.name,
+                "created_path": str(dest),
+                "mode_octal": bk.get("mode_octal"),
+                "quick_check": quick_check,
+                "keep": keep,
+                "retained": retained,
+                "pruned": pruned,
+            },
+        },
+        use_json=_use_json(args),
+    )
+    return 0 if verified else 1
+
+
+def _cmd_export_audit(args: argparse.Namespace) -> int:
+    store = _open_store(args)
+    witness = FileBackedSnapshotWitness(Path(args.witness_file)) if args.witness_file else None
+    try:
+        snap = store.snapshot()
+        mac = store.snapshot_mac()
+        mac_key = store._mac_key
+    finally:
+        store.close()
+    secret = _resolve_secret(args)
+    section = AuditSection(
+        name="unified_store",
+        snapshot=snap,
+        mac=mac,
+        verifier=lambda m, s: verify_snapshot(mac_key, _UNIFIED_SNAPSHOT_DOMAIN, m, s),
+    )
+    result = export_audit_bundle_file(
+        Path(args.dest),
+        bundle_id=args.bundle_id,
+        repo_commit=args.repo_commit,
+        sections=[section],
+        witness=witness,
+        forbidden_secrets=(secret.decode("utf-8", errors="ignore"),),
+    )
+    _emit(
+        {"ok": True, "command": "export-audit", "audit": result},
+        use_json=_use_json(args),
+    )
+    return 0
+
+
+def _cmd_verify_audit(args: argparse.Namespace) -> int:
+    result = verify_audit_bundle_file(Path(args.bundle))
+    _emit(
+        {"ok": bool(result.get("verified")), "command": "verify-audit", "audit": result},
+        use_json=_use_json(args),
+    )
+    return 0 if result.get("verified") else 1
+
+
 def _use_json(args: argparse.Namespace) -> bool:
     return bool(getattr(args, "json", False)) or getattr(args, "format", "json") == "json"
 
@@ -249,10 +387,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_backup.set_defaults(func=_cmd_backup)
 
 
+    p_rot = sub.add_parser("backup-rotate", help="Create verified ISO-timestamped backup and prune old snapshots")
+    p_rot.add_argument("--backup-dir", required=True)
+    p_rot.add_argument("--keep", type=int, default=7, help="Number of newest verified snapshots to keep (default: 7).")
+    p_rot.set_defaults(func=_cmd_backup_rotate)
+
     p_restore = sub.add_parser("verify-restore", help="Isolated backup restore verification drill")
     p_restore.add_argument("--backup", required=True)
     p_restore.add_argument("--dedupe-state", default=None)
     p_restore.set_defaults(func=_cmd_verify_restore)
+
+    p_exp = sub.add_parser("export-audit", help="Export HMAC-verified canonical 0600 SHA-256 audit bundle JSON")
+    p_exp.add_argument("--dest", required=True)
+    p_exp.add_argument("--bundle-id", required=True)
+    p_exp.add_argument("--repo-commit", required=True)
+    p_exp.set_defaults(func=_cmd_export_audit)
+
+    p_vaud = sub.add_parser("verify-audit", help="Verify a saved audit bundle JSON file")
+    p_vaud.add_argument("--bundle", required=True)
+    p_vaud.set_defaults(func=_cmd_verify_audit)
 
     return parser
 
