@@ -72,6 +72,8 @@ _BASE_CSS = (
     "text-decoration:none;font-weight:600}"
     ".skip-link:focus{top:12px}"
     "a{color:var(--accent-fg);text-underline-offset:2px}"
+    ".action-link{display:inline-flex;align-items:center;min-height:24px;padding:0 2px}"
+    "code{overflow-wrap:anywhere}"
     ":focus-visible{outline:2px solid var(--focus);outline-offset:2px;border-radius:4px}"
     "header{margin-bottom:16px;padding-bottom:12px;border-bottom:1px solid var(--line)}"
     "h1{font-size:20px;letter-spacing:-0.01em;margin:0 0 8px}"
@@ -107,12 +109,14 @@ _BASE_CSS = (
     "background:var(--badge);padding:1px 5px;border-radius:4px;border:1px solid var(--line);"
     "user-select:all;overflow-wrap:anywhere}"
     ".muted{color:var(--muted);font-size:12.5px}"
-    ".card{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:12px 14px}"
+    ".card{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:12px 14px;overflow-wrap:anywhere}"
+    ".card ul{margin:6px 0;padding-left:20px}.card li{overflow-wrap:anywhere}"
     ".diag{margin:10px 0 12px;background:var(--card);border:1px solid var(--line);border-radius:8px}"
     ".diag summary{cursor:pointer;padding:8px 12px;font-size:12.5px;font-weight:600;color:var(--muted);"
     "list-style-position:inside}"
-    ".diag summary:hover{color:var(--fg);background:var(--row-hover);border-radius:8px}"
-    ".diag-body{padding:0 12px 10px;border-top:1px solid var(--line);font-size:12.5px;color:var(--muted)}"
+    ".diag summary:hover{color:var(--fg);background:var(--row-hover);border-radius:7px}"
+    ".diag[open] summary:hover{border-radius:7px 7px 0 0}"
+    ".diag-body{padding:10px 12px;border-top:1px solid var(--line);font-size:12.5px;color:var(--muted);overflow-wrap:anywhere}"
     ".table-wrap{overflow-x:auto;background:var(--card);border:1px solid var(--line);border-radius:8px}"
     "table{border-collapse:collapse;width:100%;font-size:12.5px}"
     "th,td{border-bottom:1px solid var(--line);padding:6px 10px;text-align:left;vertical-align:top;"
@@ -125,7 +129,7 @@ _BASE_CSS = (
     "font-size:12px;color:var(--muted)}"
     ".sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap}"
     "@media (max-width:520px){body{padding:12px 10px 28px}h1{font-size:18px}"
-    "nav a{min-height:36px;padding:6px 10px}.room{flex-direction:column;align-items:flex-start}"
+    "nav a{min-height:44px;padding:6px 12px}.room{flex-direction:column;align-items:flex-start}"
     "th,td{padding:6px 8px;font-size:12px}}"
     "@media print{body{max-width:none;padding:0;background:#fff;color:#000}"
     ".skip-link,nav,.quick-links{display:none!important}"
@@ -289,7 +293,7 @@ def render_inbox_html(
                 "<p class='meta' role='status'>"
                 f"Filter <code class='id-chip'>{esc_q}</code>: "
                 f"showing {len(filtered_rows)} of {len(all_rows)} messages &middot; "
-                f"<a href='{clear_href}'>Clear filter</a></p>"
+                f"<a class='action-link' href='{clear_href}'>Clear filter</a></p>"
             )
         else:
             filter_html = (
@@ -416,8 +420,8 @@ def render_status_html(report: dict[str, Any], *, role: str | None = None) -> st
         f"<tbody>{tr_html}</tbody></table></div></div></details>"
         f"{warn_html}"
         "<p class='meta quick-links'>"
-        f"Quick links: <a href='{inbox_href}'>Back to Inbox</a> &middot; "
-        "<a href='/api/health'>JSON Health</a> &middot; "
+        f"Quick links: <a class='action-link' href='{inbox_href}'>Back to Inbox</a> &middot; "
+        "<a class='action-link' href='/api/health'>JSON Health</a> &middot; "
         "<code>GET /api/rooms?role=&lt;role&gt;</code> (Bearer auth)"
         "</p>"
     )
@@ -443,7 +447,7 @@ def render_error_html(
     body = (
         "<div class='card' role='alert'>"
         f"<p><span class='badge badge-warn'>{esc_code}</span> {esc_msg}</p>"
-        f"<p class='muted'><a href='{back_href}'>Return to Inbox</a></p>"
+        f"<p class='muted'><a class='action-link' href='{back_href}'>Return to Inbox</a></p>"
         "</div>"
     )
     return _page_shell(

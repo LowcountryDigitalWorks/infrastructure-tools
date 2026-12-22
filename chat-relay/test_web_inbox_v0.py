@@ -465,5 +465,37 @@ class TestWebInboxUxStewardPass5(unittest.TestCase):
         self.assertEqual(format_utc_timestamp(float("inf")), "—")
         self.assertEqual(format_utc_timestamp(float("-inf")), "—")
 
+
+
+class TestWebInboxUxStewardPass6(unittest.TestCase):
+    def test_overflow_safe_cards_diag_and_tap_target_classes(self) -> None:
+        inbox = render_inbox_html(
+            role="gm-dot",
+            rooms=[{"room_id": "ops", "title": "Ops", "unread_count": 1, "room_kind": "room"}],
+            selected_room="ops",
+            room_rows=[{"message_id": "m1", "sender": "codex", "preview": "hello", "created_at": 1700000000}],
+            search_query="hello",
+        )
+        self.assertIn(".action-link{display:inline-flex;align-items:center;min-height:24px", inbox)
+        self.assertIn("class='action-link'", inbox)
+        self.assertIn("code{overflow-wrap:anywhere}", inbox)
+        self.assertIn(".card li{overflow-wrap:anywhere}", inbox)
+        self.assertIn(".diag[open] summary:hover{border-radius:7px 7px 0 0}", inbox)
+        self.assertIn("nav a{min-height:44px;padding:6px 12px}", inbox)
+
+        status = render_status_html(
+            {
+                "ok": True,
+                "status": "READY_READ_ONLY",
+                "correlation_id": "corr-1",
+                "generated_at": 1700000000,
+                "doctor": {"loaded_modules": 29, "total_modules": 29, "registry_bindings": 8, "warnings": ["w" * 80]},
+                "config": {"ok": True},
+            },
+            role="gm-dot",
+        )
+        self.assertIn("class='action-link' href='/?role=gm-dot'>Back to Inbox", status)
+        self.assertIn("class='action-link' href='/api/health'>JSON Health", status)
+
 if __name__ == "__main__":
     unittest.main()
