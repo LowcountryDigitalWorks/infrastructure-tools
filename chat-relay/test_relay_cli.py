@@ -208,5 +208,39 @@ class RelayCliTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertFalse(json.loads(out)["should_poll"])
 
+
+class RelayCliHardeningPass5Tests(unittest.TestCase):
+    def test_symlink_and_non_finite_json_refused(self) -> None:
+        import os
+        if os.name != "posix":
+            self.skipTest("POSIX symlink test")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            real_dir = root / "real_dir"
+            real_dir.mkdir(mode=0o755)
+            link_dir = root / "link_dir"
+            link_dir.symlink_to(real_dir)
+            with self.assertRaises(SystemExit):
+                cli_main(["--synthetic-dev-key", "init", "--journal-dir", str(link_dir)])
+
+            real_sig = root / "real_signal.json"
+            real_sig.write_text('{"etag":"abc","rooms":{}}', encoding="utf-8")
+            link_sig = root / "link_signal.json"
+            link_sig.symlink_to(real_sig)
+            with self.assertRaises(SystemExit):
+                cli_main(["signal-check", "--signal-file", str(link_sig), "--room-id", "ops"])
+
+            nan_sig = root / "nan_signal.json"
+            nan_sig.write_text('{"etag":"abc","seq":NaN}', encoding="utf-8")
+            with self.assertRaises(SystemExit):
+                cli_main(["signal-check", "--signal-file", str(nan_sig), "--room-id", "ops"])
+
+            real_wit = root / "real_witness.json"
+            real_wit.write_text("{}", encoding="utf-8")
+            link_wit = root / "link_witness.json"
+            link_wit.symlink_to(real_wit)
+            with self.assertRaises(SystemExit):
+                cli_main(["verify-witness", "--witness-file", str(link_wit)])
+
 if __name__ == "__main__":
     unittest.main()

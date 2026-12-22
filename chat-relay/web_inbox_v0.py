@@ -10,10 +10,15 @@ Security invariants:
 - NOT started automatically as a standing listener; invoke manually only if
   explicitly approved by the owner.
 
-UX & accessibility invariants (Release W):
-- WCAG 2.2 skip link (`#main` with `tabindex='-1'`), semantic landmarks
+UX & accessibility invariants (Release W + Pass 5 Design & UX Steward):
+- WCAG 2.2 AA skip link (`#main` with `tabindex='-1'`), semantic landmarks
   (`<header>`, `<nav>`, `<main>`, `<footer>`), `aria-current='page'`, and
   high-contrast `:focus-visible` outlines (zero JavaScript).
+- Neutral zinc/slate surfaces with a single indigo accent (shadcn/Basecoat visual
+  reference only — zero external assets/dependencies, strict CSP).
+- Text labels alongside every status color, clear unread and empty states,
+  tighter message rows, native `<details>`/`<summary>` disclosures for diagnostics,
+  320/390 px mobile reflow, and print styles.
 - Copy-friendly ID chips (`user-select: all`), UTC timestamp formatting,
   clickable room links, and read-only `/status` view backed by `health_report.py`.
 """
@@ -24,6 +29,7 @@ import hashlib
 import html
 import ipaddress
 import json
+import math
 import os
 import re
 import sys
@@ -50,58 +56,80 @@ _CSP = (
 )
 
 _BASE_CSS = (
-    ":root{color-scheme:light dark;--bg:#faf9f9;--card:#fff;--fg:#111;--muted:#525866;"
-    "--line:#d8dee6;--badge:#eef2f6;--accent:#e4effc;--accent-fg:#0b3b75;"
-    "--focus:#0b57d0;--ok:#e6f4ea;--ok-fg:#135d2d;--warn:#fef3c7;--warn-fg:#78350f}"
-    "@media (prefers-color-scheme:dark){:root{--bg:#101216;--card:#181b21;--fg:#f1f3f5;"
-    "--muted:#a3aab8;--line:#2d333d;--badge:#232832;--accent:#1b2c44;--accent-fg:#a8cbff;"
-    "--focus:#8ab4f8;--ok:#143020;--ok-fg:#86efac;--warn:#3b2b10;--warn-fg:#fde68a}}"
+    ":root{color-scheme:light dark;--bg:#fafafa;--card:#ffffff;--fg:#09090b;--muted:#52525b;"
+    "--line:#e4e4e7;--row-hover:#f4f4f5;--badge:#f4f4f5;--accent:#eef2ff;--accent-fg:#3730a3;"
+    "--focus:#4f46e5;--ok:#ecfdf5;--ok-fg:#065f46;--warn:#fffbeb;--warn-fg:#92400e;"
+    "--err:#fef2f2;--err-fg:#991b1b}"
+    "@media (prefers-color-scheme:dark){:root{--bg:#09090b;--card:#18181b;--fg:#fafafa;"
+    "--muted:#a1a1aa;--line:#27272a;--row-hover:#202024;--badge:#27272a;--accent:#1e1b4b;"
+    "--accent-fg:#c7d2fe;--focus:#818cf8;--ok:#064e3b;--ok-fg:#a7f3d0;--warn:#451a03;"
+    "--warn-fg:#fde68a;--err:#450a0a;--err-fg:#fecaca}}"
     "*{box-sizing:border-box}"
-    "body{font-family:system-ui,-apple-system,sans-serif;max-width:980px;margin:0 auto;"
-    "padding:20px 16px 40px;background:var(--bg);color:var(--fg);line-height:1.45}"
-    ".skip-link{position:absolute;top:-4rem;left:16px;padding:8px 12px;border-radius:8px;"
+    "body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;max-width:980px;"
+    "margin:0 auto;padding:20px 16px 40px;background:var(--bg);color:var(--fg);line-height:1.45}"
+    ".skip-link{position:absolute;top:-4rem;left:16px;padding:8px 12px;border-radius:6px;"
     "background:var(--card);color:var(--fg);border:2px solid var(--focus);z-index:10;"
     "text-decoration:none;font-weight:600}"
     ".skip-link:focus{top:12px}"
     "a{color:var(--accent-fg);text-underline-offset:2px}"
     ":focus-visible{outline:2px solid var(--focus);outline-offset:2px;border-radius:4px}"
-    "header{margin-bottom:16px}"
-    "h1{font-size:22px;margin:0 0 8px}h2{font-size:17px;margin:22px 0 10px}"
-    "nav{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0 0}"
-    "nav a{display:inline-flex;align-items:center;min-height:32px;padding:4px 12px;"
-    "border-radius:8px;border:1px solid var(--line);background:var(--card);"
-    "text-decoration:none;font-size:13px;color:var(--fg)}"
+    "header{margin-bottom:16px;padding-bottom:12px;border-bottom:1px solid var(--line)}"
+    "h1{font-size:20px;letter-spacing:-0.01em;margin:0 0 8px}"
+    "h2{font-size:15px;letter-spacing:-0.01em;margin:18px 0 8px}"
+    "nav{display:flex;flex-wrap:wrap;gap:6px;margin:10px 0 0}"
+    "nav a{display:inline-flex;align-items:center;min-height:32px;padding:4px 11px;"
+    "border-radius:6px;border:1px solid var(--line);background:var(--card);"
+    "text-decoration:none;font-size:13px;font-weight:500;color:var(--fg)}"
+    "nav a:hover{background:var(--row-hover)}"
     "nav a[aria-current='page']{background:var(--accent);color:var(--accent-fg);"
     "border-color:var(--focus);font-weight:600}"
-    ".meta{color:var(--muted);font-size:13px;margin:0 0 14px}"
-    ".pill-row{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 12px}"
-    ".badge{display:inline-block;padding:2px 9px;border-radius:999px;background:var(--badge);font-variant-numeric:tabular-nums;"
-    "font-size:12px;color:var(--fg);border:1px solid transparent}"
-    ".badge-unread{background:var(--accent);color:var(--accent-fg);font-weight:600}"
-    ".badge-ok{background:var(--ok);color:var(--ok-fg);font-weight:600}"
-    ".badge-warn{background:var(--warn);color:var(--warn-fg);font-weight:600}"
-    ".rooms{list-style:none;padding:0;margin:0;display:flex;flex-direction:column;gap:8px}"
-    ".room{background:var(--card);border:1px solid var(--line);border-radius:10px;"
-    "padding:10px 12px;display:flex;justify-content:space-between;align-items:center;"
-    "gap:12px;flex-wrap:wrap}"
+    ".meta{color:var(--muted);font-size:12.5px;margin:0 0 10px}"
+    ".pill-row{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 10px}"
+    ".badge{display:inline-flex;align-items:center;padding:2px 8px;border-radius:999px;"
+    "background:var(--badge);font-variant-numeric:tabular-nums;font-size:12px;"
+    "color:var(--fg);border:1px solid var(--line)}"
+    ".badge-unread{background:var(--accent);color:var(--accent-fg);border-color:var(--focus);font-weight:600}"
+    ".badge-ok{background:var(--ok);color:var(--ok-fg);border-color:var(--ok-fg);font-weight:600}"
+    ".badge-warn{background:var(--warn);color:var(--warn-fg);border-color:var(--warn-fg);font-weight:600}"
+    ".badge-err{background:var(--err);color:var(--err-fg);border-color:var(--err-fg);font-weight:600}"
+    ".rooms{list-style:none;padding:0;margin:0;display:flex;flex-direction:column;gap:6px}"
+    ".room{background:var(--card);border:1px solid var(--line);border-radius:8px;"
+    "padding:8px 12px;display:flex;justify-content:space-between;align-items:center;"
+    "gap:10px;flex-wrap:wrap}"
+    ".room:hover{background:var(--row-hover)}"
     ".room.active{background:var(--accent);border-color:var(--focus)}"
+    ".room-main{min-width:0;display:flex;flex-direction:column;gap:2px}"
+    ".room-meta{display:flex;flex-wrap:wrap;align-items:center;gap:6px}"
     ".room-link{text-decoration:none;color:var(--fg);display:inline-flex;align-items:center;"
-    "min-height:28px;font-weight:600}"
-    ".id-chip{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;"
-    "background:var(--badge);padding:1px 6px;border-radius:6px;user-select:all;overflow-wrap:anywhere}"
-    ".muted{color:var(--muted);font-size:13px}"
-    ".card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 14px}"
-    ".table-wrap{overflow-x:auto;background:var(--card);border:1px solid var(--line);border-radius:10px}"
-    "table{border-collapse:collapse;width:100%;font-size:13px}"
-    "th,td{border-bottom:1px solid var(--line);padding:8px 10px;text-align:left;vertical-align:top;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}"
-    "th{font-weight:600;background:var(--badge)}"
+    "min-height:24px;font-weight:600;font-size:14px;overflow-wrap:anywhere}"
+    ".room-empty{border-style:dashed;color:var(--muted);padding:14px 12px;font-size:13px}"
+    ".id-chip{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;"
+    "background:var(--badge);padding:1px 5px;border-radius:4px;border:1px solid var(--line);"
+    "user-select:all;overflow-wrap:anywhere}"
+    ".muted{color:var(--muted);font-size:12.5px}"
+    ".card{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:12px 14px}"
+    ".diag{margin:10px 0 12px;background:var(--card);border:1px solid var(--line);border-radius:8px}"
+    ".diag summary{cursor:pointer;padding:8px 12px;font-size:12.5px;font-weight:600;color:var(--muted);"
+    "list-style-position:inside}"
+    ".diag summary:hover{color:var(--fg);background:var(--row-hover);border-radius:8px}"
+    ".diag-body{padding:0 12px 10px;border-top:1px solid var(--line);font-size:12.5px;color:var(--muted)}"
+    ".table-wrap{overflow-x:auto;background:var(--card);border:1px solid var(--line);border-radius:8px}"
+    "table{border-collapse:collapse;width:100%;font-size:12.5px}"
+    "th,td{border-bottom:1px solid var(--line);padding:6px 10px;text-align:left;vertical-align:top;"
+    "overflow-wrap:anywhere;font-variant-numeric:tabular-nums}"
+    "th{font-weight:600;font-size:12px;color:var(--muted);background:var(--badge)}"
+    "tbody tr:hover{background:var(--row-hover)}"
     "tr:last-child td{border-bottom:none}"
-    "footer{margin-top:28px;padding-top:12px;border-top:1px solid var(--line);"
+    ".empty-cell{padding:16px 12px;text-align:center;color:var(--muted)}"
+    "footer{margin-top:24px;padding-top:10px;border-top:1px solid var(--line);"
     "font-size:12px;color:var(--muted)}"
     ".sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap}"
+    "@media (max-width:520px){body{padding:12px 10px 28px}h1{font-size:18px}"
+    "nav a{min-height:36px;padding:6px 10px}.room{flex-direction:column;align-items:flex-start}"
+    "th,td{padding:6px 8px;font-size:12px}}"
     "@media print{body{max-width:none;padding:0;background:#fff;color:#000}"
     ".skip-link,nav,.quick-links{display:none!important}"
-    ".card,.room,.table-wrap{break-inside:avoid;border-color:#999}}"
+    ".diag{border-color:#999}.card,.room,.table-wrap{break-inside:avoid;border-color:#999}}"
 )
 
 
@@ -127,6 +155,8 @@ def format_utc_timestamp(value: Any) -> str:
         return "—"
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         ts = float(value)
+        if not math.isfinite(ts):
+            return "—"
         if ts > 1e12:
             ts /= 1000.0
         try:
@@ -229,19 +259,20 @@ def render_inbox_html(
         is_active = selected_room == rid
         selected_cls = " class='room active'" if is_active else " class='room'"
         unread_cls = "badge badge-unread" if unread > 0 else "badge"
+        unread_text = f"Unread: {unread}" if unread > 0 else "All caught up (0)"
         current_attr = " aria-current='page'" if is_active else ""
         href = f"/?role={quote(role, safe='')}&amp;room_id={quote(rid, safe='')}"
         room_items.append(
-            f"<li{selected_cls}><div>"
-            f"<a class='room-link' href='{href}'{current_attr}>{html.escape(title, quote=True)}</a> "
-            f"<span class='muted'><code class='id-chip'>{html.escape(rid, quote=True)}</code> &middot; "
-            f"{html.escape(kind, quote=True)}</span></div>"
-            f"<span class='{unread_cls}' aria-label='{unread} unread messages'>unread: {unread}</span></li>"
+            f"<li{selected_cls}><div class='room-main'>"
+            f"<a class='room-link' href='{href}'{current_attr}>{html.escape(title, quote=True)}</a>"
+            f"<span class='room-meta muted'><code class='id-chip'>{html.escape(rid, quote=True)}</code>"
+            f"<span>{html.escape(kind, quote=True)}</span></span></div>"
+            f"<span class='{unread_cls}' aria-label='{unread} unread messages'>{unread_text}</span></li>"
         )
     rooms_html = (
         "\n".join(room_items)
         if room_items
-        else "<li class='room muted'>No rooms available yet for this role. Rooms appear once initialized.</li>"
+        else "<li class='room room-empty' role='status'>No rooms available yet for this role. Rooms appear once initialized.</li>"
     )
 
     rows_html = ""
@@ -282,7 +313,11 @@ def render_inbox_html(
             )
         body_rows = (
             "\n".join(row_items)
-            or ("<tr><td colspan='5' class='muted'>No messages matched that filter.</td></tr>" if norm_query is not None else "<tr><td colspan='5' class='muted'>No messages in this room yet.</td></tr>")
+            or (
+                "<tr><td colspan='5' class='empty-cell' role='status'>No messages matched that filter. Try clearing <code>?q=</code>.</td></tr>"
+                if norm_query is not None
+                else "<tr><td colspan='5' class='empty-cell' role='status'>No messages in this room yet.</td></tr>"
+            )
         )
         rows_html = (
             f"<section aria-labelledby='room-heading'>"
@@ -301,12 +336,17 @@ def render_inbox_html(
         "<div class='pill-row' role='status' aria-label='Inbox summary'>"
         f"<span class='badge'>Role: {esc_role}</span>"
         f"<span class='badge'>Presence: {esc_presence}</span>"
-        "<span class='badge'>Allowance: UNKNOWN</span>"
-        "<span class='badge'>wake_authority: NONE</span>"
         f"<span class='badge'>Rooms: {len(rooms)}</span>"
         f"<span class='{unread_pill_cls}'>Total unread: {total_unread}</span>"
+        "<span class='badge'>Mode: poll-only</span>"
         "</div>"
-        f"<p class='meta'>Delivery note: {esc_notice}</p>"
+        "<details class='diag'>"
+        "<summary>Diagnostics &amp; delivery guarantees</summary>"
+        "<div class='diag-body'>"
+        f"<p>Delivery note: {esc_notice}</p>"
+        "<p>Allowance: <code>UNKNOWN</code> &middot; <code>wake_authority: NONE</code> &middot; "
+        "Zero-JS strict CSP (no scripts, no external assets).</p>"
+        "</div></details>"
         "<section aria-labelledby='rooms-heading'>"
         "<h2 id='rooms-heading'>Rooms</h2>"
         f"<ul class='rooms'>{rooms_html}</ul>"
@@ -369,11 +409,11 @@ def render_status_html(report: dict[str, Any], *, role: str | None = None) -> st
         "<span class='badge'>wake_authority: NONE</span>"
         "<span class='badge'>Read-only snapshot</span>"
         "</div>"
-        "<section aria-labelledby='diag-heading'>"
-        "<h2 id='diag-heading'>Preflight Summary</h2>"
-        "<div class='table-wrap'><table>"
+        "<details class='diag' open>"
+        "<summary id='diag-heading'>Preflight Summary</summary>"
+        "<div class='diag-body'><div class='table-wrap'><table>"
         "<caption class='sr-only'>LDW Relay operator health checks</caption>"
-        f"<tbody>{tr_html}</tbody></table></div></section>"
+        f"<tbody>{tr_html}</tbody></table></div></div></details>"
         f"{warn_html}"
         "<p class='meta quick-links'>"
         f"Quick links: <a href='{inbox_href}'>Back to Inbox</a> &middot; "

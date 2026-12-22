@@ -354,3 +354,19 @@ class TestUnifiedStoreCliReleaseAF(unittest.TestCase):
             self.assertEqual(rc_ver, 0)
             self.assertIn("Audit Verified", buf_ver.getvalue())
             self.assertIn("[OK]", buf_ver.getvalue())
+
+
+class TestUnifiedStoreCliPass5Hardening(unittest.TestCase):
+    def test_quick_check_readonly_refuses_symlink(self) -> None:
+        import os
+        if os.name != "posix":
+            self.skipTest("POSIX symlink test")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "target.sqlite"
+            target.write_bytes(b"")
+            link = root / "link.sqlite"
+            link.symlink_to(target)
+            with self.assertRaises(RelayError) as ctx:
+                unified_store_cli._quick_check_readonly(link)
+            self.assertEqual(ctx.exception.code, "SYMLINK_BACKUP_REFUSED")
