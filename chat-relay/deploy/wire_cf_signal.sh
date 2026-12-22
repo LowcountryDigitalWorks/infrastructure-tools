@@ -184,61 +184,16 @@ fi
 echo "      Journal OK: found \"cf_signal_enabled\":true."
 
 echo "[4/5] Sending one payload-free monotonic poke (current_seq + 1) to ${ROOM_ID}..."
-PYTHONPATH="${REPO_DIR}/chat-relay" python3 - "${CF_ENV_FILE}" "${WORKER_URL}" "${ROOM_ID}" <<'PY'
-from datetime import datetime, timezone
-from pathlib import Path
-import json
-import sys
-
-from cf_signal_client import CfSignalClient
-
-cf_env_path = Path(sys.argv[1])
-worker_url = sys.argv[2]
-room_id = sys.argv[3]
-
-token = ""
-for raw_line in cf_env_path.read_text(encoding="utf-8").splitlines():
-    line = raw_line.strip()
-    if not line or line.startswith("#"):
-        continue
-    if line.startswith("export "):
-        line = line[len("export "):].strip()
-    if "=" not in line:
-        continue
-    key, val = line.split("=", 1)
-    if key.strip() == "LDW_SIGNAL_WRITE_TOKEN":
-        token = val.strip().strip('"').strip("'")
-        break
-
-if not token:
-    print("[ERR] LDW_SIGNAL_WRITE_TOKEN could not be read from env file.", file=sys.stderr)
-    raise SystemExit(2)
-
-client = CfSignalClient(worker_url, write_token=token)
-current = client.get_signal(room_id)
-current_seq = 0
-if current.ok and isinstance(current.data, dict):
-    signal_obj = current.data.get("signal") if isinstance(current.data.get("signal"), dict) else current.data
-    raw_seq = signal_obj.get("seq", 0)
-    if isinstance(raw_seq, int) and raw_seq >= 0:
-        current_seq = raw_seq
-
-next_seq = current_seq + 1
-changed_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-res = client.post_poke(room_id, seq=next_seq, changed_at=changed_at, event_type="message_persisted")
-print(json.dumps({
-    "room_id": room_id,
-    "previous_seq": current_seq,
-    "seq": next_seq,
-    "ok": res.ok,
-    "status_code": res.status_code,
-    "decision": res.decision,
-    "etag": res.etag,
-    "error_code": res.error_code,
-}, sort_keys=True))
-if not res.ok:
-    raise SystemExit(1)
-PY
+(
+  set -a
+  # shellcheck disable=SC1090
+  source "${CF_ENV_FILE}"
+  set +a
+  PYTHONPATH="${REPO_DIR}/chat-relay" python3 "${REPO_DIR}/chat-relay/cf_signal_client.py" \
+    --format json \
+    --url "${WORKER_URL}" \
+    poke "${ROOM_ID}"
+)
 
 echo "[5/5] Verifying with cf_signal_client.py..."
 PYTHONPATH="${REPO_DIR}/chat-relay" python3 "${REPO_DIR}/chat-relay/cf_signal_client.py" \

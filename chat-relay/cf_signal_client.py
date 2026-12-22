@@ -23,6 +23,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any, Callable
 
 from event_signal import (
@@ -95,6 +96,34 @@ def validate_poke_dict(payload: dict[str, Any], room_id: str) -> dict[str, Any]:
         "changed_at": changed_at.strip(),
         "event_type": event_type,
     }
+
+
+def extract_room_seq(data: Any, room_id: str) -> int:
+    """Extract current non-negative integer ``seq`` for ``room_id`` from a Worker snapshot.
+
+    Supports canonical ``worker.js`` snapshots (``{"rooms": {room_id: {"seq": N}}}``)
+    and defensively falls back to ``{"signal": {"seq": N}}`` or top-level ``{"seq": N}``.
+    Returns ``0`` when absent or malformed.
+    """
+    if not isinstance(data, dict):
+        return 0
+    norm_room = _normalize_room_id(room_id)
+    rooms = data.get("rooms")
+    if isinstance(rooms, dict):
+        entry = rooms.get(norm_room)
+        if isinstance(entry, dict):
+            raw_seq = entry.get("seq")
+            if type(raw_seq) is int and raw_seq >= 0:
+                return raw_seq
+    signal_obj = data.get("signal")
+    if isinstance(signal_obj, dict):
+        raw_seq = signal_obj.get("seq")
+        if type(raw_seq) is int and raw_seq >= 0:
+            return raw_seq
+    raw_seq = data.get("seq")
+    if type(raw_seq) is int and raw_seq >= 0:
+        return raw_seq
+    return 0
 
 
 @dataclass(frozen=True)
@@ -332,6 +361,28 @@ def _build_parser() -> argparse.ArgumentParser:
     get_p = sub.add_parser("get", help="Check GET /signal/<room>.")
     get_p.add_argument("room_id", help="Normalized room id (e.g. pilot-room).")
     get_p.add_argument("--if-none-match", default="", help="Optional quoted ETag for 304 check.")
+    poke_p = sub.add_parser(
+        "poke",
+        help="Send one payload-free monotonic poke (reads token strictly from LDW_SIGNAL_WRITE_TOKEN).",
+    )
+    poke_p.add_argument("room_id", help="Normalized room id (e.g. pilot-room).")
+    poke_p.add_argument(
+        "--seq",
+        type=int,
+        default=None,
+        help="Explicit monotonic seq (default: GET /signal/<room> and use current_seq + 1).",
+    )
+    poke_p.add_argument(
+        "--event-type",
+        choices=tuple(sorted(SIGNAL_EVENT_TYPES)),
+        default="message_persisted",
+        help="Payload-free event type (default: message_persisted).",
+    )
+    poke_p.add_argument(
+        "--changed-at",
+        default="",
+        help="Optional ISO-8601 UTC timestamp (default: current UTC time).",
+    )
     return parser
 
 
@@ -341,11 +392,30 @@ def main(argv: list[str] | None = None) -> int:
     fmt = "json" if args.json else args.format
     base_url = args.url or os.environ.get("LDW_SIGNAL_WORKER_URL", "")
     try:
-        client = CfSignalClient(base_url, timeout_s=args.timeout)
+        write_token = os.environ.get("LDW_SIGNAL_WRITE_TOKEN") if args.cmd == "poke" else None
+        client = CfSignalClient(base_url, write_token=write_token, timeout_s=args.timeout)
         if args.cmd == "health":
             res = client.health()
-        else:
+        elif args.cmd == "get":
             res = client.get_signal(args.room_id, if_none_match=args.if_none_match or None)
+        else:
+            if not write_token or not write_token.strip():
+                raise RelayError(401, "MISSING_WRITE_TOKEN")
+            if args.seq is None:
+                current = client.get_signal(args.room_id)
+                if not current.ok:
+                    print(json.dumps(current.to_safe_dict(), sort_keys=True) if fmt == "json" else _format_table(current))
+                    return 1
+                next_seq = extract_room_seq(current.data, args.room_id) + 1
+            else:
+                next_seq = args.seq
+            changed_at = args.changed_at.strip() or datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+            res = client.post_poke(
+                args.room_id,
+                seq=next_seq,
+                changed_at=changed_at,
+                event_type=args.event_type,
+            )
     except RelayError as exc:
         err_res = SignalClientResult(
             ok=False,
