@@ -23,6 +23,17 @@ COMMANDER_OPERATIONS = frozenset({
     "run_fixed_canary",
     "process_read",
 })
+READ_OPERATIONS = frozenset({
+    "hosts_list",
+    "fs_read",
+    "run_fixed_canary",
+    "process_read",
+})
+WRITE_OPERATIONS = frozenset({
+    "fs_write",
+    "session_open",
+    "session_close",
+})
 FORBIDDEN_ARG_KEYS = frozenset({
     "grant",
     "operator",
@@ -141,6 +152,17 @@ def parse_targets(document: dict) -> list[Target]:
     return targets
 
 
+def validate_enabled_targets(targets: list[Target]) -> None:
+    """Enabled targets must already hold a usable bearer. Disabled entries may omit one."""
+    for target in targets:
+        if not target.enabled:
+            continue
+        if not target.auth_token_env and not target.auth_token_file:
+            raise HubError("TARGET_AUTH_REQUIRED", f"{target.name} is enabled without authentication", status=500)
+        if not _load_token(target):
+            raise HubError("TARGET_AUTH_REQUIRED", f"{target.name} authentication is missing", status=500)
+
+
 class TargetRegistry:
     def __init__(self, path: Path):
         self.path = path
@@ -156,7 +178,9 @@ class TargetRegistry:
             raise HubError("TARGETS_INVALID", status=500) from exc
         if not isinstance(document, dict):
             raise HubError("TARGETS_INVALID", status=500)
-        return {target.name: target for target in parse_targets(document)}
+        targets = parse_targets(document)
+        validate_enabled_targets(targets)
+        return {target.name: target for target in targets}
 
     def reload(self) -> None:
         self._targets = self._load()
@@ -202,8 +226,17 @@ def remote_request(target: Target, method: str, path: str, body: dict | None = N
         conn.close()
     if len(raw) > MAX_REMOTE_BYTES:
         raise HubError("TARGET_RESPONSE_TOO_LARGE", status=502)
-    if response.status in {401, 403}:
+    if response.status == 401:
         raise HubError("TARGET_UNAUTHORIZED", status=401)
+    if response.status == 403:
+        try:
+            denied = json.loads(raw.decode("utf-8") or "{}")
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            denied = {}
+        code = denied.get("error") if isinstance(denied, dict) else None
+        if code == "WRITE_NOT_AUTHORIZED":
+            raise HubError("WRITE_NOT_AUTHORIZED", status=403)
+        raise HubError("TARGET_UNAUTHORIZED", status=403)
     if response.status >= 500 or response.status == 0:
         raise HubError("TARGET_OFFLINE", status=503)
     try:
@@ -250,6 +283,8 @@ def dispatch_operation(target: Target, operation: object, arguments: object) -> 
     extra = set(arguments) & FORBIDDEN_ARG_KEYS
     if extra:
         raise HubError("IDENTITY_INJECTION_REFUSED")
+    if operation in WRITE_OPERATIONS and "write" not in target.capabilities:
+        raise HubError("WRITE_NOT_AUTHORIZED", status=403)
     if "typed_tools" not in target.capabilities and "commander" not in target.capabilities:
         raise HubError("TARGET_CAPABILITY_MISSING", status=403)
     return remote_request(

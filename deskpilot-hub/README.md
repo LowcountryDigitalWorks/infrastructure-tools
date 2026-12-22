@@ -49,7 +49,12 @@ The hub sends `Authorization: Bearer <target token>` from `auth_token_env` or
 `auth_token_file`. Offline, disabled, or unauthorized targets return structured
 errors. Identity fields (`grant`, `operator`, `host`, `shell`, `command`,
 `path`, tokens) in tool arguments are refused. Built-in Linux file tools use
-`rel_path` inside the target sandbox.
+`rel_path` inside the target sandbox. Reads are allowed for a target with
+`typed_tools`. Writes (`fs_write`, `session_open`, `session_close`) also need
+an explicit `write` capability on the hub target and `--allow-writes` on the
+target agent. The public landing page does not list target names; the owner
+session does. Startup refuses a non-HTTPS issuer, a non-loopback bind, and any
+enabled target that does not already have a usable bearer.
 
 ## Local development
 

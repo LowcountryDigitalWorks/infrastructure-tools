@@ -126,6 +126,7 @@ def build_parser() -> argparse.ArgumentParser:
     target_serve.add_argument("--port", type=int, default=8741)
     target_serve.add_argument("--token-file", required=True)
     target_serve.add_argument("--sandbox-dir", required=True)
+    target_serve.add_argument("--allow-writes", action="store_true", help="explicitly allow fs_write and session changes")
     return parser
 
 
@@ -175,6 +176,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.port,
                 Path(args.token_file).expanduser(),
                 Path(args.sandbox_dir).expanduser(),
+                allow_writes=args.allow_writes,
             )
             return 0
         parser.error("unknown command")

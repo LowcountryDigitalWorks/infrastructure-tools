@@ -14,7 +14,7 @@ from threading import RLock
 
 from deskpilot_hub.crypto_util import require_private_file, write_private_file
 from deskpilot_hub.errors import HubError
-from deskpilot_hub.targets import COMMANDER_OPERATIONS
+from deskpilot_hub.targets import COMMANDER_OPERATIONS, WRITE_OPERATIONS
 
 MAX_BODY = 65536
 MAX_FILE_BYTES = 65536
@@ -116,11 +116,12 @@ def _process_summary() -> list[dict[str, object]]:
 
 
 class TargetRuntime:
-    def __init__(self, token: str, sandbox_dir: Path):
+    def __init__(self, token: str, sandbox_dir: Path, *, allow_writes: bool = False):
         if not sandbox_dir.is_dir():
             raise HubError("SANDBOX_REQUIRED", status=500)
         self.token = token
         self.sandbox_dir = sandbox_dir.resolve()
+        self.allow_writes = allow_writes
         self._lock = RLock()
         self._sessions: dict[str, float] = {}
 
@@ -145,6 +146,8 @@ class TargetRuntime:
             arguments = {}
         if not isinstance(arguments, dict):
             raise HubError("MALFORMED_ARGUMENTS")
+        if tool in WRITE_OPERATIONS and not self.allow_writes:
+            raise HubError("WRITE_NOT_AUTHORIZED", status=403)
         if tool == "hosts_list":
             return {
                 "state": "HOSTS_ENUMERATED",
@@ -263,11 +266,13 @@ class TargetHttpServer(ThreadingHTTPServer):
         super().__init__((host, port), TargetHandler)
 
 
-def serve_target(host: str, port: int, token_file: Path, sandbox_dir: Path) -> None:
+def serve_target(host: str, port: int, token_file: Path, sandbox_dir: Path, *, allow_writes: bool = False) -> None:
     token = load_token(token_file)
     if not sandbox_dir.is_dir():
         raise HubError("SANDBOX_REQUIRED", status=500)
-    runtime = TargetRuntime(token, sandbox_dir)
+    if host not in {"127.0.0.1", "localhost", "::1"}:
+        raise HubError("UNSAFE_BIND", status=500)
+    runtime = TargetRuntime(token, sandbox_dir, allow_writes=allow_writes)
     server = TargetHttpServer(host, port, runtime)
     try:
         server.serve_forever()

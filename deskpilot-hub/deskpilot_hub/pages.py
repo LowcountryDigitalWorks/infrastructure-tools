@@ -57,17 +57,22 @@ def error_page(title: str, message: str) -> str:
     return _page(title, f"<h1>{html.escape(title)}</h1><p class='bad'>{html.escape(message)}</p><p><a href='/'>Back to DeskPilot Hub</a></p>")
 
 
-def landing_page(*, status: str, version: str, mcp_url: str, targets: list[dict[str, str]]) -> str:
-    items = []
-    for target in targets:
-        state = target["status"]
-        css = "ok" if state == "online" else "bad"
-        items.append(f"<li><strong>{html.escape(target['name'])}</strong> — <span class='{css}'>{html.escape(state)}</span></li>")
-    listing = "<ul>" + "".join(items) + "</ul>" if items else "<p class='muted'>No enabled targets yet.</p>"
+def landing_page(*, status: str, version: str, mcp_url: str, targets: list[dict[str, str]] | None) -> str:
+    if targets is None:
+        listing = "<p class='muted'>Sign in to view target status.</p>"
+        count = ""
+    else:
+        items = []
+        for target in targets:
+            state = target["status"]
+            css = "ok" if state == "online" else "bad"
+            items.append(f"<li><strong>{html.escape(target['name'])}</strong> — <span class='{css}'>{html.escape(state)}</span></li>")
+        listing = "<ul>" + "".join(items) + "</ul>" if items else "<p class='muted'>No enabled targets yet.</p>"
+        count = f"<p>Enabled targets: {len(targets)}</p>"
     body = f"""
       <h1>DeskPilot Remote MCP Hub</h1>
       <p>Status: <span class="ok">{html.escape(status)}</span> · version {html.escape(version)}</p>
-      <p>Enabled targets: {len(targets)}</p>
+      {count}
       {listing}
       <p>MCP URL</p>
       <p><code id="mcp-url">{html.escape(mcp_url)}</code></p>
