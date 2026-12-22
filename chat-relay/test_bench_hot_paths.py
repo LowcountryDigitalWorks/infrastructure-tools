@@ -66,5 +66,11 @@ class TestBenchHotPaths(unittest.TestCase):
         self.assertFalse(parsed["ok"])
 
 
+    def test_summarize_rejects_non_finite_samples(self) -> None:
+        from bench_hot_paths import _summarize
+        for bad in ([float("nan")], [1.0, float("inf")], [float("-inf")]):
+            with self.assertRaises(ValueError):
+                _summarize(bad)
+
 if __name__ == "__main__":
     unittest.main()

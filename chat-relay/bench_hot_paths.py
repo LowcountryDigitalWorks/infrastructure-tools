@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+import math
 import sys
 import tempfile
 import time
@@ -24,6 +25,8 @@ from webhook_verify import sign_standard_webhook
 
 
 def _summarize(samples_ms: list[float]) -> dict[str, float]:
+    if not all(isinstance(s, (int, float)) and not isinstance(s, bool) and math.isfinite(s) for s in samples_ms):
+        raise ValueError("benchmark samples must be finite numbers")
     ordered = sorted(samples_ms)
     n = len(ordered)
     if n == 0:
@@ -170,12 +173,12 @@ def main(argv: list[str] | None = None) -> int:
         report = run_benchmarks(iterations=args.iterations)
     except ValueError as exc:
         if fmt == "json":
-            print(json.dumps({"ok": False, "error": str(exc)}, sort_keys=True, ensure_ascii=True))
+            print(json.dumps({"ok": False, "error": str(exc)}, sort_keys=True, ensure_ascii=True, allow_nan=False))
         else:
             print(f"[ERR] {exc}", file=sys.stderr)
         return 2
     if fmt == "json":
-        print(json.dumps(report, sort_keys=True, ensure_ascii=True))
+        print(json.dumps(report, sort_keys=True, ensure_ascii=True, allow_nan=False))
     else:
         print(_format_table(report))
     return 0
