@@ -14,7 +14,7 @@ Run from repo root without setting real credentials or enabling any listener:
 env -u PYTHONPATH python3 -W error::ResourceWarning -m unittest discover -s chat-relay -p 'test_*.py' -q
 
 # 2. Syntax-check turnkey deploy scripts
-bash -n chat-relay/deploy/cf-signal-worker/setup_cf_worker.sh chat-relay/deploy/setup_relay_server.sh
+bash -n chat-relay/deploy/cf-signal-worker/setup_cf_worker.sh chat-relay/deploy/setup_relay_server.sh chat-relay/deploy/enable_tailscale_serve.sh
 
 # 3. Read-only runtime, config, module (29/29), and SQLite quick_check diagnostics
 PYTHONPATH=chat-relay python3 chat-relay/relay_doctor.py --format table --strict
@@ -36,7 +36,8 @@ All non-server operator CLIs support uniform `--format json|table` (with backwar
 
 - **Cloudflare Signal Worker (`$0/mo`):** `bash chat-relay/deploy/cf-signal-worker/setup_cf_worker.sh` (note: `chmod +x` if executing directly).
 - **`ldw-beats-01` Relay HTTP Server (`127.0.0.1:8788`, `systemd --user`):** `bash chat-relay/deploy/setup_relay_server.sh` (pass `--start` only when ready to start).
-- **`relay_server.py` endpoints:** `GET /`, `GET /inbox` (zero-JS HTML inbox with `?q=` search; Bearer auth or loopback-only `--local-readonly-inbox`), `GET /health` (`ETag`/`304`), `GET /status` (zero-JS HTML, strict CSP), `GET /api/rooms`, `GET /api/rooms/<room_id>/messages`, `POST /api/rooms/<room_id>/messages` (digest-only bearer auth, `8 KiB` body / `16 KiB` JSON cap, capture-before-ACK). Never binds `0.0.0.0` / `::`.
+- **Private Tailscale HTTPS (optional, never Funnel):** `bash chat-relay/deploy/enable_tailscale_serve.sh --port 8788` (idempotent; supports `--dry-run` and `--off`). Exposes loopback port only to your private tailnet via `tailscale serve --bg`.
+- **`relay_server.py` endpoints:** `GET /`, `GET /inbox` (zero-JS HTML inbox with `?q=` search; Bearer auth enables CSRF-protected `POST /inbox/rooms/<room_id>/messages` & `POST /inbox/messages` with PRG `303` redirect and `form-action 'self'`; `--local-readonly-inbox` stays strictly read-only with `form-action 'none'`), `GET /health` (`ETag`/`304`), `GET /status` (zero-JS HTML, strict CSP), `GET /api/rooms`, `GET /api/rooms/<room_id>/messages`, `POST /api/rooms/<room_id>/messages` (digest-only bearer auth, `8 KiB` body / `16 KiB` JSON cap, capture-before-ACK). Never binds `0.0.0.0` / `::`.
 
 ## 3. Release Manifest & Drift Verification
 
