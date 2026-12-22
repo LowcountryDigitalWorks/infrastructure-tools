@@ -179,6 +179,26 @@ class WebhookDedupeTests(unittest.TestCase):
             WebhookDedupeStore(None, ttl_s=0)
         with self.assertRaises(RelayError):
             WebhookDedupeStore(None, max_entries=0)
+        for bad_ttl in (float("nan"), float("inf"), float("-inf"), True):
+            with self.assertRaises(RelayError) as ctx_ttl:
+                WebhookDedupeStore(None, ttl_s=bad_ttl)
+            self.assertEqual(ctx_ttl.exception.code, "INVALID_WEBHOOK_DEDUPE_TTL")
+        for bad_lock in (float("nan"), float("inf"), -1.0, True):
+            with self.assertRaises(RelayError) as ctx_lock:
+                WebhookDedupeStore(None, lock_timeout_s=bad_lock)
+            self.assertEqual(ctx_lock.exception.code, "INVALID_LOCK_TIMEOUT")
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_nan = Path(tmp) / "nan.json"
+            digest = hash_event_id("evt-nan")
+            bad_nan.write_text(
+                f'{{"schema":"{DEDUPE_SCHEMA}","entries":{{"{digest}":NaN}}}}',
+                encoding="utf-8",
+            )
+            if os.name == "posix":
+                os.chmod(bad_nan, 0o600)
+            with self.assertRaises(RelayError) as ctx_nan:
+                WebhookDedupeStore(bad_nan)
+            self.assertEqual(ctx_nan.exception.code, "WEBHOOK_DEDUPE_TIMESTAMP_INVALID")
 
 
 if __name__ == "__main__":

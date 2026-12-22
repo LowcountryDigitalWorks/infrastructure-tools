@@ -148,9 +148,10 @@ class TestRelayTokens(unittest.TestCase):
     def test_list_empty_and_invalid_grace_seconds(self) -> None:
         self.assertEqual(list_tokens(self.tokens_path), [])
         issue_token(self.tokens_path, role="gm-dot", rooms=["pilot-room"], now=1000.0)
-        with self.assertRaises(RelayError) as ctx:
-            rotate_token(self.tokens_path, role="gm-dot", grace_seconds=-1, now=1001.0)
-        self.assertEqual(ctx.exception.code, "INVALID_GRACE_SECONDS")
+        for bad_grace in (-1, True, 10.5, "60", float("nan")):
+            with self.assertRaises(RelayError) as ctx:
+                rotate_token(self.tokens_path, role="gm-dot", grace_seconds=bad_grace, now=1001.0)  # type: ignore[arg-type]
+            self.assertEqual(ctx.exception.code, "INVALID_GRACE_SECONDS")
 
 
 if __name__ == "__main__":

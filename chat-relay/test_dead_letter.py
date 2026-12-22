@@ -58,6 +58,8 @@ class DeadLetterQueueTests(unittest.TestCase):
 
         resolved = dlq.mark_resolved("msg-a", "completed after replay")
         self.assertEqual(resolved["state"], DLQ_STATE_RESOLVED)
+        self.assertIsNone(resolved["next_retry_at"])
+        self.assertEqual(resolved["last_backoff_s"], 0.0)
 
     def test_capacity_bound_and_hmac_tamper_detection(self) -> None:
         dlq = DeadLetterQueue(
@@ -97,6 +99,18 @@ class DeadLetterQueueTests(unittest.TestCase):
         r1 = dlq.record_failure("msg-b", "gemini", "timeout")
         self.assertGreater(r1["last_backoff_s"], 0.0)
         self.assertIsNotNone(r1["next_retry_at"])
+        resolved_b = dlq.mark_resolved("msg-b", "cleared while waiting")
+        self.assertEqual(resolved_b["state"], DLQ_STATE_RESOLVED)
+        self.assertIsNone(resolved_b["next_retry_at"])
+        self.assertEqual(resolved_b["last_backoff_s"], 0.0)
+        for bad_val in (float("nan"), float("inf"), True):
+            with self.assertRaises(RelayError):
+                compute_backoff_delay_s(1, base_s=bad_val)
+            with self.assertRaises(RelayError):
+                compute_backoff_delay_s(1, base_s=5.0, cap_s=bad_val)
+        with self.assertRaises(RelayError) as ctx_note:
+            dlq.approve_manual_replay("msg-b", "eddie", note=123)  # type: ignore[arg-type]
+        self.assertEqual(ctx_note.exception.code, "INVALID_APPROVAL_NOTE")
 
 if __name__ == "__main__":
     unittest.main()

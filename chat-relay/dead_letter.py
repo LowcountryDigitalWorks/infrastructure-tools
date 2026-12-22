@@ -9,6 +9,7 @@ Zero external dependencies. Enforces:
 """
 from __future__ import annotations
 
+import math
 import secrets
 import time
 from threading import RLock
@@ -50,13 +51,33 @@ def compute_backoff_delay_s(
     """
     if type(attempt) is not int or attempt < 1:
         raise RelayError(400, "INVALID_BACKOFF_ATTEMPT")
-    if base_s <= 0 or cap_s < base_s:
+    if (
+        isinstance(base_s, bool)
+        or isinstance(cap_s, bool)
+        or not isinstance(base_s, (int, float))
+        or not isinstance(cap_s, (int, float))
+        or not math.isfinite(base_s)
+        or not math.isfinite(cap_s)
+        or base_s <= 0
+        or cap_s < base_s
+    ):
         raise RelayError(400, "INVALID_BACKOFF_BOUNDS")
-    if not 0.0 <= jitter_ratio <= 1.0:
+    if (
+        isinstance(jitter_ratio, bool)
+        or not isinstance(jitter_ratio, (int, float))
+        or not math.isfinite(jitter_ratio)
+        or not 0.0 <= jitter_ratio <= 1.0
+    ):
         raise RelayError(400, "INVALID_JITTER_RATIO")
     raw = min(float(cap_s), float(base_s) * (2.0 ** (attempt - 1)))
     if jitter_ratio == 0.0:
         return round(raw, 3)
+    if jitter_sample is not None and (
+        isinstance(jitter_sample, bool)
+        or not isinstance(jitter_sample, (int, float))
+        or not math.isfinite(jitter_sample)
+    ):
+        raise RelayError(400, "INVALID_JITTER_SAMPLE")
     sample = (
         float(jitter_sample)
         if jitter_sample is not None
@@ -153,6 +174,8 @@ class DeadLetterQueue:
         """Explicit manual/owner replay gate for a DEAD_LETTERED item."""
         mid = non_empty_id(message_id, "INVALID_MESSAGE_ID")
         approver = non_empty_id(owner_approver, "INVALID_APPROVER")
+        if type(note) is not str:
+            raise RelayError(400, "INVALID_APPROVAL_NOTE")
         assert_no_secret_markers(note)
 
         with self._lock:
@@ -176,6 +199,8 @@ class DeadLetterQueue:
             entry = self._require_item(mid)
             entry["state"] = DLQ_STATE_RESOLVED
             entry["last_reason"] = resolution_note.strip()[:200]
+            entry["last_backoff_s"] = 0.0
+            entry["next_retry_at"] = None
             entry["updated_at"] = float(self._clock())
             return dict(entry)
 

@@ -27,9 +27,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import errno
 import os
 import re
 import secrets
+import stat
 import sys
 import time
 from datetime import datetime, timezone
@@ -76,13 +78,27 @@ def _validate_role(role: str) -> str:
 
 
 def _load_doc_unlocked(tokens_path: Path) -> dict[str, Any]:
-    if tokens_path.is_symlink():
-        raise RelayError(400, "TOKENS_SYMLINK_REFUSED")
-    if not tokens_path.exists():
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_CLOEXEC"):
+        flags |= os.O_CLOEXEC
+    try:
+        fd = os.open(str(tokens_path), flags)
+    except FileNotFoundError:
         return {"schema_version": SCHEMA_VERSION, "bindings": []}
-    if not tokens_path.is_file():
-        raise RelayError(400, "TOKENS_NOT_REGULAR_FILE")
-    raw = tokens_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise RelayError(400, "TOKENS_SYMLINK_REFUSED") from exc
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise RelayError(400, "TOKENS_NOT_REGULAR_FILE")
+        with os.fdopen(fd, "r", encoding="utf-8", closefd=False) as fh:
+            raw = fh.read()
+    finally:
+        os.close(fd)
     try:
         parsed = json.loads(raw)
     except json.JSONDecodeError as exc:
@@ -236,7 +252,7 @@ def rotate_token(
     now: float | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Rotate a role's token digest with optional zero-downtime grace overlap."""
-    if isinstance(grace_seconds, bool) or not (0 <= int(grace_seconds) <= MAX_GRACE_SECONDS):
+    if type(grace_seconds) is not int or not (0 <= grace_seconds <= MAX_GRACE_SECONDS):
         raise RelayError(400, "INVALID_GRACE_SECONDS")
     target = Path(tokens_path)
     clean_role = _validate_role(role)

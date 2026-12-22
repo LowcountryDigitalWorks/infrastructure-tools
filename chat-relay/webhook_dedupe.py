@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import stat
 import threading
@@ -58,6 +59,10 @@ def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return out
 
 
+def _reject_nonfinite_constant(token: str) -> Any:
+    raise RelayError(400, "WEBHOOK_DEDUPE_TIMESTAMP_INVALID")
+
+
 def _read_regular_private_bytes(path: Path) -> bytes:
     """Read a regular non-symlink file refusing widened POSIX permissions."""
     flags = os.O_RDONLY
@@ -95,13 +100,19 @@ class WebhookDedupeStore:
         lock_timeout_s: float = DEFAULT_LOCK_TIMEOUT_S,
         clock: Any = None,
     ) -> None:
-        if isinstance(ttl_s, bool) or not isinstance(ttl_s, (int, float)) or ttl_s <= 0:
+        if (
+            isinstance(ttl_s, bool)
+            or not isinstance(ttl_s, (int, float))
+            or not math.isfinite(ttl_s)
+            or ttl_s <= 0
+        ):
             raise RelayError(400, "INVALID_WEBHOOK_DEDUPE_TTL")
         if type(max_entries) is not int or max_entries <= 0:
             raise RelayError(400, "INVALID_WEBHOOK_DEDUPE_MAX_ENTRIES")
         if (
             isinstance(lock_timeout_s, bool)
             or not isinstance(lock_timeout_s, (int, float))
+            or not math.isfinite(lock_timeout_s)
             or lock_timeout_s < 0
         ):
             raise RelayError(400, "INVALID_LOCK_TIMEOUT")
@@ -146,7 +157,11 @@ class WebhookDedupeStore:
             return {}
         raw = _read_regular_private_bytes(self._path)
         try:
-            doc = json.loads(raw.decode("utf-8"), object_pairs_hook=_reject_duplicate_keys)
+            doc = json.loads(
+                raw.decode("utf-8"),
+                object_pairs_hook=_reject_duplicate_keys,
+                parse_constant=_reject_nonfinite_constant,
+            )
         except RelayError:
             raise
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -160,7 +175,11 @@ class WebhookDedupeStore:
         for digest, ts in raw_entries.items():
             if not _is_sha256_hex(digest):
                 raise RelayError(400, "WEBHOOK_DEDUPE_DIGEST_INVALID")
-            if isinstance(ts, bool) or not isinstance(ts, (int, float)):
+            if (
+                isinstance(ts, bool)
+                or not isinstance(ts, (int, float))
+                or not math.isfinite(ts)
+            ):
                 raise RelayError(400, "WEBHOOK_DEDUPE_TIMESTAMP_INVALID")
             parsed[digest] = float(ts)
         return self._prune_unlocked(parsed, now)
