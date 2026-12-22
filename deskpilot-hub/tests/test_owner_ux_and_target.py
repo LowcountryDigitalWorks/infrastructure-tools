@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from fixture_permissions import assert_private_permissions, write_private_fixture
+from fixture_permissions import assert_private_permissions, private_fixture_root, write_private_fixture
 import threading
 from http.client import HTTPConnection
 from pathlib import Path
@@ -234,7 +234,7 @@ def test_mcp_unknown_session_404_annotations_and_cors(hub):
 def test_init_target_and_hub_round_trip(hub, tmp_path, capsys):
     target_dir = tmp_path / "target"
     sandbox = tmp_path / "sandbox"
-    token_file = tmp_path / "token"
+    token_file = target_dir / "token"
     rc = main([
         "init-target",
         "--config-dir", str(target_dir),
@@ -313,7 +313,7 @@ def test_target_serve_fail_closed(tmp_path):
 
 
 def test_set_passphrase_cli(owner_env, tmp_path):
-    path = tmp_path / "new.pass"
+    path = private_fixture_root(tmp_path, "passphrase-file") / "new.pass"
     write_private_fixture(path, "cli-passphrase-77\n")
     rc = main(["set-passphrase", "--config-dir", str(owner_env["config_dir"]), "--passphrase-file", str(path)])
     assert rc == 0
