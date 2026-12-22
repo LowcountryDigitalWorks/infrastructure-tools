@@ -100,5 +100,13 @@ class RelayConfigTests(unittest.TestCase):
             load_relay_config({"LDW_RELAY_TIMEZONE": "Mars/Olympus_Mons"})
 
 
+    def test_rejects_unicode_digits_and_malformed_timezone(self):
+        with self.assertRaises(ConfigError):
+            load_relay_config({"LDW_RELAY_POLL_FLOOR_S": "٣٠٠"})
+        with self.assertRaises(ConfigError):
+            load_relay_config({"LDW_RELAY_TIMEZONE": "/etc/passwd"})
+        with self.assertRaises(ConfigError):
+            load_relay_config({"LDW_RELAY_TIMEZONE": "UTC\x00bad"})
+
 if __name__ == "__main__":
     unittest.main()

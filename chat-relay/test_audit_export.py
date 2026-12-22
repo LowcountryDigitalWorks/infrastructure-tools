@@ -93,6 +93,39 @@ class AuditExportTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "SECRET_LEAK_REFUSED")
 
 
+    def test_verify_audit_bundle_file_refuses_symlink_and_non_ascii(self):
+        import os
+        import tempfile
+        from pathlib import Path
+        from audit_export import verify_audit_bundle_file
+        from relay import RelayError
+
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "missing.json"
+            with self.assertRaises(RelayError) as ctx:
+                verify_audit_bundle_file(missing)
+            self.assertEqual(ctx.exception.status, 404)
+
+            non_ascii = Path(tmp) / "bad.json"
+            non_ascii.write_bytes(b"\xff\xfe")
+            with self.assertRaises(DurableRefused):
+                verify_audit_bundle_file(non_ascii)
+
+            bad_json = Path(tmp) / "bad_json.json"
+            bad_json.write_text("{not-json", encoding="ascii")
+            with self.assertRaises(DurableRefused):
+                verify_audit_bundle_file(bad_json)
+
+            if os.name == "posix":
+                real_f = Path(tmp) / "real.json"
+                real_f.write_text("{}", encoding="ascii")
+                link = Path(tmp) / "link.json"
+                link.symlink_to(real_f)
+                with self.assertRaises(RelayError) as ctx:
+                    verify_audit_bundle_file(link)
+                self.assertEqual(ctx.exception.status, 403)
+                self.assertEqual(ctx.exception.code, "SYMLINK_OR_NON_REGULAR_BUNDLE_REFUSED")
+
 if __name__ == "__main__":
     unittest.main()
 

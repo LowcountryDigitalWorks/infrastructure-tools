@@ -210,5 +210,43 @@ class WebhookVerifyTests(unittest.TestCase):
             self.assertEqual(ctx.exception.status, 400)
 
 
+    def test_rejects_nonfinite_now_and_malformed_timestamps(self):
+        import math
+        ts = "1700000000"
+        sig = sign_standard_webhook(
+            webhook_id="msg_nf", webhook_timestamp=ts, raw_body=self.body, secret=self.secret
+        )
+        headers = {
+            "webhook-id": "msg_nf",
+            "webhook-timestamp": ts,
+            "webhook-signature": sig,
+        }
+        for bad_now in (math.nan, math.inf, -math.inf, True, "1700000000"):
+            with self.assertRaises(RelayError) as ctx:
+                verify_standard_webhook(
+                    headers=headers, raw_body=self.body, secret=self.secret, now=bad_now
+                )
+            self.assertEqual(ctx.exception.status, 400)
+            self.assertEqual(ctx.exception.code, "INVALID_WEBHOOK_NOW")
+
+        for bad_ts in ("--1700000000", "170000000²", "١٧٠٠٠٠٠٠٠٠"):
+            with self.assertRaises(RelayError) as ctx:
+                sign_standard_webhook(
+                    webhook_id="msg_ts", webhook_timestamp=bad_ts, raw_body=self.body, secret=self.secret
+                )
+            self.assertEqual(ctx.exception.code, "INVALID_WEBHOOK_TIMESTAMP")
+            with self.assertRaises(RelayError) as ctx:
+                verify_standard_webhook(
+                    headers={
+                        "webhook-id": "msg_ts",
+                        "webhook-timestamp": bad_ts,
+                        "webhook-signature": sig,
+                    },
+                    raw_body=self.body,
+                    secret=self.secret,
+                    now=1700000000,
+                )
+            self.assertEqual(ctx.exception.code, "WEBHOOK_TIMESTAMP_INVALID")
+
 if __name__ == "__main__":
     unittest.main()

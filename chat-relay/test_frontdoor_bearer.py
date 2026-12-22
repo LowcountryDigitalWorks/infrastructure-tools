@@ -160,5 +160,43 @@ class FrontDoorBearerTests(unittest.TestCase):
         self.assertNotIn(digest_bearer_token(_MUSE_TOKEN), manifest_text)
 
 
+    def test_rejects_nonfinite_expiry_clock_and_json_constants(self):
+        import math
+        for bad_exp in (math.nan, math.inf, -math.inf):
+            with self.assertRaises(RelayError) as ctx:
+                BearerRoleBinding(
+                    role="muse",
+                    principal_id="muse",
+                    token_sha256=digest_bearer_token(_MUSE_TOKEN),
+                    allowed_rooms=frozenset({"general"}),
+                    expires_at=bad_exp,
+                )
+            self.assertEqual(ctx.exception.code, "INVALID_EXPIRY")
+
+        binding = BearerRoleBinding(
+            role="muse",
+            principal_id="muse",
+            token_sha256=digest_bearer_token(_MUSE_TOKEN),
+            allowed_rooms=frozenset({"general"}),
+            expires_at=9999999999.0,
+        )
+        bad_clock_adapter = FrontDoorBearerAdapter([binding], clock=lambda: math.nan)
+        with self.assertRaises(RelayError) as ctx:
+            bad_clock_adapter.verify_and_authorize(
+                claimed_role="muse",
+                authorization_header=f"Bearer {_MUSE_TOKEN}",
+                raw_json_bytes=b'{"action":"poll_mailbox","room_id":"general"}',
+            )
+        self.assertEqual(ctx.exception.code, "INVALID_CLOCK_TIME")
+
+        good_adapter = FrontDoorBearerAdapter([binding], clock=lambda: 1000.0)
+        with self.assertRaises(RelayError) as ctx:
+            good_adapter.verify_and_authorize(
+                claimed_role="muse",
+                authorization_header=f"Bearer {_MUSE_TOKEN}",
+                raw_json_bytes=b'{"action":"poll_mailbox","room_id":"general","limit":NaN}',
+            )
+        self.assertEqual(ctx.exception.code, "INVALID_JSON")
+
 if __name__ == "__main__":
     unittest.main()
