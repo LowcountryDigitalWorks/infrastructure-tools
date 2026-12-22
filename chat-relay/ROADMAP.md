@@ -34,7 +34,8 @@ Detailed logs of earlier releases live in GitBook (`TJYWvAvxCyquoBTc5kVY`) and `
 | `#402` | Hardening: `webhook_dedupe`, `dead_letter`, `relay_tokens`, `web_inbox_v0`, `unified_store` | `dc22103b` | `success` (5/5) |
 | `#403` | Hardening: `audit_export`, `release_manifest`, `webhook_verify`, `frontdoor_bearer`, `posix_open_safe`, `observability`, `config` | `5efaa5c6` | `success` (5/5) |
 | `#404` | Pass 4 hardening: `worker.js`, `durable_mailbox.py`, `pilot_check`, `relay_doctor`, `health_report`, Node ESM contract | `4b24057f` | `success` (5/5) |
-| Pass 5 | UX Steward polish (`web_inbox_v0.py` zinc/indigo, `<details>` diagnostics, unread/empty labels, 320/390px reflow) + `relay_cli`/`unified_store_cli`/`bench_hot_paths` hardening | pending | pending |
+| `#405` | Pass 5 UX Steward polish (`web_inbox_v0.py` zinc/indigo, `<details>` diagnostics, unread/empty labels, 320/390px reflow) + `relay_cli`/`unified_store_cli`/`bench_hot_paths` hardening | `d74f1914` | `success` (5/5) |
+| Pass 6 | UX Steward Round 2 (Chromium 320/390/1280px light/dark audit, `/status` overflow fix, 24px/44px tap targets, `relay_server.py` role-link escaping) + `event_signal.py` non-finite/clock-jump hardening | pending | pending |
 
 ## Confirmed `ldw-beats-01` Proofs (`05:06 ET Dec 21`, `#207` comment `7908597097`)
 

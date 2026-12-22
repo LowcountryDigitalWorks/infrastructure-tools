@@ -176,5 +176,57 @@ class EventSignalTests(unittest.TestCase):
             self.assertEqual(ctx.exception.status, 403)
             self.assertEqual(victim.read_text(encoding="ascii"), "original")
 
+
+    def test_validate_poke_and_emit_reject_non_finite_and_bool_changed_at(self) -> None:
+        from event_signal import compute_snapshot_etag
+
+        for bad_ts in (float("nan"), float("inf"), float("-inf"), True, False, "1700000000"):
+            with self.assertRaises(RelayError) as ctx:
+                validate_poke({
+                    "room_id": "room-1",
+                    "seq": 1,
+                    "changed_at": bad_ts,
+                    "event_type": "message_persisted",
+                })
+            self.assertEqual(ctx.exception.status, 400)
+            self.assertEqual(ctx.exception.code, "INVALID_CHANGED_AT")
+
+        signaler = EventSignaler(clock=lambda: 1_700_000_000.0)
+        with self.assertRaises(RelayError) as bool_ctx:
+            signaler.emit("muse", room_id="room-1", seq=1, changed_at=True)  # type: ignore[arg-type]
+        self.assertEqual(bool_ctx.exception.code, "INVALID_CHANGED_AT")
+
+        bad_clock_signaler = EventSignaler(clock=lambda: float("nan"))
+        with self.assertRaises(RelayError) as clk_ctx:
+            bad_clock_signaler.emit("muse", room_id="room-1", seq=1)
+        self.assertEqual(clk_ctx.exception.code, "INVALID_CLOCK")
+        with self.assertRaises(RelayError) as snap_ctx:
+            bad_clock_signaler.snapshot()
+        self.assertEqual(snap_ctx.exception.code, "INVALID_CLOCK")
+
+        with self.assertRaises(ValueError):
+            compute_snapshot_etag({"room-1": {"seq": 1, "changed_at": float("nan"), "event_type": "manual_poke"}})
+
+    def test_emit_recovers_cleanly_from_backward_clock_jump(self) -> None:
+        clock = _FakeClock(2_000_000_000.0)
+        signaler = EventSignaler(clock=clock)
+
+        r1 = signaler.emit("muse", room_id="room-clk", seq=1)
+        self.assertEqual(r1["decision"], DECISION_EMIT)
+
+        # Simulate NTP backward wall-clock jump of 1 hour.
+        clock.advance(-3600.0)
+        r2 = signaler.emit("muse", room_id="room-clk", seq=2)
+        self.assertEqual(r2["decision"], DECISION_DEFERRED_RATE_LIMIT)
+        self.assertEqual(r2["next_eligible_at"], 2_000_000_000.0 - 3600.0 + 300.0)
+        # Monotonic room seq still advances despite backward clock step.
+        self.assertEqual(signaler.snapshot()["rooms"]["room-clk"]["seq"], 2)
+
+        # After one min_interval_s from clamped anchor, emission resumes.
+        clock.advance(300.0)
+        r3 = signaler.emit("muse", room_id="room-clk", seq=3)
+        self.assertEqual(r3["decision"], DECISION_EMIT)
+        self.assertEqual(r3["seq"], 3)
+
 if __name__ == "__main__":
     unittest.main()

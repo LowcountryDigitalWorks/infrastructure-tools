@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import time
 from dataclasses import dataclass
@@ -182,7 +183,11 @@ def validate_poke(poke: dict) -> dict:
     if type(seq) is not int or seq < 0:
         raise RelayError(400, "INVALID_SIGNAL_SEQ")
     changed_at = poke["changed_at"]
-    if isinstance(changed_at, bool) or not isinstance(changed_at, (int, float)):
+    if (
+        isinstance(changed_at, bool)
+        or not isinstance(changed_at, (int, float))
+        or not math.isfinite(float(changed_at))
+    ):
         raise RelayError(400, "INVALID_CHANGED_AT")
     event_type = poke["event_type"]
     if type(event_type) is not str or event_type not in SIGNAL_EVENT_TYPES:
@@ -206,6 +211,7 @@ def compute_snapshot_etag(rooms_state: dict[str, dict]) -> str:
         sort_keys=True,
         separators=(",", ":"),
         ensure_ascii=True,
+        allow_nan=False,
     )
     digest = hashlib.sha256(canonical.encode("ascii")).hexdigest()[:32]
     return f'"{digest}"'
@@ -295,8 +301,15 @@ class EventSignaler:
         allowed poll or ETag check sees the latest seq.
         """
         profile = self.get_profile(target_principal)
-        now = float(self._clock())
-        ts = now if changed_at is None else float(changed_at)
+        raw_now = self._clock()
+        if (
+            isinstance(raw_now, bool)
+            or not isinstance(raw_now, (int, float))
+            or not math.isfinite(float(raw_now))
+        ):
+            raise RelayError(400, "INVALID_CLOCK")
+        now = float(raw_now)
+        ts = now if changed_at is None else changed_at
         poke = validate_poke({
             "room_id": room_id,
             "seq": seq,
@@ -364,6 +377,19 @@ class EventSignaler:
             state = self._target_state.get(key)
             if state is not None:
                 elapsed = now - state["last_emit_at"]
+                if elapsed < 0:
+                    # Wall-clock stepped backward: clamp anchor to prevent permanent
+                    # coalescing while deferring this poke for one min_interval_s.
+                    state["last_emit_at"] = now
+                    return self._build_result(
+                        decision=DECISION_DEFERRED_RATE_LIMIT,
+                        principal_id=pid,
+                        poke=poke,
+                        etag=etag,
+                        duplicate=False,
+                        next_eligible_at=now + min_interval_s,
+                        transport=profile.transport,
+                    )
                 if elapsed < profile.burst_coalesce_window_s:
                     return self._build_result(
                         decision=DECISION_COALESCED,
@@ -407,10 +433,17 @@ class EventSignaler:
                 rooms_copy = {rid: dict(self._rooms[rid])} if rid in self._rooms else {}
             else:
                 rooms_copy = {k: dict(v) for k, v in sorted(self._rooms.items())}
+            raw_now = self._clock()
+            if (
+                isinstance(raw_now, bool)
+                or not isinstance(raw_now, (int, float))
+                or not math.isfinite(float(raw_now))
+            ):
+                raise RelayError(400, "INVALID_CLOCK")
             return {
                 "contract_version": EVENT_SIGNAL_CONTRACT_VERSION,
                 "etag": compute_snapshot_etag(rooms_copy),
-                "generated_at": float(self._clock()),
+                "generated_at": float(raw_now),
                 "wake_authority": "NONE",
                 "delivery_status": STATUS_NOTICE,
                 "rooms": rooms_copy,
@@ -421,7 +454,7 @@ class EventSignaler:
         target = Path(path)
         snap = self.snapshot(room_id=room_id)
         encoded = (
-            json.dumps(snap, sort_keys=True, separators=(",", ":"), ensure_ascii=True) + "\n"
+            json.dumps(snap, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False) + "\n"
         ).encode("ascii")
         lock_path = target.with_name(f"{target.name}.lock")
         with advisory_file_lock(lock_path):
