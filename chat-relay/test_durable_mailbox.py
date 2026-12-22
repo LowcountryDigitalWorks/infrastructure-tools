@@ -707,5 +707,24 @@ class DurableMailboxTests(unittest.TestCase):
             )
 
 
+    def test_context_manager_closes_connection(self) -> None:
+        path = self.directory("ctx_mgr")
+        with self.open(directory=path) as box:
+            _, res = self.send(box, body="ctx test")
+            self.assertEqual(res["state"], "IN_MAILBOX")
+        self.assert_code(
+            DurableRefused, "DURABLE_CLOSED",
+            lambda: box.receive("ir02"),
+        )
+
+    def test_overflow_clock_raises_durable_clock(self) -> None:
+        box = self.open(directory=self.directory("overflow_clock"))
+        self.now[0] = 1e20
+        self.assert_code(
+            DurableRefused, "DURABLE_CLOCK",
+            lambda: self.send(box, body="overflow clock"),
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
