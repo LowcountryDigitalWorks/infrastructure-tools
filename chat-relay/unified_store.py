@@ -526,8 +526,8 @@ def verify_backup_restore_drill(
     if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
         raise RelayError(403, "SYMLINK_OR_NON_REGULAR_BACKUP_REFUSED")
 
-    orig_bytes = backup_path.read_bytes()
-    backup_sha256 = hashlib.sha256(orig_bytes).hexdigest()
+    with backup_path.open("rb") as fh:
+        backup_sha256 = hashlib.file_digest(fh, "sha256").hexdigest()
 
     with tempfile.TemporaryDirectory(prefix="ldw-restore-drill-") as tmp:
         restore_dir = Path(tmp) / "restored"
@@ -585,7 +585,8 @@ def verify_backup_restore_drill(
             coord = Stage4TriggerCoordinator(master_secret=master_secret)
             dedupe_result = coord.load_dedupe_state(dedupe_state_path)
 
-    after_sha256 = hashlib.sha256(backup_path.read_bytes()).hexdigest()
+    with backup_path.open("rb") as fh:
+        after_sha256 = hashlib.file_digest(fh, "sha256").hexdigest()
     if after_sha256 != backup_sha256:
         raise DurableRefused("DURABLE_TAMPER", "backup file mutated during restore drill")
 
