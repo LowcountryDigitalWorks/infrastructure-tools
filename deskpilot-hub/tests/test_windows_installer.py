@@ -49,13 +49,18 @@ def test_windows_install_uninstall_rollback_fixture(tmp_path: Path):
     assert (install_root / ".venv" / "Scripts" / "deskpilot-hub.exe").is_file()
 
     task_info = subprocess.run(
-        ["powershell.exe", "-NoProfile", "-Command", f"Get-ScheduledTask -TaskName '{TASK_NAME}' -ErrorAction Stop"],
+        [
+            "powershell.exe",
+            "-NoProfile",
+            "-Command",
+            f"(Get-ScheduledTask -TaskName '{TASK_NAME}' -ErrorAction Stop).Principal.LogonType",
+        ],
         capture_output=True,
         text=True,
         timeout=30,
     )
     assert task_info.returncode == 0
-    assert "Interactive" in task_info.stdout
+    assert task_info.stdout.strip() == "Interactive"
 
     rollback = _run_ps(UNINSTALL_PS1, "-InstallRoot", str(install_root), "-KeepConfig")
     assert rollback.returncode == 0, rollback.stdout + rollback.stderr

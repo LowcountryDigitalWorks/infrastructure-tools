@@ -14,7 +14,7 @@ REPLACEMENT = "must-not-land-in-file\n"
 
 
 def test_write_private_file_refuses_world_readable_target(tmp_path: Path):
-    path = tmp_path / "token"
+    path = tmp_path / "cfg" / "token"
     write_private_fixture(path, SYNTHETIC)
     assert_private_permissions(path, 0o600)
     set_fixture_public_read(path, enabled=True)

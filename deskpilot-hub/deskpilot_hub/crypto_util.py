@@ -184,6 +184,7 @@ def _path_is_private(path: Path) -> bool:
 def _ensure_private_dir_for_write(path: Path) -> None:
     """Create the parent directory privately; refuse before write if it stays world-accessible."""
     parent = path.resolve()
+    hardened_here: set[Path] = set()
     if not parent.exists():
         missing: list[Path] = []
         cursor = parent
@@ -192,10 +193,14 @@ def _ensure_private_dir_for_write(path: Path) -> None:
             cursor = cursor.parent
         for directory in reversed(missing):
             directory.mkdir()
+            resolved = directory.resolve()
             if os.name == "nt":
-                _windows_owner_only_acl(directory)
+                _windows_owner_only_acl(resolved)
             else:
-                os.chmod(directory, 0o700)
+                os.chmod(resolved, 0o700)
+            hardened_here.add(resolved)
+    if parent in hardened_here:
+        return
     if not _path_is_private(parent):
         raise PermissionError(f"INSECURE_PERMISSIONS:{parent.name}")
 
