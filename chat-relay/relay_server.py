@@ -282,7 +282,13 @@ class RelayServerApp:
                 if exc.code not in ("ROOM_EXISTS", "ROOM_ID_CONFLICT"):
                     raise
 
-    def emit_signal_async(self, *, room_id: str, seq: int) -> None:
+    def emit_signal_async(
+        self,
+        *,
+        room_id: str,
+        seq: int,
+        target_principal: str = "gm-dot",
+    ) -> None:
         """Record a local payload-free poke and optionally push to CF Worker."""
         poke = {
             "room_id": room_id,
@@ -294,8 +300,22 @@ class RelayServerApp:
         def _run() -> None:
             try:
                 with self._signal_lock:
-                    self._signaler.record_poke(poke)
-                    if self.signal_file is not None:
+                    stale = False
+                    try:
+                        self._signaler.emit(
+                            target_principal,
+                            room_id=room_id,
+                            seq=poke["seq"],
+                            event_type=poke["event_type"],
+                        )
+                    except RelayError as exc:
+                        # Under concurrent POSTs, an older seq thread can acquire
+                        # _signal_lock after a newer seq already advanced the room.
+                        if exc.code == "SIGNAL_SEQ_REGRESSION":
+                            stale = True
+                        else:
+                            raise
+                    if not stale and self.signal_file is not None:
                         self._signaler.write_signal_snapshot(self.signal_file, room_id=room_id)
             except Exception as exc:
                 self.log_event(
@@ -835,7 +855,11 @@ def main(argv: list[str] | None = None) -> int:
         local_readonly_inbox=args.local_readonly_inbox,
     )
     if args.ensure_rooms:
-        app.ensure_allowed_rooms()
+        try:
+            app.ensure_allowed_rooms()
+        except Exception:
+            messenger.close()
+            raise
 
     try:
         server = HardenedRelayHTTPServer((bind_host, args.port), app)
