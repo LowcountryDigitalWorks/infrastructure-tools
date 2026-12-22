@@ -414,5 +414,19 @@ class TestWebInboxSearchFilter(unittest.TestCase):
         self.assertIn("No messages matched that filter.", xss_html)
 
 
+class TestWebInboxMainCleanup(unittest.TestCase):
+    def test_main_closes_messenger_when_bind_fails(self) -> None:
+        import os
+        from unittest.mock import MagicMock, patch
+        import web_inbox_v0
+
+        fake_messenger = MagicMock()
+        with patch.dict(os.environ, {"RELAY_MASTER_SECRET": "synthetic-secret-32-bytes-minimum!"}),              patch.object(web_inbox_v0, "Stage2Messenger", return_value=fake_messenger),              patch.object(web_inbox_v0, "create_loopback_server", side_effect=OSError("port in use")):
+            with tempfile.TemporaryDirectory() as tmp:
+                with self.assertRaises(OSError):
+                    web_inbox_v0.main(["--host", "127.0.0.1", "--port", "8765", "--journal-dir", tmp])
+        fake_messenger.close.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()

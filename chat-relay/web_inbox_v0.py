@@ -701,7 +701,11 @@ def main(argv: list[str] | None = None) -> int:
     messenger = Stage2Messenger(
         secret_env.encode("utf-8"), Path(args.journal_dir), opt_in=STAGE2_OPT_IN
     )
-    server = create_loopback_server(messenger, host=safe_host, port=args.port)
+    try:
+        server = create_loopback_server(messenger, host=safe_host, port=args.port)
+    except Exception:
+        messenger.close()
+        raise
     try:
         server.serve_forever()
     except KeyboardInterrupt:
