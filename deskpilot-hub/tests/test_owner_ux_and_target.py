@@ -12,7 +12,7 @@ from deskpilot_hub.cli import main
 from deskpilot_hub.target_agent import TargetHttpServer, TargetRuntime, init_target, load_token
 
 from conftest import ISSUER, pkce_pair, register_client, write_targets
-from fixture_permissions import assert_private_permissions
+from fixture_permissions import assert_private_permissions, private_fixture_root
 
 CHATGPT_STABLE = "https://chatgpt.com/connector_platform_oauth_redirect"
 CHATGPT_CALLBACK = "https://chatgpt.com/connector/oauth/cb_test_123"
@@ -68,7 +68,7 @@ def test_setup_cookie_one_click_refresh_and_signout_all(hub, tmp_path, capsys):
     assert url.startswith(ISSUER + "/setup/")
     stored = json.loads((hub["config_dir"] / "setup_tokens.json").read_text(encoding="utf-8"))
     assert token not in json.dumps(stored)
-    assert stat.S_IMODE((hub["config_dir"] / "setup_tokens.json").stat().st_mode) == 0o600
+    assert_private_permissions(hub["config_dir"] / "setup_tokens.json", 0o600)
 
     status, _, page = hub["client"].request("GET", "/setup/" + token)
     assert status == 200
@@ -237,9 +237,10 @@ def test_mcp_unknown_session_404_annotations_and_cors(hub):
 
 
 def test_init_target_and_hub_round_trip(hub, tmp_path, capsys):
-    target_dir = tmp_path / "target"
-    sandbox = tmp_path / "sandbox"
-    token_file = tmp_path / "token"
+    secret_root = private_fixture_root(tmp_path)
+    target_dir = secret_root / "target"
+    sandbox = secret_root / "sandbox"
+    token_file = secret_root / "token"
     rc = main([
         "init-target",
         "--config-dir", str(target_dir),
