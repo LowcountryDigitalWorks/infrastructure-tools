@@ -56,7 +56,7 @@ Gate D: non-GitHub IR candidates may carry a separately verifiable immutable art
 
 Related authority: infrastructure-tools #207, #43, #52; business-operations #470, #720. Source merge would not authorize deployment, plugin installation, remote message exposure, new privileged authority or spending. Target incremental cash: $0.
 
-## Module & Operator CLI Map (`#398`–`#401`)
+## Module & Operator CLI Map (`#398`–`#403`)
 
 All modules are Python 3.11+ standard-library only (`$0` incremental spend, zero external dependencies, synthetic/public data only, zero secrets committed, no standing listener started).
 
@@ -65,7 +65,7 @@ All modules are Python 3.11+ standard-library only (`$0` incremental spend, zero
 - **Stage 3/4/5 Coordination:** `stage3_adapters.py`, `stage4_triggers.py` (bounded TTL/LRU persisted digest-only dedupe), `stage5_continuity.py`, `dead_letter.py` (CSPRNG jitter backoff, quarantine summary/prune), `event_signal.py` (payload-free monotonic poke + lock-serialized atomic snapshot)
 - **Adapters & Verifiers (Offline / Source-Only):** `mcp_local.py`, `site_https_adapter.py`, `frontdoor_bearer.py`, `webhook_verify.py` (Standard Webhooks v1 `whsec_` HMAC-SHA256 + Cursor-hosted `Authorization: Bearer` SHA-256 constant-time verifier), `webhook_dedupe.py` (persistent digest-only `ldw-webhook-dedupe-v1` replay store), `webhook_pipeline.py`, `message_board_ui_v0.py`, `web_inbox_v0.py` (WCAG 2.2 zero-JS UI, print CSS, `/status`, RFC 9110 `ETag`/`304`), `audit_export.py`, `relay_observability.py`, `relay_config.py`, `bench_hot_paths.py`, `health_report.py`
 - **Runnable HTTP Server & Turnkey Setup (live on `ldw-beats-01`):** `relay_server.py` (`ThreadingHTTPServer`, default port `8788`, `RELAY_MASTER_SECRET`, strict loopback default, digest-only bearer auth + grace-window `previous_tokens`, `GET /`/`/inbox` zero-JS HTML inbox with `?q=` search, `Stage2Messenger` capture-before-ACK, `/health` ETag `304`, `/status` zero-JS HTML, async `EventSignaler.emit(...)` + optional `cf_signal_client.py poke`), `relay_tokens.py` (`0600` digest-only `issue`/`rotate`/`revoke`/`list` CLI with `advisory_file_lock` + `atomic_write_bytes`) + `test_relay_server.py` + `deploy/setup_relay_server.sh` (`systemd --user`, `0600` digest-only `tokens.json`) + `deploy/wire_cf_signal.sh` + `deploy/cf-signal-worker/setup_cf_worker.sh` (`wrangler` 1-command deploy).
-- **Hybrid Edge Signal Package & Client (Ready-to-Deploy, NOT Deployed):** `deploy/cf-signal-worker/` (`worker.js`, `package.json`, `wrangler.toml.example`, `README.md`) + `cf_signal_client.py` (stdlib HTTPS/loopback client, `If-None-Match` `304`, zero-retry `HOLD_UNKNOWN_TIMEOUT`) + `test_cf_signal_worker_contract.py` + `test_cf_signal_client.py` · **Owner checklist:** [`OWNER_STEPS.md`](OWNER_STEPS.md) — keeps durable SQLite/state on `ldw-beats-01` while relaying payload-free monotonic pokes at the Cloudflare edge under `$0` free-tier limits.
+- **Hybrid Edge Signal Package & Client (Live on CF Workers `$0` Free Tier):** `deploy/cf-signal-worker/` (`worker.js`, `package.json`, `wrangler.toml.example`, `README.md`) + `cf_signal_client.py` (stdlib HTTPS/loopback client, `If-None-Match` `304`, zero-retry `HOLD_UNKNOWN_TIMEOUT`) + `test_cf_signal_worker_contract.py` + `test_cf_signal_client.py` · **Owner checklist:** [`OWNER_STEPS.md`](OWNER_STEPS.md) — keeps durable SQLite/state on `ldw-beats-01` while relaying payload-free monotonic pokes at the Cloudflare edge under `$0` free-tier limits.
 
 ### Operator CLIs
 

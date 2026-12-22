@@ -56,7 +56,9 @@ def build_health_report(
     dedupe_summary: dict[str, Any] | None = None
     if webhook_dedupe_path is not None:
         dp = Path(webhook_dedupe_path)
-        if dp.exists():
+        if dp.is_symlink():
+            dedupe_summary = {"ok": False, "error": "SYMLINK_REFUSED"}
+        elif dp.exists():
             try:
                 ds = WebhookDedupeStore(dp)
                 dedupe_summary = {"ok": True, **ds.summary()}
@@ -143,9 +145,11 @@ def _format_human(report: dict[str, Any]) -> str:
         rows.append(("Manifest", mf_summary))
     if report["webhook_dedupe"] is not None:
         wd = report["webhook_dedupe"]
-        rows.append(
-            ("Webhook Dedupe", f"ok={wd['ok']} entries={wd.get('entry_count', 'n/a')}")
-        )
+        if wd.get("error"):
+            wd_summary = f"ok={wd['ok']} error={wd['error']}"
+        else:
+            wd_summary = f"ok={wd['ok']} entries={wd.get('entry_count', 'n/a')}"
+        rows.append(("Webhook Dedupe", wd_summary))
     if report["dead_letter"] is not None:
         dl = report["dead_letter"]
         counts = dl.get("counts", {})
@@ -202,7 +206,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     use_json = bool(args.json) or args.format == "json"
     if use_json:
-        print(json.dumps(report, sort_keys=True, ensure_ascii=True))
+        print(json.dumps(report, sort_keys=True, ensure_ascii=True, allow_nan=False))
     else:
         print(_format_human(report))
     if args.strict:

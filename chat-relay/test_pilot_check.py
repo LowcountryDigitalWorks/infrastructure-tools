@@ -34,6 +34,18 @@ class PilotCheckTests(unittest.TestCase):
             pilot_check.run_pilot_check("unregistered-bot")
         self.assertEqual(ctx.exception.code, "UNKNOWN_SURFACE")
 
+    def test_unknown_surface_cli_exits_2_cleanly(self) -> None:
+        buf_j = io.StringIO()
+        with redirect_stdout(buf_j):
+            rc_j = pilot_check.main(["--surface", "unregistered-bot", "--format", "json"])
+        self.assertEqual(rc_j, 2)
+        payload = json.loads(buf_j.getvalue())
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["error"], "UNKNOWN_SURFACE")
+
+        rc_t = pilot_check.main(["--surface", "unregistered-bot", "--format", "table"])
+        self.assertEqual(rc_t, 2)
+
 
     def test_format_table_and_json_alias(self) -> None:
         buf_t = io.StringIO()

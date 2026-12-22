@@ -134,6 +134,20 @@ class TestHealthReport(unittest.TestCase):
         human_err = _format_human(report)
         self.assertIn("error=BAD_JSON", human_err)
 
+    def test_symlinked_webhook_dedupe_path_fails_closed(self) -> None:
+        import os
+
+        if os.name != "posix":
+            self.skipTest("posix symlink test")
+        link_path = self.root / "wh_dedupe_link.json"
+        link_path.symlink_to(self.root / "missing-target.json")
+        report = build_health_report(webhook_dedupe_path=link_path, env={})
+        self.assertFalse(report["ok"])
+        self.assertFalse(report["webhook_dedupe"]["ok"])
+        self.assertEqual(report["webhook_dedupe"]["error"], "SYMLINK_REFUSED")
+        human = _format_human(report)
+        self.assertIn("error=SYMLINK_REFUSED", human)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -342,10 +342,24 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    report = run_pilot_check(args.surface)
     use_json = bool(args.json) or args.format == "json"
+    try:
+        report = run_pilot_check(args.surface)
+    except RelayError as exc:
+        if use_json:
+            print(
+                json.dumps(
+                    {"ok": False, "error": exc.code, "status": exc.status},
+                    sort_keys=True,
+                    ensure_ascii=True,
+                    allow_nan=False,
+                )
+            )
+        else:
+            print(f"[ERR] {exc.code} (surface={args.surface})", file=sys.stderr)
+        return 2
     if use_json:
-        print(json.dumps(report, sort_keys=True, ensure_ascii=True))
+        print(json.dumps(report, sort_keys=True, ensure_ascii=True, allow_nan=False))
     else:
         print(_format_human(report))
     return 0 if report["ok"] else 1
