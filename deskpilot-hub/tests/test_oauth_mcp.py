@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from fixture_permissions import assert_private_permissions, set_fixture_public_read, write_private_fixture
+from fixture_permissions import assert_private_permissions, private_fixture_root, set_fixture_public_read, write_private_fixture
 from pathlib import Path
 
 from deskpilot_hub.cli import main
@@ -208,8 +208,9 @@ def test_full_oauth_refresh_rotation_and_mcp_tools(hub, mock_target):
 
 
 def test_init_owner_permissions_and_fail_closed_startup(tmp_path: Path):
+    secret_root = private_fixture_root(tmp_path, "secrets")
     config_dir = tmp_path / "cfg"
-    passphrase_out = tmp_path / "pass.txt"
+    passphrase_out = secret_root / "pass.txt"
     rc = main(["init-owner", "--config-dir", str(config_dir), "--issuer", ISSUER, "--passphrase-out", str(passphrase_out)])
     assert rc == 0
     for name in ("owner.json", "signing.key", "hub.json", "targets.json"):

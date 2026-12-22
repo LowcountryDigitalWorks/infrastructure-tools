@@ -61,6 +61,13 @@ def write_private_fixture(path: Path, data: str) -> None:
     write_private_file(path, data)
 
 
+def private_fixture_root(tmp_path: Path, name: str = "priv") -> Path:
+    """Create a disposable owner-only parent for secret outputs on Windows NTFS runners."""
+    root = tmp_path / name
+    write_private_file(root / ".keep", "")
+    return root
+
+
 def set_fixture_public_read(path: Path, *, enabled: bool) -> None:
     """Only use with disposable test fixtures inside a restricted parent."""
     if os.name != "nt":
