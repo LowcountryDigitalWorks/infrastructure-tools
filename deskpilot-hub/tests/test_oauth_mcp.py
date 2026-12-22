@@ -1,15 +1,15 @@
 from __future__ import annotations
 
 import json
-import os
-import stat
 from pathlib import Path
 
 from deskpilot_hub.cli import main
 from deskpilot_hub.config import load_config
+from deskpilot_hub.crypto_util import write_private_file
 from deskpilot_hub.errors import HubError
 
 from conftest import ISSUER, authorize, issue_tokens, pkce_pair, register_client, write_targets
+from fixture_permissions import assert_private_permissions, private_fixture_root, set_fixture_public_read
 
 
 def test_healthz_unauthenticated(hub):
@@ -91,8 +91,7 @@ def test_pkce_plain_and_invalid_verifier_rejected(hub):
 def test_full_oauth_refresh_rotation_and_mcp_tools(hub, mock_target):
     host, port = mock_target.server_address[:2]
     token_file = hub["config_dir"] / "target.token"
-    token_file.write_text("target-secret-token\n", encoding="utf-8")
-    os.chmod(token_file, 0o600)
+    write_private_file(token_file, "target-secret-token\n")
     write_targets(hub["config_dir"], [
         {
             "name": "mock-target",
@@ -209,14 +208,14 @@ def test_full_oauth_refresh_rotation_and_mcp_tools(hub, mock_target):
 
 
 def test_init_owner_permissions_and_fail_closed_startup(tmp_path: Path):
+    secret_root = private_fixture_root(tmp_path)
     config_dir = tmp_path / "cfg"
-    passphrase_out = tmp_path / "pass.txt"
+    passphrase_out = secret_root / "pass.txt"
     rc = main(["init-owner", "--config-dir", str(config_dir), "--issuer", ISSUER, "--passphrase-out", str(passphrase_out)])
     assert rc == 0
     for name in ("owner.json", "signing.key", "hub.json", "targets.json"):
-        mode = (config_dir / name).stat().st_mode
-        assert stat.S_IMODE(mode) == 0o600
-    assert stat.S_IMODE(passphrase_out.stat().st_mode) == 0o600
+        assert_private_permissions(config_dir / name, 0o600)
+    assert_private_permissions(passphrase_out, 0o600)
     load_config(config_dir)
 
     empty = tmp_path / "empty"
@@ -233,9 +232,11 @@ def test_init_owner_permissions_and_fail_closed_startup(tmp_path: Path):
 
 def test_serve_refuses_world_readable_secrets(owner_env):
     path = owner_env["config_dir"] / "signing.key"
-    os.chmod(path, 0o644)
+    set_fixture_public_read(path, enabled=True)
     try:
         load_config(owner_env["config_dir"])
         raise AssertionError("expected insecure permissions refusal")
     except HubError as exc:
         assert exc.code == "INSECURE_CONFIG_PERMISSIONS"
+    finally:
+        set_fixture_public_read(path, enabled=False)

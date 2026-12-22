@@ -11,6 +11,7 @@ from threading import RLock
 from deskpilot_hub.config import (
     LEGACY_PASSPHRASE_FILE,
     OWNER_FILE,
+    REFRESH_FILE,
     SESSIONS_FILE,
     SETUP_TOKENS_FILE,
     HubConfig,
@@ -161,18 +162,62 @@ class OwnerAuth:
         for key in expired:
             tokens.pop(key, None)
 
-    def set_passphrase(self, passphrase: str, confirm: str | None = None) -> None:
+    def _validated_owner(self, passphrase: str, confirm: str | None) -> dict:
         if confirm is not None and passphrase != confirm:
             raise HubError("PASSPHRASE_MISMATCH")
         try:
-            owner = hash_passphrase(passphrase)
+            return hash_passphrase(passphrase)
         except ValueError as exc:
             raise HubError("PASSPHRASE_TOO_SHORT") from exc
+
+    def _revoke_browser_sessions_locked(self) -> None:
+        self._sessions = {"sessions": {}}
+        _save_json(self.config.path(SESSIONS_FILE), self._sessions)
+
+    def _write_owner_locked(self, owner: dict) -> None:
         write_private_file(self.config.path(OWNER_FILE), json.dumps(owner, indent=2, sort_keys=True) + "\n")
         legacy = self.config.path(LEGACY_PASSPHRASE_FILE)
         if legacy.exists():
             legacy.unlink()
-        self.reload_owner()
+        object.__setattr__(self.config, "owner", owner)
+
+    def revoke_refresh_file(self) -> None:
+        _save_json(self.config.path(REFRESH_FILE), {"tokens": {}})
+
+    def set_passphrase(self, passphrase: str, confirm: str | None = None) -> None:
+        """Replace the owner passphrase and drop every browser session.
+
+        OAuth refresh grants are cleared on disk. The HTTP layer also drops
+        the in-memory grant cache. A caller that should stay signed in must
+        create a new session after this returns.
+        """
+        owner = self._validated_owner(passphrase, confirm)
+        with self._lock:
+            self._write_owner_locked(owner)
+            self._revoke_browser_sessions_locked()
+            self.revoke_refresh_file()
+
+    def complete_setup(self, token: str, passphrase: str, confirm: str | None = None) -> None:
+        """Validate, consume the one-time link, and replace owner state together.
+
+        A failed passphrase check leaves the link and previous owner hash intact.
+        A consumed link cannot be reused. Existing browser sessions are revoked.
+        """
+        owner = self._validated_owner(passphrase, confirm)
+        if not isinstance(token, str) or not token:
+            raise HubError("SETUP_TOKEN_INVALID", status=404)
+        with self._lock:
+            tokens = self._reload_setup()
+            self._gc_setup(tokens)
+            key = sha256_hex(token)
+            record = tokens.get(key)
+            if not isinstance(record, dict) or int(record.get("exp", 0)) < _now():
+                raise HubError("SETUP_TOKEN_INVALID", status=404)
+            self._write_owner_locked(owner)
+            tokens.pop(key, None)
+            _save_json(self.config.path(SETUP_TOKENS_FILE), self._setup)
+            self._revoke_browser_sessions_locked()
+            self.revoke_refresh_file()
 
 
 def mint_setup_link(config_dir: Path, ttl_minutes: int = DEFAULT_SETUP_TTL_MINUTES) -> str:

@@ -9,6 +9,9 @@ from urllib.parse import urlsplit
 
 from deskpilot_hub.crypto_util import chmod_private_dir, require_private_file
 from deskpilot_hub.errors import HubError
+from deskpilot_hub.targets import parse_targets, validate_enabled_targets
+
+LOOPBACK_BINDS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 OWNER_FILE = "owner.json"
 SIGNING_KEY_FILE = "signing.key"
@@ -64,8 +67,8 @@ def normalize_issuer(issuer: str) -> str:
     if not isinstance(issuer, str) or not issuer:
         raise HubError("ISSUER_REQUIRED", status=500)
     parsed = urlsplit(issuer)
-    if parsed.scheme not in {"https", "http"} or not parsed.netloc or parsed.path not in {"", "/"}:
-        raise HubError("ISSUER_INVALID", status=500)
+    if parsed.scheme != "https" or not parsed.netloc or parsed.path not in {"", "/"}:
+        raise HubError("UNSAFE_ISSUER", status=500)
     if parsed.query or parsed.fragment or parsed.username or parsed.password:
         raise HubError("ISSUER_INVALID", status=500)
     return f"{parsed.scheme}://{parsed.netloc}"
@@ -102,10 +105,11 @@ def load_config(config_dir: str | Path, *, host: str | None = None, port: int | 
 
     bind_host = host or os.environ.get("DESKPILOT_HUB_HOST") or str(hub.get("host") or DEFAULT_HOST)
     bind_port = port if port is not None else int(os.environ.get("DESKPILOT_HUB_PORT") or hub.get("port") or DEFAULT_PORT)
-    if not isinstance(bind_host, str) or not bind_host:
-        raise HubError("BIND_HOST_INVALID", status=500)
+    if not isinstance(bind_host, str) or bind_host not in LOOPBACK_BINDS:
+        raise HubError("UNSAFE_BIND", status=500)
     if isinstance(bind_port, bool) or not isinstance(bind_port, int) or not 0 <= bind_port <= 65535:
         raise HubError("BIND_PORT_INVALID", status=500)
+    validate_enabled_targets(parse_targets(_read_json(root / TARGETS_FILE)))
 
     chmod_private_dir(root)
     return HubConfig(
