@@ -306,7 +306,12 @@ class RelayServerApp:
                 )
             if self.cf_client is not None:
                 try:
-                    res = self.cf_client.post_poke(room_id, poke)
+                    res = self.cf_client.post_poke(
+                        room_id,
+                        seq=poke["seq"],
+                        changed_at=poke["changed_at"],
+                        event_type=poke["event_type"],
+                    )
                     self.log_event(
                         "signal_cf_push",
                         level="INFO" if res.ok else "WARN",
