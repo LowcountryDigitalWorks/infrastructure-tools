@@ -152,8 +152,11 @@ def check_registry() -> dict[str, Any]:
 
 
 def _quick_check_sqlite_ro(path: Path) -> str:
-    uri = f"file:{quote(str(path.resolve()))}?mode=ro"
-    conn = sqlite3.connect(uri, uri=True)
+    try:
+        uri = f"file:{quote(str(path.resolve()))}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True)
+    except (OSError, sqlite3.Error) as exc:
+        return f"error:{type(exc).__name__}"
     try:
         row = conn.execute("PRAGMA quick_check;").fetchone()
         return str(row[0]) if row else "empty"
@@ -165,6 +168,19 @@ def _quick_check_sqlite_ro(path: Path) -> str:
 
 def inspect_store_dir(store_dir: Path) -> dict[str, Any]:
     warnings: list[str] = []
+    if store_dir.is_symlink() and not store_dir.exists():
+        return {
+            "ok": False,
+            "exists": False,
+            "path": str(store_dir),
+            "warnings": ["store_dir is a broken symlink"],
+            "sqlite_files": [],
+            "sqlite_quick_check": {},
+            "lock_files": [],
+            "signal_mode_octal": None,
+            "symlinks": [store_dir.name],
+            "mode_octal": None,
+        }
     if not store_dir.exists():
         return {
             "ok": False,
@@ -180,6 +196,19 @@ def inspect_store_dir(store_dir: Path) -> dict[str, Any]:
         }
     if store_dir.is_symlink():
         warnings.append("store_dir itself is a symlink")
+    if not store_dir.is_dir():
+        return {
+            "ok": False,
+            "exists": True,
+            "path": str(store_dir),
+            "warnings": ["store_dir is not a directory"],
+            "sqlite_files": [],
+            "sqlite_quick_check": {},
+            "lock_files": [],
+            "signal_mode_octal": None,
+            "symlinks": [],
+            "mode_octal": None,
+        }
     mode_octal: str | None = None
     if os.name == "posix":
         st = os.lstat(store_dir)
@@ -210,7 +239,8 @@ def inspect_store_dir(store_dir: Path) -> dict[str, Any]:
             if entry.name.endswith(("-wal", "-shm", "-journal")):
                 warnings.append(f"SQLite sidecar present: {entry.name}")
             elif any(entry.name.endswith(sfx) for sfx in SQLITE_DB_SUFFIXES):
-                if entry.stat().st_size > 0:
+                est = entry.lstat()
+                if stat.S_ISREG(est.st_mode) and est.st_size > 0:
                     res = _quick_check_sqlite_ro(entry)
                     sqlite_quick_check[entry.name] = res
                     if res != "ok":
@@ -274,7 +304,7 @@ def run_doctor(
             checks_ok = False
         elif store["symlinks"]:
             checks_ok = False
-        elif any("quick_check failed" in w for w in store["warnings"]):
+        elif any("quick_check failed" in w or "not a directory" in w for w in store["warnings"]):
             checks_ok = False
     if manifest is not None and not manifest["ok"]:
         checks_ok = False
@@ -379,7 +409,7 @@ def main(argv: list[str] | None = None) -> int:
     use_json = bool(args.json) or args.format == "json"
     if use_json:
         safe_report = redact_sensitive(report)
-        print(json.dumps(safe_report, sort_keys=True, ensure_ascii=True))
+        print(json.dumps(safe_report, sort_keys=True, ensure_ascii=True, allow_nan=False))
     else:
         print(_format_human(report))
     if args.strict:

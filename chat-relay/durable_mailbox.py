@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import math
 import os
 import sqlite3
 import stat
@@ -77,6 +78,12 @@ class DurableMailbox:
             conn, self._conn = self._conn, None
             if conn is not None:
                 conn.close()
+
+    def __enter__(self) -> "DurableMailbox":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
 
     def token_for_role(self, role: str) -> str:
         return self._auth.token_for_role(role)
@@ -226,9 +233,14 @@ class DurableMailbox:
         observed = self._clock()
         if isinstance(observed, bool) or not isinstance(observed, (int, float)):
             raise DurableRefused("DURABLE_CLOCK")
-        if observed != observed or observed in (float("inf"), float("-inf")) or observed < 0:
+        if not math.isfinite(observed) or observed < 0:
+            raise DurableRefused("DURABLE_CLOCK")
+        max_safe_ms = ((1 << 63) - 1) - TTL_SECONDS * 1000
+        if observed > max_safe_ms // 1000:
             raise DurableRefused("DURABLE_CLOCK")
         observed_ms = int(observed * 1000)
+        if observed_ms > max_safe_ms:
+            raise DurableRefused("DURABLE_CLOCK")
         stored = self._conn.execute(
             "SELECT value FROM meta WHERE key='wall_high_ms'"
         ).fetchone()
@@ -340,7 +352,7 @@ class DurableMailbox:
                 "meta": [(key, value) for key, value in meta_rows
                          if key != _MAC_FIELD],
                 "messages": rows,
-            }, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+            }, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
             return hmac.new(
                 self._mac_key, payload.encode("ascii"), hashlib.sha256
             ).hexdigest()
@@ -426,8 +438,18 @@ class DurableMailbox:
                 raise DurableRefused("DURABLE_PATH_REFUSED")
             self._refuse_widened(self._db_path, 0o600)
         else:
-            fd = os.open(self._db_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
-            os.close(fd)
+            flags = (
+                os.O_CREAT
+                | os.O_EXCL
+                | os.O_RDWR
+                | getattr(os, "O_CLOEXEC", 0)
+                | getattr(os, "O_NOFOLLOW", 0)
+            )
+            fd = os.open(self._db_path, flags, 0o600)
+            try:
+                os.close(fd)
+            except OSError:
+                raise DurableRefused("DURABLE_PATH_REFUSED") from None
             os.chmod(self._db_path, 0o600)
         self._require_private(self._db_path, 0o600)
         try:
