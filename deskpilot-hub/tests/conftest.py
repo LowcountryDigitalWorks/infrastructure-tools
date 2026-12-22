@@ -13,6 +13,7 @@ from deskpilot_hub.cli import init_owner
 from deskpilot_hub.config import load_config
 from deskpilot_hub.crypto_util import write_private_file
 from deskpilot_hub.http_server import HubHttpServer
+from fixture_permissions import private_fixture_root
 
 
 ISSUER = "https://deskpilot.example.test"
@@ -58,8 +59,9 @@ class HubClient:
 
 @pytest.fixture
 def owner_env(tmp_path: Path):
+    secret_root = private_fixture_root(tmp_path)
     config_dir = tmp_path / "config"
-    passphrase_out = tmp_path / "owner.passphrase"
+    passphrase_out = secret_root / "owner.passphrase"
     init_owner(config_dir, ISSUER, passphrase_out)
     passphrase = passphrase_out.read_text(encoding="utf-8").strip()
     return {"config_dir": config_dir, "passphrase": passphrase, "issuer": ISSUER}

@@ -12,6 +12,7 @@ from deskpilot_hub.cli import main
 from deskpilot_hub.target_agent import TargetHttpServer, TargetRuntime, init_target, load_token
 
 from conftest import ISSUER, pkce_pair, register_client, write_targets
+from fixture_permissions import assert_private_permissions
 
 CHATGPT_STABLE = "https://chatgpt.com/connector_platform_oauth_redirect"
 CHATGPT_CALLBACK = "https://chatgpt.com/connector/oauth/cb_test_123"
@@ -249,8 +250,8 @@ def test_init_target_and_hub_round_trip(hub, tmp_path, capsys):
     out = capsys.readouterr().out
     token = token_file.read_text(encoding="utf-8").strip()
     assert token not in out
-    assert stat.S_IMODE(token_file.stat().st_mode) == 0o600
-    assert stat.S_IMODE(sandbox.stat().st_mode) == 0o700
+    assert_private_permissions(token_file, 0o600)
+    assert_private_permissions(sandbox, 0o700)
 
     runtime = TargetRuntime(load_token(token_file), sandbox)
     server = TargetHttpServer("127.0.0.1", 0, runtime)

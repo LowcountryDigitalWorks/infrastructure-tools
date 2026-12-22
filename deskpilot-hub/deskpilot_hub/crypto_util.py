@@ -8,6 +8,8 @@ import json
 import os
 import secrets
 import stat
+import subprocess
+import tempfile
 from pathlib import Path
 
 SCRYPT_N = 2**14
@@ -107,22 +109,165 @@ def sha256_hex(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
+_WINDOWS_SET_PRIVATE_ACL = r"""
+$ErrorActionPreference = 'Stop'
+$path = $env:DESKPILOT_ACL_PATH
+$isDir = [IO.Directory]::Exists($path)
+if ($isDir) { $acl = [IO.Directory]::GetAccessControl($path) }
+else { $acl = [IO.File]::GetAccessControl($path) }
+$acl.SetAccessRuleProtection($true, $false)
+$sidType = [System.Security.Principal.SecurityIdentifier]
+foreach ($rule in @($acl.GetAccessRules($true, $true, $sidType))) {
+    [void]$acl.RemoveAccessRule($rule)
+}
+$sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+$inherit = if ($isDir) {
+    [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
+} else {
+    [System.Security.AccessControl.InheritanceFlags]::None
+}
+$rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
+    $sid,
+    [System.Security.AccessControl.FileSystemRights]::FullControl,
+    $inherit,
+    [System.Security.AccessControl.PropagationFlags]::None,
+    [System.Security.AccessControl.AccessControlType]::Allow
+)
+$acl.AddAccessRule($rule)
+if ($isDir) { [IO.Directory]::SetAccessControl($path, $acl) }
+else { [IO.File]::SetAccessControl($path, $acl) }
+"""
+
+_WINDOWS_READ_ACL = r"""
+$ErrorActionPreference = 'Stop'
+$path = $env:DESKPILOT_ACL_PATH
+if ([IO.Directory]::Exists($path)) { $acl = [IO.Directory]::GetAccessControl($path) }
+else { $acl = [IO.File]::GetAccessControl($path) }
+$sidType = [System.Security.Principal.SecurityIdentifier]
+$current = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$acl.AreAccessRulesProtected.ToString()
+$current
+foreach ($rule in $acl.GetAccessRules($true, $true, $sidType)) {
+    "{0};{1}" -f $rule.IdentityReference.Value, $rule.AccessControlType
+}
+"""
+
+
+def _windows_powershell(script: str, path: Path) -> subprocess.CompletedProcess[str]:
+    env = {**os.environ, "DESKPILOT_ACL_PATH": str(path)}
+    return subprocess.run(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=15,
+        shell=False,
+    )
+
+
+def _windows_owner_only_acl(path: Path) -> None:
+    completed = _windows_powershell(_WINDOWS_SET_PRIVATE_ACL, path)
+    if completed.returncode != 0:
+        raise PermissionError(f"INSECURE_PERMISSIONS:{path.name}")
+
+
+def _path_is_private(path: Path) -> bool:
+    if os.name == "nt":
+        return _windows_acl_is_private(path)
+    if not path.exists():
+        return False
+    mode = path.stat().st_mode
+    return not (mode & (stat.S_IRWXG | stat.S_IRWXO))
+
+
+def _ensure_private_dir_for_write(path: Path) -> None:
+    """Create the parent directory privately; refuse before write if it stays world-accessible."""
+    parent = path.resolve()
+    hardened_here: set[Path] = set()
+    if not parent.exists():
+        missing: list[Path] = []
+        cursor = parent
+        while not cursor.exists() and cursor != cursor.parent:
+            missing.append(cursor)
+            cursor = cursor.parent
+        for directory in reversed(missing):
+            directory.mkdir()
+            resolved = directory.resolve()
+            if os.name == "nt":
+                _windows_owner_only_acl(resolved)
+            else:
+                os.chmod(resolved, 0o700)
+            hardened_here.add(resolved)
+    if parent in hardened_here:
+        return
+    if not _path_is_private(parent):
+        raise PermissionError(f"INSECURE_PERMISSIONS:{parent.name}")
+
+
+def _windows_acl_is_private(path: Path) -> bool:
+    completed = _windows_powershell(_WINDOWS_READ_ACL, path)
+    if completed.returncode != 0:
+        return False
+    lines = [line.strip() for line in completed.stdout.splitlines() if line.strip()]
+    if len(lines) < 2 or lines[0] != "True":
+        return False
+    current = lines[1]
+    allowed = {current, "S-1-5-18", "S-1-5-32-544"}
+    saw_owner = False
+    for line in lines[2:]:
+        sid, _, kind = line.partition(";")
+        if kind != "Allow":
+            continue
+        if sid not in allowed:
+            return False
+        if sid == current:
+            saw_owner = True
+    return saw_owner
+
+
 def write_private_file(path: Path, data: bytes | str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-    fd = os.open(path, flags, 0o600)
+    payload = data.encode("utf-8") if isinstance(data, str) else data
+    _ensure_private_dir_for_write(path.parent)
+    if path.exists():
+        require_private_file(path)
+    fd, temp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+        dir=path.parent,
+    )
+    temp_path = Path(temp_name)
     try:
-        payload = data.encode("utf-8") if isinstance(data, str) else data
         os.write(fd, payload)
-        os.fchmod(fd, 0o600)
-    finally:
         os.close(fd)
-    os.chmod(path, 0o600)
+        fd = -1
+        if os.name == "nt":
+            _windows_owner_only_acl(temp_path)
+        else:
+            os.chmod(temp_path, 0o600)
+        os.replace(temp_path, path)
+        temp_path = None  # type: ignore[assignment]
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        if temp_path is not None and temp_path.exists():
+            try:
+                temp_path.unlink()
+            except OSError:
+                pass
+    if os.name == "nt":
+        _windows_owner_only_acl(path)
+    else:
+        os.chmod(path, 0o600)
 
 
 def require_private_file(path: Path) -> None:
     if not path.is_file():
         raise FileNotFoundError(str(path))
+    if os.name == "nt":
+        if not _windows_acl_is_private(path):
+            raise PermissionError(f"INSECURE_PERMISSIONS:{path.name}")
+        return
     mode = path.stat().st_mode
     if mode & (stat.S_IRWXG | stat.S_IRWXO):
         raise PermissionError(f"INSECURE_PERMISSIONS:{path.name}")
@@ -130,4 +275,7 @@ def require_private_file(path: Path) -> None:
 
 def chmod_private_dir(path: Path) -> None:
     path.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        _windows_owner_only_acl(path)
+        return
     os.chmod(path, 0o700)
