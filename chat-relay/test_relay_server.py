@@ -5,6 +5,7 @@ import json
 import os
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -432,7 +433,36 @@ class TestRelayServerHTTP(unittest.TestCase):
         logs = self.log_buf.getvalue()
         self.assertIn("signal_cf_push", logs)
         self.assertNotIn("signal_cf_error", logs)
+        self.assertNotIn("signal_local_error", logs)
         self.assertNotIn("synthetic-test-token", logs)
+        self.assertTrue(self.signal_file.exists())
+        snap = json.loads(self.signal_file.read_text(encoding="utf-8"))
+        self.assertEqual(snap["rooms"]["pilot-room"]["seq"], 7)
+
+    def test_emit_signal_async_writes_local_signal_snapshot_and_ignores_stale_seq(self) -> None:
+        self.app.cf_client = None
+        self.app.emit_signal_async(room_id="pilot-room", seq=5)
+        deadline = time.monotonic() + 5.0
+        while not self.signal_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(self.signal_file.exists(), "signal.json was not written")
+        snap = json.loads(self.signal_file.read_text(encoding="utf-8"))
+        self.assertEqual(snap["contract_version"], "v0")
+        self.assertEqual(snap["wake_authority"], "NONE")
+        self.assertTrue(snap["etag"].startswith('"'))
+        room = snap["rooms"]["pilot-room"]
+        self.assertEqual(room["seq"], 5)
+        self.assertEqual(room["event_type"], "message_persisted")
+        self.assertIsInstance(room["changed_at"], float)
+        self.assertEqual(set(room.keys()), {"seq", "changed_at", "event_type"})
+
+        # Out-of-order older seq must be ignored cleanly without logging signal_local_error
+        self.app.emit_signal_async(room_id="pilot-room", seq=3)
+        time.sleep(0.1)
+        snap_after = json.loads(self.signal_file.read_text(encoding="utf-8"))
+        self.assertEqual(snap_after["rooms"]["pilot-room"]["seq"], 5)
+        logs = self.log_buf.getvalue()
+        self.assertNotIn("signal_local_error", logs)
 
 
 if __name__ == "__main__":
