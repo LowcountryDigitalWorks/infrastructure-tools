@@ -79,7 +79,7 @@ from web_inbox_v0 import (
 
 SERVER_VERSION = "0.1"
 DEFAULT_HOST = "127.0.0.1"
-DEFAULT_PORT = 8787
+DEFAULT_PORT = 8788
 DEFAULT_LIMIT = 20
 MAX_LIMIT = 20
 DEFAULT_REQUEST_TIMEOUT_S = 10
@@ -763,7 +763,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--secret-env",
-        default="LDW_RELAY_MASTER_SECRET",
+        default="RELAY_MASTER_SECRET",
         help="Environment variable holding the Stage 2 master secret (never logged).",
     )
     return parser
