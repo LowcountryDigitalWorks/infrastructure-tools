@@ -17,28 +17,12 @@ ConditionPathExists=%h/infrastructure-tools/chat-relay/web_inbox_v0.py
 Type=simple
 WorkingDirectory=%h/infrastructure-tools
 Environment=PYTHONDONTWRITEBYTECODE=1
-# Supply LDW_RELAY_MASTER_SECRET via LoadCredential/EnvironmentFile outside git if ever enabled.
+# Supply RELAY_MASTER_SECRET via LoadCredential/EnvironmentFile outside git if ever enabled.
 ExecStart=/usr/bin/python3 %h/infrastructure-tools/chat-relay/web_inbox_v0.py --host 127.0.0.1 --port 8765 --journal-dir %h/.local/share/ldw-relay-synthetic
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=true
-PrivateTmp=true
-ProtectSystem=strict
-ProtectHome=read-only
-ReadWritePaths=%h/.local/share/ldw-relay-synthetic
 UMask=0077
-PrivateDevices=true
-LockPersonality=true
-RestrictSUIDSGID=true
-RestrictRealtime=true
-RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
-ProtectControlGroups=true
-ProtectKernelTunables=true
-ProtectKernelModules=true
-ProtectKernelLogs=true
-ProtectClock=true
-ProtectHostname=true
-SystemCallArchitectures=native
 MemoryMax=256M
 TasksMax=32
 LimitNOFILE=1024

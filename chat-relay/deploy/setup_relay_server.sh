@@ -4,15 +4,15 @@
 # - Generates ~/.config/ldw-relay/tokens.json (0600, SHA-256 digests ONLY; never plaintext in repo)
 # - Generates ~/.config/ldw-relay/relay.env (0600) with CSPRNG master secret
 # - Optionally imports ~/.config/ldw-relay/cf-signal.env if present
-# - Installs hardened least-privilege systemd --user unit bound strictly to 127.0.0.1:8787
+# - Installs user-safe systemd --user unit bound strictly to 127.0.0.1:8788
 # - Does NOT start the service automatically unless --start is passed!
 #
 # Usage:
-#   bash chat-relay/deploy/setup_relay_server.sh [--start] [--port 8787] [--room pilot-room]
+#   bash chat-relay/deploy/setup_relay_server.sh [--start] [--port 8788] [--room pilot-room]
 set -euo pipefail
 
 START_NOW=0
-PORT=8787
+PORT=8788
 ROOM_ID="pilot-room"
 
 while [[ $# -gt 0 ]]; do
@@ -81,7 +81,7 @@ echo "[2/3] Preparing ${ENV_FILE}..."
 if [[ ! -f "${ENV_FILE}" ]]; then
   MASTER_SECRET="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
   cat > "${ENV_FILE}" <<EOF
-LDW_RELAY_MASTER_SECRET=${MASTER_SECRET}
+RELAY_MASTER_SECRET=${MASTER_SECRET}
 EOF
   chmod 600 "${ENV_FILE}"
 fi
@@ -105,27 +105,11 @@ Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=PYTHONPATH=${REPO_DIR}/chat-relay
 EnvironmentFile=${ENV_FILE}
 ${ENV_EXTRA}
-ExecStart=/usr/bin/python3 ${REPO_DIR}/chat-relay/relay_server.py --host 127.0.0.1 --port ${PORT} --store-dir ${DATA_DIR} --tokens-file ${TOKENS_FILE} --signal-file ${DATA_DIR}/signal.json --ensure-rooms
+ExecStart=/usr/bin/python3 ${REPO_DIR}/chat-relay/relay_server.py --host 127.0.0.1 --port ${PORT} --store-dir ${DATA_DIR} --tokens-file ${TOKENS_FILE} --signal-file ${DATA_DIR}/signal.json --secret-env RELAY_MASTER_SECRET --ensure-rooms
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=true
-PrivateTmp=true
-ProtectSystem=strict
-ProtectHome=read-only
-ReadWritePaths=${DATA_DIR}
 UMask=0077
-PrivateDevices=true
-LockPersonality=true
-RestrictSUIDSGID=true
-RestrictRealtime=true
-RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
-ProtectControlGroups=true
-ProtectKernelTunables=true
-ProtectKernelModules=true
-ProtectKernelLogs=true
-ProtectClock=true
-ProtectHostname=true
-SystemCallArchitectures=native
 MemoryMax=256M
 TasksMax=32
 LimitNOFILE=1024
