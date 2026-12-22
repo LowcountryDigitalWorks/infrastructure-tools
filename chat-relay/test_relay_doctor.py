@@ -76,6 +76,24 @@ class RelayDoctorTests(unittest.TestCase):
                 self.assertFalse(r_sym["ok"])
                 self.assertEqual(r_sym["store_dir"]["symlinks"], ["link.sqlite"])
 
+                broken = Path(tmp) / "broken-store"
+                broken.symlink_to(Path(tmp) / "nonexistent-target")
+                r_broken = relay_doctor.run_doctor(store_dir=broken)
+                self.assertFalse(r_broken["ok"])
+                self.assertEqual(r_broken["store_dir"]["symlinks"], ["broken-store"])
+                self.assertTrue(any("broken symlink" in w for w in r_broken["warnings"]))
+
+                reg_file = Path(tmp) / "not-a-dir"
+                reg_file.write_text("x", encoding="utf-8")
+                r_file = relay_doctor.run_doctor(store_dir=reg_file)
+                self.assertFalse(r_file["ok"])
+                self.assertTrue(any("not a directory" in w for w in r_file["warnings"]))
+
+                dir_sqlite = sdir / "nested.sqlite"
+                dir_sqlite.mkdir()
+                r_dir_sq = relay_doctor.run_doctor(store_dir=sdir)
+                self.assertNotIn("nested.sqlite", r_dir_sq["store_dir"]["sqlite_quick_check"])
+
     def test_cli_json_and_strict_exit_codes(self) -> None:
         buf = io.StringIO()
         with redirect_stdout(buf):
