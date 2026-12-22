@@ -50,7 +50,8 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, unquote, urlparse
+import html
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from cf_signal_client import CfSignalClient
 from durable_mailbox import OPT_IN as STAGE2_OPT_IN, STATUS_NOTICE, DurableRefused
@@ -500,8 +501,8 @@ def _make_handler(app: RelayServerApp) -> type[BaseHTTPRequestHandler]:
                     if role is None:
                         # Local-only readonly landing with role links for convenience
                         roles_links = "".join(
-                            f"<li><a class='room-link' href='/?role={b.principal_id}'>"
-                            f"<code class='id-chip'>{b.principal_id}</code></a></li>"
+                            f"<li class='room'><a class='room-link' href='/?role={quote(b.principal_id, safe='')}'>"
+                            f"<code class='id-chip'>{html.escape(b.principal_id, quote=True)}</code></a></li>"
                             for b in app.bindings
                         )
                         from web_inbox_v0 import _page_shell
