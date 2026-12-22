@@ -53,6 +53,8 @@ class CfSignalWorkerContractTests(unittest.TestCase):
         self.assertIn("default-src 'none'", src)
         self.assertIn("wake_authority: \"NONE\"", src)
         self.assertNotIn("Access-Control-Allow-Origin", src)
+        self.assertIn("function buildSnapshot(roomId, entry, etag)", src)
+        self.assertIn("const rooms = entry ? { [roomId]: entry } : {};", src)
 
     def test_wrangler_example_has_no_secrets(self) -> None:
         cfg = WRANGLER_EXAMPLE.read_text(encoding="utf-8")

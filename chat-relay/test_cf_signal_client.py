@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import unittest
 import urllib.error
 from contextlib import redirect_stdout
 from email.message import Message
+from unittest import mock
 
 import cf_signal_client
 from relay import RelayError
@@ -204,6 +206,113 @@ class CfSignalClientTests(unittest.TestCase):
                         timeout_s=bad,
                     )
                 self.assertEqual(ctx.exception.code, "INVALID_TIMEOUT")
+
+
+    def test_extract_room_seq_handles_canonical_and_edge_shapes(self) -> None:
+        self.assertEqual(
+            cf_signal_client.extract_room_seq({"rooms": {"pilot-room": {"seq": 9}}}, "pilot-room"),
+            9,
+        )
+        self.assertEqual(cf_signal_client.extract_room_seq({"rooms": {}}, "pilot-room"), 0)
+        self.assertEqual(cf_signal_client.extract_room_seq({"signal": {"seq": 4}}, "pilot-room"), 4)
+        self.assertEqual(cf_signal_client.extract_room_seq({"seq": 2}, "pilot-room"), 2)
+        for bad in ({"rooms": {"pilot-room": {"seq": -1}}}, {"rooms": {"pilot-room": {"seq": True}}}, {"rooms": {"pilot-room": {"seq": "7"}}}, None):
+            self.assertEqual(cf_signal_client.extract_room_seq(bad, "pilot-room"), 0)
+
+    def test_cli_poke_reads_env_token_and_auto_increments_seq(self) -> None:
+        secret = "cli-poke-secret-never-print-42"
+        calls: list[tuple[str, dict | None]] = []
+
+        def fake_open(req, timeout=10.0):
+            payload = json.loads(req.data.decode("utf-8")) if req.data else None
+            calls.append((req.get_method(), payload))
+            if req.get_method() == "GET":
+                return _FakeResponse(
+                    200,
+                    {"contract_version": "v0", "rooms": {"pilot-room": {"seq": 11}}},
+                    headers={"ETag": '"etag-11"'},
+                )
+            self.assertEqual(req.get_header("Authorization"), f"Bearer {secret}")
+            return _FakeResponse(
+                200,
+                {"decision": "EMIT", "wake_authority": "NONE", "etag": '"etag-12"'},
+                headers={"ETag": '"etag-12"'},
+            )
+
+        buf = io.StringIO()
+        with mock.patch.dict(os.environ, {"LDW_SIGNAL_WRITE_TOKEN": secret}, clear=False), mock.patch(
+            "urllib.request.urlopen", side_effect=fake_open
+        ), redirect_stdout(buf):
+            rc = cf_signal_client.main(
+                ["--url", "https://relay.example.workers.dev", "--format", "json", "poke", "pilot-room"]
+            )
+        self.assertEqual(rc, 0)
+        out = buf.getvalue()
+        self.assertNotIn(secret, out)
+        parsed = json.loads(out)
+        self.assertEqual(parsed["decision"], "EMIT")
+        self.assertEqual(parsed["etag"], '"etag-12"')
+        self.assertEqual([m for m, _ in calls], ["GET", "POST"])
+        self.assertEqual(calls[1][1]["seq"], 12)
+
+    def test_cli_poke_missing_token_returns_2_and_get_timeout_skips_post(self) -> None:
+        buf = io.StringIO()
+        with mock.patch.dict(os.environ, {}, clear=True), redirect_stdout(buf):
+            rc = cf_signal_client.main(
+                ["--url", "https://relay.example.workers.dev", "--format", "table", "poke", "pilot-room"]
+            )
+        self.assertEqual(rc, 2)
+        self.assertIn("MISSING_WRITE_TOKEN", buf.getvalue())
+
+        methods: list[str] = []
+
+        def fake_get_timeout(req, timeout=10.0):
+            methods.append(req.get_method())
+            raise TimeoutError("timed out")
+
+        buf2 = io.StringIO()
+        with mock.patch.dict(os.environ, {"LDW_SIGNAL_WRITE_TOKEN": "tok-temp"}, clear=False), mock.patch(
+            "urllib.request.urlopen", side_effect=fake_get_timeout
+        ), redirect_stdout(buf2):
+            rc2 = cf_signal_client.main(
+                ["--url", "https://relay.example.workers.dev", "--format", "json", "poke", "pilot-room"]
+            )
+        self.assertEqual(rc2, 1)
+        self.assertEqual(methods, ["GET"])
+        self.assertEqual(json.loads(buf2.getvalue())["decision"], "HOLD_UNKNOWN_TIMEOUT")
+
+    def test_stale_etag_eventual_consistency_and_duplicate_noop(self) -> None:
+        responses = iter([
+            _FakeResponse(200, {"decision": "EMIT", "etag": '"etag-2"'}, headers={"ETag": '"etag-2"'}),
+            _FakeResponse(200, {"contract_version": "v0", "rooms": {"pilot-room": {"seq": 1}}}, headers={"ETag": '"etag-1"'}),
+            _FakeResponse(200, {"decision": "DUPLICATE_NOOP", "etag": '"etag-2"'}, headers={"ETag": '"etag-2"'}),
+            _FakeResponse(200, {"contract_version": "v0", "rooms": {"pilot-room": {"seq": 2}}}, headers={"ETag": '"etag-2"'}),
+        ])
+
+        def fake_seq(req, timeout=10.0):
+            return next(responses)
+
+        client = cf_signal_client.CfSignalClient(
+            "https://relay.example.workers.dev",
+            write_token="tok-ec-1",
+            urlopen=fake_seq,
+        )
+        emit = client.post_poke("pilot-room", seq=2, changed_at="2026-12-22T05:00:00Z", event_type="message_persisted")
+        self.assertTrue(emit.ok)
+        self.assertEqual(emit.etag, '"etag-2"')
+
+        stale_read = client.get_signal("pilot-room")
+        self.assertTrue(stale_read.ok)
+        self.assertEqual(stale_read.etag, '"etag-1"')
+        self.assertEqual(cf_signal_client.extract_room_seq(stale_read.data, "pilot-room"), 1)
+
+        dup = client.post_poke("pilot-room", seq=2, changed_at="2026-12-22T05:00:01Z", event_type="message_persisted")
+        self.assertTrue(dup.ok)
+        self.assertEqual(dup.decision, "DUPLICATE_NOOP")
+
+        settled = client.get_signal("pilot-room")
+        self.assertEqual(settled.etag, '"etag-2"')
+        self.assertEqual(cf_signal_client.extract_room_seq(settled.data, "pilot-room"), 2)
 
 
 if __name__ == "__main__":
