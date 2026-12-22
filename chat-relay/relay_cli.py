@@ -27,6 +27,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import stat
 import sys
 from pathlib import Path
 from typing import Any
@@ -58,7 +59,11 @@ def _resolve_secret(args: argparse.Namespace) -> bytes:
 
 def _ensure_private_dir(path_str: str) -> Path:
     path = Path(path_str)
+    if path.is_symlink():
+        raise SystemExit(f"Refusing symlink directory: {path}")
     path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if path.is_symlink() or not path.is_dir():
+        raise SystemExit(f"Refusing non-directory or symlink path: {path}")
     if os.name == "posix":
         os.chmod(path, 0o700)
     return path
@@ -263,7 +268,10 @@ def _cmd_export_audit(args: argparse.Namespace) -> int:
 
 
 def _cmd_verify_witness(args: argparse.Namespace) -> int:
-    witness = FileBackedSnapshotWitness(Path(args.witness_file).resolve())
+    wpath = Path(args.witness_file)
+    if wpath.is_symlink():
+        raise SystemExit(f"Refusing symlink witness file: {wpath}")
+    witness = FileBackedSnapshotWitness(wpath)
     head = witness.head()
     if args.init_mac:
         cp = WitnessCheckpoint(
@@ -318,8 +326,37 @@ def _cmd_signal_emit(args: argparse.Namespace) -> int:
     return 0
 
 
+def _read_regular_json_object(path_str: str) -> dict[str, Any]:
+    path = Path(path_str)
+    if path.is_symlink():
+        raise SystemExit(f"Refusing symlink signal file: {path}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise SystemExit(f"Unable to open signal file safely: {exc}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise SystemExit(f"Refusing non-regular signal file: {path}")
+        raw = os.read(fd, 1_048_576)
+    finally:
+        os.close(fd)
+
+    def _reject_const(tok: str) -> Any:
+        raise ValueError(f"Non-finite JSON constant refused: {tok}")
+
+    try:
+        data = json.loads(raw.decode("utf-8"), parse_constant=_reject_const)
+    except (UnicodeDecodeError, ValueError, json.JSONDecodeError) as exc:
+        raise SystemExit(f"Invalid signal JSON: {exc}") from exc
+    if not isinstance(data, dict):
+        raise SystemExit("Invalid signal JSON: expected object")
+    return data
+
+
 def _cmd_signal_check(args: argparse.Namespace) -> int:
-    snap = json.loads(Path(args.signal_file).read_text(encoding="utf-8"))
+    snap = _read_regular_json_object(args.signal_file)
     etag_changed = (args.last_seen_etag is None) or (snap.get("etag") != args.last_seen_etag)
     should_poll = should_wake_from_signal(args.last_seen_seq, snap, args.room_id) and etag_changed
     _emit(

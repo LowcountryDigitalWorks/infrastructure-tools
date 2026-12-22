@@ -227,9 +227,12 @@ def _cmd_verify_restore(args: argparse.Namespace) -> int:
 
 
 def _quick_check_readonly(sqlite_path: Path) -> str:
-    uri = f"file:{quote(str(sqlite_path.resolve()))}?mode=ro"
+    if sqlite_path.is_symlink():
+        raise RelayError(403, "SYMLINK_BACKUP_REFUSED")
+    uri = f"file:{quote(str(sqlite_path.resolve()))}?mode=ro&cache=private"
     conn = sqlite3.connect(uri, uri=True, timeout=5.0)
     try:
+        conn.execute("PRAGMA query_only=ON;")
         row = conn.execute("PRAGMA quick_check;").fetchone()
         return str(row[0]) if row else "unknown"
     finally:
@@ -244,6 +247,8 @@ def _cmd_backup_rotate(args: argparse.Namespace) -> int:
     if backup_dir.is_symlink():
         raise RelayError(403, "SYMLINK_BACKUP_DIR_REFUSED")
     backup_dir.mkdir(parents=True, exist_ok=True)
+    if backup_dir.is_symlink() or not backup_dir.is_dir():
+        raise RelayError(403, "SYMLINK_BACKUP_DIR_REFUSED")
     if os.name == "posix":
         os.chmod(backup_dir, 0o700)
 
