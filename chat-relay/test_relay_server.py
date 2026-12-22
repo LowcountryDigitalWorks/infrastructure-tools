@@ -14,6 +14,7 @@ from pathlib import Path
 from durable_mailbox import OPT_IN as STAGE2_OPT_IN
 from frontdoor_bearer import BearerRoleBinding, digest_bearer_token
 from relay import RelayError
+from cf_signal_client import CfSignalClient
 from relay_server import (
     DEFAULT_PORT,
     HardenedRelayHTTPServer,
@@ -347,7 +348,14 @@ class TestRelayServerHTTP(unittest.TestCase):
             def __init__(self) -> None:
                 self.called = threading.Event()
 
-            def post_poke(self, room_id: str, poke: dict) -> None:
+            def post_poke(
+                self,
+                room_id: str,
+                *,
+                seq: int,
+                changed_at: str,
+                event_type: str,
+            ) -> None:
                 self.called.set()
                 raise RuntimeError("simulated CF outage")
 
@@ -378,6 +386,53 @@ class TestRelayServerHTTP(unittest.TestCase):
         self.assertTrue(failing_cf.called.wait(timeout=5))
         # Ensure CF poke failure was logged without failing durable capture
         self.assertIn("signal_cf_error", self.log_buf.getvalue())
+
+    def test_emit_signal_async_calls_cf_client_post_poke_with_keyword_args(self) -> None:
+        called = threading.Event()
+        captured: dict[str, object] = {}
+
+        class _FakeResponse:
+            status = 200
+            headers = {"ETag": '"test-etag"'}
+
+            def __enter__(self) -> "_FakeResponse":
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+            def getcode(self) -> int:
+                return 200
+
+            def read(self, n: int = -1) -> bytes:
+                return b'{"decision":"OK"}'
+
+        def _fake_urlopen(req: urllib.request.Request, timeout: float = 10.0) -> _FakeResponse:
+            captured["url"] = req.full_url
+            captured["method"] = req.get_method()
+            captured["payload"] = json.loads((req.data or b"{}").decode("utf-8"))
+            called.set()
+            return _FakeResponse()
+
+        self.app.cf_client = CfSignalClient(
+            "https://ldw-relay-signal.example.invalid",
+            write_token="synthetic-test-token",
+            urlopen=_fake_urlopen,
+        )
+        self.app.emit_signal_async(room_id="pilot-room", seq=7)
+        self.assertTrue(called.wait(timeout=5))
+        self.assertEqual(captured["method"], "POST")
+        self.assertEqual(captured["url"], "https://ldw-relay-signal.example.invalid/signal/pilot-room")
+        payload = captured["payload"]
+        assert isinstance(payload, dict)
+        self.assertEqual(set(payload.keys()), {"room_id", "seq", "changed_at", "event_type"})
+        self.assertEqual(payload["room_id"], "pilot-room")
+        self.assertEqual(payload["seq"], 7)
+        self.assertEqual(payload["event_type"], "message_persisted")
+        logs = self.log_buf.getvalue()
+        self.assertIn("signal_cf_push", logs)
+        self.assertNotIn("signal_cf_error", logs)
+        self.assertNotIn("synthetic-test-token", logs)
 
 
 if __name__ == "__main__":
