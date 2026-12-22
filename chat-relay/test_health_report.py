@@ -60,6 +60,16 @@ class TestHealthReport(unittest.TestCase):
         self.assertIn("[ERR] DEGRADED", human)
         self.assertIn("Hint:", human)
 
+    def test_build_health_report_relay_master_secret_vs_prefixed_legacy(self) -> None:
+        ok_report = build_health_report(env={"RELAY_MASTER_SECRET": "synthetic-only"})
+        self.assertTrue(ok_report["ok"])
+        self.assertEqual(ok_report["status"], "READY_READ_ONLY")
+
+        bad_report = build_health_report(env={"LDW_RELAY_MASTER_SECRET": "synthetic-only"})
+        self.assertFalse(bad_report["ok"])
+        self.assertEqual(bad_report["status"], "DEGRADED")
+        self.assertFalse(bad_report["config"]["ok"])
+
     def test_cli_json_and_table_exit_zero(self) -> None:
         buf = StringIO()
         with redirect_stdout(buf):

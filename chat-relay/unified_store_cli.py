@@ -50,13 +50,13 @@ _SYNTHETIC_DEV_KEY = b"ldw-unified-cli-synthetic-dev-only-key-32b"
 
 
 def _resolve_secret(args: argparse.Namespace) -> bytes:
-    env_val = os.environ.get("LDW_RELAY_MASTER_SECRET")
+    env_val = os.environ.get("RELAY_MASTER_SECRET")
     if env_val:
         return env_val.encode("utf-8")
     if getattr(args, "synthetic_dev_key", False):
         return _SYNTHETIC_DEV_KEY
     raise SystemExit(
-        "Set LDW_RELAY_MASTER_SECRET or pass --synthetic-dev-key for synthetic local runs."
+        "Set RELAY_MASTER_SECRET or pass --synthetic-dev-key for synthetic local runs."
     )
 
 

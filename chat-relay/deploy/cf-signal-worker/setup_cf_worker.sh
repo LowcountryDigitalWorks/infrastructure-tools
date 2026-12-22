@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Turnkey 1-command deploy for LDW Chat Relay Cloudflare Worker signal relay ($0 free tier).
 # - Checks node/npx availability
-# - Logs into Cloudflare if needed
+# - Verifies Cloudflare authentication (fails fast if unauthenticated)
 # - Creates SIGNAL_KV namespace (or reuses existing ID) and writes wrangler.toml locally
 # - Generates a CSPRNG SIGNAL_WRITE_TOKEN stored ONLY in ~/.config/ldw-relay/cf-signal.env (0600)
 #   and never printed to stdout
@@ -33,7 +33,8 @@ chmod 700 "${CONFIG_DIR}"
 
 echo "[1/5] Checking Cloudflare login..."
 if ! npx --yes wrangler whoami >/dev/null 2>&1; then
-  npx --yes wrangler login
+  echo "[ERR] Not authenticated with Cloudflare Wrangler. Run 'npx wrangler login' (or set CLOUDFLARE_API_TOKEN) and re-run." >&2
+  exit 1
 fi
 
 echo "[2/5] Preparing KV namespace SIGNAL_KV..."
