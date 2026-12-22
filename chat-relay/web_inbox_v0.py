@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import hmac
 import html
 import ipaddress
 import json
@@ -33,6 +34,7 @@ import math
 import os
 import re
 import sys
+import time
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -54,16 +56,24 @@ _CSP = (
     "form-action 'none'; "
     "frame-ancestors 'none'"
 )
+_CSP_COMPOSE = (
+    "default-src 'none'; "
+    "style-src 'unsafe-inline'; "
+    "base-uri 'none'; "
+    "form-action 'self'; "
+    "frame-ancestors 'none'"
+)
+CSRF_BUCKET_SECONDS = 3600
 
 _BASE_CSS = (
     ":root{color-scheme:light dark;--bg:#fafafa;--card:#ffffff;--fg:#09090b;--muted:#52525b;"
     "--line:#e4e4e7;--row-hover:#f4f4f5;--badge:#f4f4f5;--accent:#eef2ff;--accent-fg:#3730a3;"
     "--focus:#4f46e5;--ok:#ecfdf5;--ok-fg:#065f46;--warn:#fffbeb;--warn-fg:#92400e;"
-    "--err:#fef2f2;--err-fg:#991b1b}"
+    "--err:#fef2f2;--err-fg:#991b1b;--btn-bg:#4f46e5;--btn-fg:#ffffff}"
     "@media (prefers-color-scheme:dark){:root{--bg:#09090b;--card:#18181b;--fg:#fafafa;"
     "--muted:#a1a1aa;--line:#27272a;--row-hover:#202024;--badge:#27272a;--accent:#1e1b4b;"
     "--accent-fg:#c7d2fe;--focus:#818cf8;--ok:#064e3b;--ok-fg:#a7f3d0;--warn:#451a03;"
-    "--warn-fg:#fde68a;--err:#450a0a;--err-fg:#fecaca}}"
+    "--warn-fg:#fde68a;--err:#450a0a;--err-fg:#fecaca;--btn-bg:#818cf8;--btn-fg:#09090b}}"
     "*{box-sizing:border-box}"
     "body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;max-width:980px;"
     "margin:0 auto;padding:20px 16px 40px;background:var(--bg);color:var(--fg);line-height:1.45}"
@@ -125,6 +135,22 @@ _BASE_CSS = (
     "tbody tr:hover{background:var(--row-hover)}"
     "tr:last-child td{border-bottom:none}"
     ".empty-cell{padding:16px 12px;text-align:center;color:var(--muted)}"
+    ".compose-form{display:flex;flex-direction:column;gap:8px;margin-top:12px;"
+    "padding:12px 14px;background:var(--card);border:1px solid var(--line);border-radius:8px}"
+    ".compose-field{display:flex;flex-direction:column;gap:4px}"
+    ".compose-label{font-size:12.5px;font-weight:600;color:var(--fg)}"
+    ".compose-input,.compose-textarea{width:100%;min-height:44px;padding:10px 12px;"
+    "font-family:inherit;font-size:14px;color:var(--fg);background:var(--bg);"
+    "border:1px solid var(--line);border-radius:6px;overflow-wrap:anywhere}"
+    ".compose-textarea{min-height:88px;resize:vertical}"
+    ".compose-submit{display:inline-flex;align-items:center;justify-content:center;"
+    "align-self:flex-start;min-height:44px;padding:8px 18px;border:1px solid var(--focus);"
+    "border-radius:6px;background:var(--btn-bg);color:var(--btn-fg);"
+    "font-family:inherit;font-size:14px;font-weight:600;cursor:pointer}"
+    ".compose-submit:hover{opacity:0.92}"
+    ".form-error{margin:0;padding:8px 10px;border-radius:6px;background:var(--err);"
+    "color:var(--err-fg);border:1px solid var(--err-fg);font-size:13px;overflow-wrap:anywhere}"
+    "@media (max-width:520px){.compose-submit{width:100%}}"
     "footer{margin-top:24px;padding-top:10px;border-top:1px solid var(--line);"
     "font-size:12px;color:var(--muted)}"
     ".sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap}"
@@ -135,6 +161,51 @@ _BASE_CSS = (
     ".skip-link,nav,.quick-links{display:none!important}"
     ".diag{border-color:#999}.card,.room,.table-wrap{break-inside:avoid;border-color:#999}}"
 )
+
+
+def generate_csrf_token(
+    secret: bytes,
+    principal_id: str,
+    room_id: str = "",
+    *,
+    now: float | None = None,
+) -> str:
+    """Derive a per-principal time-bucketed HMAC-SHA256 CSRF token."""
+    ts = time.time() if now is None else float(now)
+    bucket = int(ts // CSRF_BUCKET_SECONDS)
+    msg = f"ldw-relay-csrf-v1:{principal_id}:{room_id}:{bucket}".encode("utf-8")
+    digest = hmac.new(secret, msg, hashlib.sha256).hexdigest()
+    return f"{bucket}:{digest}"
+
+
+def verify_csrf_token(
+    secret: bytes,
+    principal_id: str,
+    token: str | None,
+    room_id: str = "",
+    *,
+    now: float | None = None,
+) -> bool:
+    """Constant-time verification of a time-bucketed HMAC-SHA256 CSRF token."""
+    if not isinstance(secret, (bytes, bytearray)) or not secret:
+        return False
+    if not isinstance(token, str) or ":" not in token:
+        return False
+    parts = token.split(":", 1)
+    if len(parts) != 2:
+        return False
+    bucket_str, presented_hex = parts
+    if not bucket_str.isdigit() or len(presented_hex) != 64:
+        return False
+    bucket = int(bucket_str)
+    ts = time.time() if now is None else float(now)
+    current_bucket = int(ts // CSRF_BUCKET_SECONDS)
+    # Allow current bucket and immediately preceding bucket to avoid hour-boundary drops.
+    if bucket not in (current_bucket, current_bucket - 1):
+        return False
+    msg = f"ldw-relay-csrf-v1:{principal_id}:{room_id}:{bucket}".encode("utf-8")
+    expected_hex = hmac.new(bytes(secret), msg, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(presented_hex, expected_hex)
 
 
 def assert_loopback_host(host: str) -> str:
@@ -244,6 +315,14 @@ def render_inbox_html(
     room_rows: list[dict[str, Any]] | None = None,
     presence: dict[str, Any] | None = None,
     search_query: str | None = None,
+    can_compose: bool = False,
+    csrf_token: str | None = None,
+    new_msg_csrf_token: str | None = None,
+    form_error: str | None = None,
+    form_body: str = "",
+    form_reply_to: str = "",
+    form_room_id: str | None = None,
+    allowed_room_ids: list[str] | None = None,
 ) -> str:
     """Render a self-contained, zero-script, accessible, XSS-escaped HTML inbox page."""
     esc_role = html.escape(role, quote=True)
@@ -323,6 +402,35 @@ def render_inbox_html(
                 else "<tr><td colspan='5' class='empty-cell' role='status'>No messages in this room yet.</td></tr>"
             )
         )
+        reply_form_html = ""
+        if can_compose and csrf_token:
+            esc_csrf = html.escape(csrf_token, quote=True)
+            esc_action = f"/inbox/rooms/{quote(selected_room, safe='')}/messages"
+            err_html = (
+                f"<p class='form-error' role='alert'>{html.escape(form_error, quote=True)}</p>"
+                if form_error and (form_room_id is None or form_room_id == selected_room)
+                else ""
+            )
+            esc_fbody = html.escape(form_body if (form_room_id is None or form_room_id == selected_room) else "", quote=True)
+            esc_freply = html.escape(form_reply_to if (form_room_id is None or form_room_id == selected_room) else "", quote=True)
+            reply_form_html = (
+                f"<form method='POST' action='{esc_action}' class='compose-form' aria-label='Reply in {esc_sel}'>"
+                f"<input type='hidden' name='csrf_token' value='{esc_csrf}'>"
+                f"<input type='hidden' name='room_id' value='{esc_sel}'>"
+                f"{err_html}"
+                f"<div class='compose-field'>"
+                f"<label class='compose-label' for='reply-to-{esc_sel}'>Reply to message ID (optional)</label>"
+                f"<input id='reply-to-{esc_sel}' name='reply_to' type='text' class='compose-input' "
+                f"value='{esc_freply}' autocomplete='off' maxlength='128' placeholder='Paste message ID'>"
+                f"</div>"
+                f"<div class='compose-field'>"
+                f"<label class='compose-label' for='msg-body-{esc_sel}'>Message to {esc_sel}</label>"
+                f"<textarea id='msg-body-{esc_sel}' name='body' class='compose-textarea' rows='3' "
+                f"required maxlength='8192' placeholder='Write a reply...'>{esc_fbody}</textarea>"
+                f"</div>"
+                f"<button type='submit' class='compose-submit'>Send message</button>"
+                f"</form>"
+            )
         rows_html = (
             f"<section aria-labelledby='room-heading'>"
             f"<h2 id='room-heading'>Room: <code class='id-chip'>{esc_sel}</code></h2>"
@@ -332,7 +440,57 @@ def render_inbox_html(
             "<thead><tr><th scope='col'>Message ID</th><th scope='col'>Sender</th>"
             "<th scope='col'>Preview</th><th scope='col'>Time (UTC)</th>"
             "<th scope='col'>Status</th></tr></thead>"
-            f"<tbody>{body_rows}</tbody></table></div></section>"
+            f"<tbody>{body_rows}</tbody></table></div>{reply_form_html}</section>"
+        )
+
+    new_msg_html = ""
+    if can_compose and new_msg_csrf_token:
+        esc_nc = html.escape(new_msg_csrf_token, quote=True)
+        room_choices = list(allowed_room_ids) if allowed_room_ids else [
+            str(r.get("room_id", "")) for r in rooms if r.get("room_id")
+        ]
+        if room_choices:
+            opts = "".join(
+                f"<option value='{html.escape(rid, quote=True)}'"
+                + (" selected" if (form_room_id == rid or (form_room_id is None and selected_room == rid)) else "")
+                + f">{html.escape(rid, quote=True)}</option>"
+                for rid in room_choices
+            )
+            room_input_html = (
+                "<select id='new-room-id' name='room_id' class='compose-input' required>"
+                f"{opts}</select>"
+            )
+        else:
+            esc_default_r = html.escape(form_room_id or "", quote=True)
+            room_input_html = (
+                "<input id='new-room-id' name='room_id' type='text' class='compose-input' "
+                f"value='{esc_default_r}' required maxlength='64' placeholder='e.g. pilot-room'>"
+            )
+        global_err_html = (
+            f"<p class='form-error' role='alert'>{html.escape(form_error, quote=True)}</p>"
+            if form_error and selected_room is None
+            else ""
+        )
+        open_attr = " open" if (form_error and selected_room is None) else ""
+        esc_nbody = html.escape(form_body if selected_room is None else "", quote=True)
+        new_msg_html = (
+            f"<details class='diag'{open_attr}>"
+            "<summary>New room message</summary>"
+            "<div class='diag-body'>"
+            "<form method='POST' action='/inbox/messages' class='compose-form' aria-label='Send a new room message'>"
+            f"<input type='hidden' name='csrf_token' value='{esc_nc}'>"
+            f"{global_err_html}"
+            "<div class='compose-field'>"
+            "<label class='compose-label' for='new-room-id'>Room</label>"
+            f"{room_input_html}"
+            "</div>"
+            "<div class='compose-field'>"
+            "<label class='compose-label' for='new-msg-body'>Message</label>"
+            f"<textarea id='new-msg-body' name='body' class='compose-textarea' rows='3' "
+            f"required maxlength='8192' placeholder='Write a message...'>{esc_nbody}</textarea>"
+            "</div>"
+            "<button type='submit' class='compose-submit'>Post message</button>"
+            "</form></div></details>"
         )
 
     unread_pill_cls = "badge badge-unread" if total_unread > 0 else "badge"
@@ -356,6 +514,7 @@ def render_inbox_html(
         f"<ul class='rooms'>{rooms_html}</ul>"
         "</section>"
         f"{rows_html}"
+        f"{new_msg_html}"
     )
     return _page_shell(
         title="LDW Relay Local Inbox (v0)",
