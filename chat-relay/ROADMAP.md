@@ -1,6 +1,6 @@
 # LDW Chat Relay — Roadmap (`#207`)
 
-**Status:** Stages 1–5 + Releases A–AF + live `ldw-beats-01` & CF Signal Worker deployment (`#307`–`#401`).  
+**Status:** Stages 1–5 + Releases A–AF + live `ldw-beats-01` & CF Signal Worker deployment (`#307`–`#403`).  
 **Last updated:** 2026-12-22  
 **Quickstart for Eddie:** [`OWNER_STEPS.md`](OWNER_STEPS.md) (two 1-command turnkey blocks, zero secrets).  
 **Governance:** `$0` incremental spend · zero external dependencies · synthetic/public data only · zero secrets · `systemd --user` service NOT auto-started · CF Worker NOT deployed from sandbox · `BO#458` admission hold active (`muse`/`vesper` 5-min `poll_only`, `wake_authority="NONE"`).
@@ -31,6 +31,8 @@ Detailed logs of earlier releases live in GitBook (`TJYWvAvxCyquoBTc5kVY`) and `
 | `#399` | `wire_cf_signal.sh` + post-write poke fix | `ec0651a5` | `success` (5/5) |
 | `#400` | `cf_signal_client.py poke` CLI, canonical `extract_room_seq`, `wire_cf_signal.sh` simplification | `84d35b18` | `success` (5/5) |
 | `#401` | `relay_server.py` `emit_signal_async` -> `EventSignaler.emit(...)`, startup close fix | `7d7736fb` | `success` (5/5) |
+| `#402` | Hardening: `webhook_dedupe`, `dead_letter`, `relay_tokens`, `web_inbox_v0`, `unified_store` | `dc22103b` | `success` (5/5) |
+| `#403` | Hardening: `audit_export`, `release_manifest`, `webhook_verify`, `frontdoor_bearer`, `posix_open_safe`, `observability`, `config` | `5efaa5c6` | `success` (5/5) |
 
 ## Confirmed `ldw-beats-01` Proofs (`05:06 ET Dec 21`, `#207` comment `7908597097`)
 
@@ -52,4 +54,4 @@ Detailed logs of earlier releases live in GitBook (`TJYWvAvxCyquoBTc5kVY`) and `
 - GitBook sync (`TJYWvAvxCyquoBTc5kVY`) deferred until reconnected.
 - Tailscale SSH ACL tightening and Rerun MCP remain deferred.
 - Confirm Grokbot webhook variant (`whsec_` HMAC vs. Cursor Bearer).
-- Author-excluded review disposition for Releases **Q–AF** and `#398`–`#401`.
+- Author-excluded review disposition for Releases **Q–AF** and `#398`–`#403`.

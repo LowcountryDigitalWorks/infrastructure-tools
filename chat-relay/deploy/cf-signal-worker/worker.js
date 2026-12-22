@@ -8,7 +8,7 @@
  *   without opening inbound ports on `ldw-beats-01` or breaking on home Wi-Fi drops.
  *
  * Contract parity: `chat-relay/event_signal.py` (`EVENT_SIGNAL_CONTRACT_VERSION = "v0"`).
- * Status: READY-TO-DEPLOY SOURCE (NOT deployed live from the assistant sandbox).
+ * Status: LIVE SOURCE (deployed on ldw-relay-signal; never deploy from the assistant sandbox).
  */
 
 const EVENT_SIGNAL_CONTRACT_VERSION = "v0";
@@ -58,6 +58,9 @@ function normalizeRoomId(raw) {
 }
 
 function canonicalStringify(value) {
+  if (typeof value === "number" && !Number.isFinite(value)) {
+    throw new TypeError("non-finite number");
+  }
   if (value === null || typeof value !== "object") {
     return JSON.stringify(value);
   }
@@ -100,13 +103,33 @@ async function timingSafeBearerCheck(authHeader, expectedToken) {
     crypto.subtle.digest("SHA-256", enc.encode(provided)),
     crypto.subtle.digest("SHA-256", enc.encode(expectedToken)),
   ]);
-  return provided.length > 0 && crypto.subtle.timingSafeEqual(a, b);
+  const equal = crypto.subtle.timingSafeEqual(a, b);
+  return equal && provided.length > 0;
+}
+
+function normalizeEtagForWeakCompare(tag) {
+  return tag.startsWith("W/") ? tag.slice(2).trim() : tag;
 }
 
 function ifNoneMatchHit(headerValue, etag) {
   if (!headerValue) return false;
+  const target = normalizeEtagForWeakCompare(etag.trim());
   const candidates = headerValue.split(",").map((v) => v.trim());
-  return candidates.includes("*") || candidates.includes(etag);
+  return candidates.some((c) => c === "*" || normalizeEtagForWeakCompare(c) === target);
+}
+
+function parseStoredEntry(raw) {
+  if (!raw) return { ok: true, entry: null };
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return { ok: false, entry: null };
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || !Number.isSafeInteger(parsed.seq) || parsed.seq < 0) {
+    return { ok: false, entry: null };
+  }
+  return { ok: true, entry: parsed };
 }
 
 function validatePokePayload(raw, urlRoomId) {
@@ -123,10 +146,15 @@ function validatePokePayload(raw, urlRoomId) {
   if (!roomId || roomId !== urlRoomId) {
     return { ok: false, status: 400, code: "INVALID_ROOM_ID" };
   }
-  if (!Number.isInteger(raw.seq) || raw.seq < 0) {
+  if (!Number.isSafeInteger(raw.seq) || raw.seq < 0) {
     return { ok: false, status: 400, code: "INVALID_SEQ" };
   }
-  if (typeof raw.changed_at !== "string" || raw.changed_at.trim().length === 0 || raw.changed_at.length > 64) {
+  if (
+    typeof raw.changed_at !== "string" ||
+    raw.changed_at.trim().length === 0 ||
+    raw.changed_at.length > 64 ||
+    /[\u0000-\u001f\u007f]/.test(raw.changed_at)
+  ) {
     return { ok: false, status: 400, code: "INVALID_CHANGED_AT" };
   }
   if (typeof raw.event_type !== "string" || !SIGNAL_EVENT_TYPES.has(raw.event_type)) {
@@ -183,7 +211,13 @@ export default {
       return errorResponse(404, "NOT_FOUND");
     }
 
-    const roomId = normalizeRoomId(decodeURIComponent(match[1]));
+    let decodedRoom;
+    try {
+      decodedRoom = decodeURIComponent(match[1]);
+    } catch {
+      return errorResponse(400, "INVALID_ROOM_ID");
+    }
+    const roomId = normalizeRoomId(decodedRoom);
     if (!roomId) {
       return errorResponse(400, "INVALID_ROOM_ID");
     }
@@ -192,7 +226,11 @@ export default {
 
     if (method === "GET" || method === "HEAD") {
       const existingRaw = await env.SIGNAL_KV.get(kvKey);
-      const entry = existingRaw ? JSON.parse(existingRaw) : null;
+      const stored = parseStoredEntry(existingRaw);
+      if (!stored.ok) {
+        return errorResponse(500, "SIGNAL_STORE_CORRUPT");
+      }
+      const entry = stored.entry;
       const roomsMap = entry ? { [roomId]: entry } : {};
       const etag = await computeEtag(roomsMap);
       const cacheHeaders = {
@@ -235,6 +273,13 @@ export default {
         return errorResponse(415, "UNSUPPORTED_MEDIA_TYPE");
       }
 
+      const contentLengthHeader = request.headers.get("Content-Length");
+      if (contentLengthHeader !== null && /^[0-9]+$/.test(contentLengthHeader.trim())) {
+        if (Number(contentLengthHeader.trim()) > MAX_BODY_BYTES) {
+          return errorResponse(413, "REQUEST_TOO_LARGE");
+        }
+      }
+
       const text = await request.text();
       if (new TextEncoder().encode(text).byteLength > MAX_BODY_BYTES) {
         return errorResponse(413, "REQUEST_TOO_LARGE");
@@ -254,7 +299,11 @@ export default {
       const next = validation.poke;
 
       const existingRaw = await env.SIGNAL_KV.get(kvKey);
-      const existing = existingRaw ? JSON.parse(existingRaw) : null;
+      const stored = parseStoredEntry(existingRaw);
+      if (!stored.ok) {
+        return errorResponse(500, "SIGNAL_STORE_CORRUPT");
+      }
+      const existing = stored.entry;
 
       if (existing) {
         if (next.seq < existing.seq) {
