@@ -1,7 +1,7 @@
 # LDW Chat Relay — Roadmap (`#207`)
 
-**Status:** Internal development — Stages 1–5 + Releases A–AF (`#307`–`#395` + Release AF). Turnkey server & CF Worker scripts ready; not auto-started or live-deployed.  
-**Last updated:** 2026-12-21  
+**Status:** Stages 1–5 + Releases A–AF + live `ldw-beats-01` & CF Signal Worker deployment (`#307`–`#401`).  
+**Last updated:** 2026-12-22  
 **Quickstart for Eddie:** [`OWNER_STEPS.md`](OWNER_STEPS.md) (two 1-command turnkey blocks, zero secrets).  
 **Governance:** `$0` incremental spend · zero external dependencies · synthetic/public data only · zero secrets · `systemd --user` service NOT auto-started · CF Worker NOT deployed from sandbox · `BO#458` admission hold active (`muse`/`vesper` 5-min `poll_only`, `wake_authority="NONE"`).
 
@@ -26,8 +26,11 @@ Detailed logs of earlier releases live in GitBook (`TJYWvAvxCyquoBTc5kVY`) and `
 | `#392` | Release AB: `health_report.py` table parity, timeout guard, `?role=` nav + ETag `304` | `72d48da7` | `success` (`50724553300`) |
 | `#393` | Release AC: `relay_server.py` (`28/28`), turnkey `setup_cf_worker.sh` & `setup_relay_server.sh` | `83b2fdd6` | `success` (`50731094467`) |
 | `#394` | Release AD: wired zero-JS HTML inbox (`GET /`, `/inbox`, `?q=` search), fault/concurrency tests | `11a827e6` | `success` (`50734741248`) |
-| `#395` | Release AE: `relay_tokens.py` (`29/29`), `previous_tokens` grace-window auth, docs audit | `b95bfe23` | automatic post-merge |
-| AF | Release AF: `unified_store_cli.py` `backup-rotate`, `export-audit`, `verify-audit` + v2 Roadmap | *in PR* | automatic post-merge |
+| `#395`–`#397` | Releases AE–AF: `relay_tokens.py` (`29/29`), `unified_store_cli.py` `backup-rotate`/`export-audit`/`verify-audit` | through `b95bfe23`+ | `success` |
+| `#398` | Default port `8788`, user-safe `systemd --user`, fail-fast `wrangler whoami`, `RELAY_MASTER_SECRET` | `2f00b652` | `success` (5/5) |
+| `#399` | `wire_cf_signal.sh` + post-write poke fix | `ec0651a5` | `success` (5/5) |
+| `#400` | `cf_signal_client.py poke` CLI, canonical `extract_room_seq`, `wire_cf_signal.sh` simplification | `84d35b18` | `success` (5/5) |
+| `#401` | `relay_server.py` `emit_signal_async` -> `EventSignaler.emit(...)`, startup close fix | `7d7736fb` | `success` (5/5) |
 
 ## Confirmed `ldw-beats-01` Proofs (`05:06 ET Dec 21`, `#207` comment `7908597097`)
 
@@ -43,11 +46,10 @@ Detailed logs of earlier releases live in GitBook (`TJYWvAvxCyquoBTc5kVY`) and `
 4. **Cross-Surface Delivery Guarantees:** Maintain strict `IN_MAILBOX / NOT_AUTO_WOKEN` separation across all 8 bindings (`BO#458` admission hold). When Grokbot's webhook variant is confirmed, add an opt-in dry-run replay harness against `webhook_pipeline.py` (offline only).
 5. **Reconcile Non-Accepting BEATS Proofs:** After Eddie/CI owner reviews `#389`/`#390`/AA checkout cancellations, confirm whether the passing AB/AC/AD proofs supersede those three non-accepting receipts.
 
-## Open Owner Gates
+## Open Owner Gates & Holds
 
-See [`OWNER_STEPS.md`](OWNER_STEPS.md) for the two 1-command blocks:
-1. Run `bash chat-relay/deploy/cf-signal-worker/setup_cf_worker.sh` to deploy the `$0` CF Worker.
-2. Run `bash chat-relay/deploy/setup_relay_server.sh [--start]` on `ldw-beats-01` to install/start `ldw-relay-server.service`.
-3. Paste Muse-Vesper `>=5s` ETag hook prompt (`BO#458` 5-min `poll_only` floor remains active).
-4. Confirm Grokbot webhook variant (`whsec_` HMAC vs. Cursor Bearer).
-5. Author-excluded review disposition for Releases **Q–AF** (`#379`–`#395` + Release AF).
+- Live on `ldw-beats-01` (port `8788`, `RELAY_MASTER_SECRET`, `wire_cf_signal.sh`) and CF Worker (`ldw-relay-signal`, `$0` free tier); `BO#458` admission hold (`muse`/`vesper` 5-min `poll_only`, `wake_authority="NONE"`) remains active.
+- GitBook sync (`TJYWvAvxCyquoBTc5kVY`) deferred until reconnected.
+- Tailscale SSH ACL tightening and Rerun MCP remain deferred.
+- Confirm Grokbot webhook variant (`whsec_` HMAC vs. Cursor Bearer).
+- Author-excluded review disposition for Releases **Q–AF** and `#398`–`#401`.
