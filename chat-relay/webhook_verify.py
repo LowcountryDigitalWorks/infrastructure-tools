@@ -18,6 +18,8 @@ import base64
 import binascii
 import hashlib
 import hmac
+import math
+import re
 import time
 from typing import Any, Callable, Iterable, Mapping
 
@@ -27,6 +29,8 @@ WHSEC_PREFIX = "whsec_"
 SIG_VERSION = "v1"
 DEFAULT_TOLERANCE_S = 300
 DEFAULT_MAX_BODY_BYTES = 16 * 1024
+_ASCII_INT_RE = re.compile(r"^-?[0-9]+$")
+_SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
 
 def parse_whsec_key(secret: str) -> bytes:
@@ -73,7 +77,7 @@ def sign_standard_webhook(
     if not isinstance(raw_body, (bytes, bytearray)):
         raise RelayError(400, "INVALID_WEBHOOK_BODY")
     ts_str = str(webhook_timestamp).strip()
-    if not ts_str.lstrip("-").isdigit():
+    if not _ASCII_INT_RE.match(ts_str):
         raise RelayError(400, "INVALID_WEBHOOK_TIMESTAMP")
     key = parse_whsec_key(secret)
     content = _signed_content(webhook_id.strip(), ts_str, bytes(raw_body))
@@ -109,10 +113,17 @@ def verify_standard_webhook(
     if not webhook_id or not webhook_ts or not webhook_sig:
         raise RelayError(401, "WEBHOOK_HEADERS_MISSING")
 
-    if not webhook_ts.lstrip("-").isdigit():
+    if not _ASCII_INT_RE.match(webhook_ts):
         raise RelayError(401, "WEBHOOK_TIMESTAMP_INVALID")
     ts_int = int(webhook_ts)
-    current = float(time.time() if now is None else now)
+    if now is None:
+        current = time.time()
+    else:
+        if isinstance(now, bool) or not isinstance(now, (int, float)):
+            raise RelayError(400, "INVALID_WEBHOOK_NOW")
+        current = float(now)
+    if not math.isfinite(current):
+        raise RelayError(400, "INVALID_WEBHOOK_NOW")
     if abs(current - ts_int) > tolerance_s:
         raise RelayError(401, "WEBHOOK_TIMESTAMP_SKEW")
 
@@ -158,7 +169,7 @@ def verify_standard_webhook(
 
 
 def _is_sha256_hex(value: str) -> bool:
-    return len(value) == 64 and all(ch in "0123456789abcdefABCDEF" for ch in value)
+    return bool(_SHA256_HEX_RE.match(value))
 
 
 def verify_bearer_webhook(

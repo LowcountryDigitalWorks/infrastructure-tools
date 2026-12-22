@@ -23,6 +23,7 @@ Windows fallback boundary:
 from __future__ import annotations
 
 import errno
+import math
 import os
 import secrets
 import stat
@@ -308,9 +309,19 @@ def advisory_file_lock(
     """
     import time
 
-    if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)) or timeout_s < 0:
+    if (
+        isinstance(timeout_s, bool)
+        or not isinstance(timeout_s, (int, float))
+        or not math.isfinite(timeout_s)
+        or timeout_s < 0
+    ):
         raise RelayError(400, "INVALID_LOCK_TIMEOUT")
-    if isinstance(poll_interval_s, bool) or not isinstance(poll_interval_s, (int, float)) or poll_interval_s <= 0:
+    if (
+        isinstance(poll_interval_s, bool)
+        or not isinstance(poll_interval_s, (int, float))
+        or not math.isfinite(poll_interval_s)
+        or poll_interval_s <= 0
+    ):
         raise RelayError(400, "INVALID_LOCK_POLL_INTERVAL")
 
     try:
