@@ -428,5 +428,42 @@ class TestWebInboxMainCleanup(unittest.TestCase):
         fake_messenger.close.assert_called_once()
 
 
+
+class TestWebInboxUxStewardPass5(unittest.TestCase):
+    def test_zinc_indigo_tokens_disclosure_unread_labels_and_mobile_reflow(self) -> None:
+        html_doc = render_inbox_html(
+            role="gemini",
+            rooms=[
+                {"room_id": "ops", "title": "Ops", "unread_count": 3, "room_kind": "room"},
+                {"room_id": "quiet", "title": "Quiet", "unread_count": 0, "room_kind": "dm"},
+            ],
+            selected_room="quiet",
+            room_rows=[],
+            presence={"state": "ONLINE"},
+        )
+        # Neutral zinc surfaces + single indigo accent (no Tidal brand leak)
+        self.assertIn("--bg:#fafafa", html_doc)
+        self.assertIn("--card:#18181b", html_doc)
+        self.assertIn("--focus:#4f46e5", html_doc)
+        self.assertIn("--focus:#818cf8", html_doc)
+        # Native zero-JS diagnostics disclosure
+        self.assertIn("<details class='diag'>", html_doc)
+        self.assertIn("<summary>Diagnostics &amp; delivery guarantees</summary>", html_doc)
+        # Text labels alongside status color
+        self.assertIn("Unread: 3", html_doc)
+        self.assertIn("All caught up (0)", html_doc)
+        self.assertIn("No messages in this room yet.", html_doc)
+        # 320/390px mobile reflow & print styles
+        self.assertIn("@media (max-width:520px)", html_doc)
+        self.assertIn("@media print", html_doc)
+        # Strict zero-JS invariant
+        self.assertNotIn("<script", html_doc.lower())
+        self.assertNotIn("<form", html_doc.lower())
+
+    def test_format_utc_timestamp_rejects_non_finite(self) -> None:
+        self.assertEqual(format_utc_timestamp(float("nan")), "—")
+        self.assertEqual(format_utc_timestamp(float("inf")), "—")
+        self.assertEqual(format_utc_timestamp(float("-inf")), "—")
+
 if __name__ == "__main__":
     unittest.main()
