@@ -332,7 +332,7 @@ class TestRelayServerLoopbackE2E(unittest.TestCase):
         body_q = raw_q.decode("utf-8")
         self.assertIn("search-chip", body_q)
         self.assertIn("Showing 1 match for &ldquo;alpha-marker&rdquo; (of 6)", body_q)
-        self.assertIn("Synthetic message 3 alpha-marker", body_q)
+        self.assertIn("Synthetic message 3 <mark class='search-hit'>alpha-marker</mark>", body_q)
 
         # 7. ?page= / ?limit= pagination (includes Top anchor link)
         status_p2, _, raw_p2 = _http_request(

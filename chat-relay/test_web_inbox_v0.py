@@ -397,7 +397,7 @@ class TestWebInboxSearchFilter(unittest.TestCase):
             search_query="DEPLOY",
         )
         self.assertIn("Showing 1 match for", html_out)
-        self.assertIn("Deploy approved", html_out)
+        self.assertIn("<mark class='search-hit'>Deploy</mark> approved", html_out)
         self.assertNotIn("Smoke check pending", html_out)
         self.assertIn(">Clear</a>", html_out)
         self.assertNotIn("<form", html_out.lower())
@@ -998,3 +998,105 @@ class TestWebInboxSearchPaginationSummary(unittest.TestCase):
         self.assertIn("class='filter-pill jump-link top-link' href='#room-heading'", html_paged)
         self.assertIn("&#8593; Top", html_paged)
         self.assertIn("#room-heading,tr[id^='msg-']{scroll-margin-top:96px}", html_paged)
+
+    def test_room_switcher_bar_preserves_query_state(self) -> None:
+        import web_inbox_v0
+
+        rooms = [
+            {"room_id": "ops-1", "title": "Ops Room", "room_kind": "room", "unread_count": 1, "message_count": 7},
+            {"room_id": "pilot-2", "title": "Pilot Room", "room_kind": "room", "unread_count": 0, "message_count": 3},
+        ]
+        rows = [{"message_id": "m1", "sender": "muse", "preview": "hello", "created_at": 1766400000}]
+        html_out = web_inbox_v0.render_inbox_html(
+            role="gm-dot",
+            rooms=rooms,
+            selected_room="ops-1",
+            room_rows=rows,
+            density="compact",
+            sort="newest",
+            limit=5,
+        )
+        self.assertIn("class='room-switcher'", html_out)
+        self.assertIn("aria-label='Switch room'", html_out)
+        self.assertIn(
+            "href='/?role=gm-dot&amp;room_id=ops-1&amp;density=compact&amp;sort=newest&amp;limit=5' aria-current='page'",
+            html_out,
+        )
+        self.assertIn(
+            "href='/?role=gm-dot&amp;room_id=pilot-2&amp;density=compact&amp;sort=newest&amp;limit=5'",
+            html_out,
+        )
+        self.assertIn("<span class='room-count' aria-label='7 messages'>7</span>", html_out)
+        self.assertIn("<span class='room-count' aria-label='3 messages'>3</span>", html_out)
+        self.assertIn(".room-switcher-pill", html_out)
+
+    def test_search_highlight_xss_safe_and_entity_safe(self) -> None:
+        import web_inbox_v0
+
+        # Case-insensitive highlighting
+        self.assertEqual(
+            web_inbox_v0.highlight_escaped_text("Hello WORLD and world", "world"),
+            "Hello <mark class='search-hit'>WORLD</mark> and <mark class='search-hit'>world</mark>",
+        )
+        # XSS payload MUST be escaped BEFORE wrapping inside <mark>
+        xss_out = web_inbox_v0.highlight_escaped_text("<script>alert(1)</script>", "<script>")
+        self.assertNotIn("<script>", xss_out)
+        self.assertIn("<mark class='search-hit'>&lt;script&gt;</mark>", xss_out)
+        # HTML entity safety: searching "amp" in "a & b" must NOT match inside &amp;
+        amp_out = web_inbox_v0.highlight_escaped_text("a & b ramp", "amp")
+        self.assertIn("a &amp; b r<mark class='search-hit'>amp</mark>", amp_out)
+        self.assertNotIn("&<mark", amp_out)
+
+        # Wired into render_inbox_html with WCAG AA light/dark CSS
+        rooms = [{"room_id": "ops-1", "title": "Ops", "room_kind": "room", "unread_count": 0}]
+        rows = [{"message_id": "m1", "sender": "muse", "preview": "Deploy <img src=x> OK", "created_at": 1766400000}]
+        html_out = web_inbox_v0.render_inbox_html(
+            role="gm-dot",
+            rooms=rooms,
+            selected_room="ops-1",
+            room_rows=rows,
+            search_query="deploy",
+        )
+        self.assertIn("<mark class='search-hit'>Deploy</mark>", html_out)
+        self.assertNotIn("<img src=x>", html_out)
+        self.assertIn("&lt;img src=x&gt;", html_out)
+        self.assertIn("--mark-bg:#fde68a;--mark-fg:#18181b", html_out)
+        self.assertIn("--mark-bg:#854d0e;--mark-fg:#fef9c3", html_out)
+
+    def test_status_server_version_chip_and_backup_manifest_lines(self) -> None:
+        import web_inbox_v0
+
+        report = {
+            "ok": True,
+            "status": "READY_READ_ONLY",
+            "correlation_id": "cid-abc-123",
+            "generated_at": 1766400000,
+            "doctor": {
+                "loaded_modules": 29,
+                "total_modules": 29,
+                "registry_bindings": 8,
+                "poll_only_ok": True,
+                "wake_none_ok": True,
+                "warnings": [],
+                "backup_dir": {"ok": True, "backup_count": 3, "latest_age_s": 120.4},
+                "manifest": {"ok": True, "missing": [], "modified": []},
+            },
+            "config": {"ok": True},
+        }
+        html_out = web_inbox_v0.render_status_html(report, role="gm-dot", server_version="0.1")
+        self.assertIn("Server Version", html_out)
+        self.assertIn("<code class='id-chip'>0.1</code>", html_out)
+        self.assertIn("<code class='id-chip'>cid-abc-123</code>", html_out)
+        self.assertIn("ok=True count=3 latest_age=120s ago", html_out)
+        self.assertIn("ok=True missing=0 modified=0", html_out)
+
+    def test_print_css_hides_chrome_and_compose_dock(self) -> None:
+        import web_inbox_v0
+
+        html_out = web_inbox_v0.render_inbox_html(role="gm-dot", rooms=[])
+        self.assertIn("@media print", html_out)
+        self.assertIn(".room-switcher", html_out)
+        self.assertIn(".compose-form", html_out)
+        self.assertIn(".refresh-link", html_out)
+        self.assertIn(".search-status .clear-link", html_out)
+        self.assertIn("mark.search-hit{background:#eee!important", html_out)

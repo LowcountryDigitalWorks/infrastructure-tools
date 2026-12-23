@@ -24,6 +24,7 @@ import os
 import sqlite3
 import stat
 import sys
+import time
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -279,11 +280,97 @@ def check_manifest(manifest_path: Path, *, manifest_root: Path | None = None) ->
     }
 
 
+def inspect_backup_dir(backup_dir: Path, *, now: float | None = None) -> dict[str, Any]:
+    """Read-only inspection of a backup directory (rejects symlinks and non-dirs)."""
+    warnings: list[str] = []
+    if backup_dir.is_symlink():
+        return {
+            "ok": False,
+            "exists": backup_dir.exists(),
+            "path": str(backup_dir),
+            "error": "SYMLINK_REFUSED",
+            "backup_count": 0,
+            "latest_file": None,
+            "latest_age_s": None,
+            "latest_size_bytes": None,
+            "total_size_bytes": 0,
+            "symlinks": [backup_dir.name],
+            "warnings": ["backup_dir is a symlink (refused)"],
+        }
+    if not backup_dir.exists():
+        return {
+            "ok": False,
+            "exists": False,
+            "path": str(backup_dir),
+            "error": "MISSING",
+            "backup_count": 0,
+            "latest_file": None,
+            "latest_age_s": None,
+            "latest_size_bytes": None,
+            "total_size_bytes": 0,
+            "symlinks": [],
+            "warnings": ["backup_dir does not exist"],
+        }
+    if not backup_dir.is_dir():
+        return {
+            "ok": False,
+            "exists": True,
+            "path": str(backup_dir),
+            "error": "NOT_A_DIRECTORY",
+            "backup_count": 0,
+            "latest_file": None,
+            "latest_age_s": None,
+            "latest_size_bytes": None,
+            "total_size_bytes": 0,
+            "symlinks": [],
+            "warnings": ["backup_dir is not a directory"],
+        }
+    ref_now = time.time() if now is None else float(now)
+    symlinks: list[str] = []
+    backup_count = 0
+    total_size = 0
+    latest_mtime: float | None = None
+    latest_file: str | None = None
+    latest_size: int | None = None
+    for entry in sorted(backup_dir.iterdir(), key=lambda p: p.name):
+        if entry.is_symlink():
+            symlinks.append(entry.name)
+            warnings.append(f"symlink present inside backup_dir: {entry.name}")
+            continue
+        est = entry.lstat()
+        if not stat.S_ISREG(est.st_mode):
+            continue
+        backup_count += 1
+        total_size += int(est.st_size)
+        if latest_mtime is None or est.st_mtime > latest_mtime:
+            latest_mtime = float(est.st_mtime)
+            latest_file = entry.name
+            latest_size = int(est.st_size)
+    if backup_count == 0:
+        warnings.append("backup_dir contains no backup files")
+    latest_age_s = round(max(0.0, ref_now - latest_mtime), 3) if latest_mtime is not None else None
+    ok = not symlinks
+    return {
+        "ok": ok,
+        "exists": True,
+        "path": str(backup_dir),
+        "error": "SYMLINK_IN_BACKUP_DIR" if symlinks else None,
+        "backup_count": backup_count,
+        "latest_file": latest_file,
+        "latest_age_s": latest_age_s,
+        "latest_size_bytes": latest_size,
+        "total_size_bytes": total_size,
+        "symlinks": symlinks,
+        "warnings": warnings,
+    }
+
+
 def run_doctor(
     *,
     store_dir: Path | None = None,
     manifest_path: Path | None = None,
     manifest_root: Path | None = None,
+    backup_dir: Path | None = None,
 ) -> dict[str, Any]:
     correlation_id = new_correlation_id()
     runtime = check_runtime()
@@ -296,6 +383,7 @@ def run_doctor(
         if manifest_path is not None
         else None
     )
+    backup = inspect_backup_dir(backup_dir) if backup_dir is not None else None
     checks_ok = runtime["ok"] and imports["ok"] and config["ok"] and registry["ok"]
     warnings: list[str] = []
     if store is not None:
@@ -308,6 +396,10 @@ def run_doctor(
             checks_ok = False
     if manifest is not None and not manifest["ok"]:
         checks_ok = False
+    if backup is not None:
+        warnings.extend(backup["warnings"])
+        if not backup["ok"]:
+            checks_ok = False
     return {
         "ok": checks_ok,
         "strict_ok": checks_ok and not warnings,
@@ -321,6 +413,7 @@ def run_doctor(
         "registry": registry,
         "store_dir": store,
         "manifest": manifest,
+        "backup_dir": backup,
     }
 
 
@@ -363,6 +456,18 @@ def _format_human(report: dict[str, Any]) -> str:
                 + (f" ({mf['error']})" if mf.get("error") else ""),
             )
         )
+    if report.get("backup_dir") is not None:
+        bd = report["backup_dir"]
+        age_s = f"{bd['latest_age_s']:.1f}s" if bd.get("latest_age_s") is not None else "n/a"
+        size_b = f"{bd['latest_size_bytes']}B" if bd.get("latest_size_bytes") is not None else "n/a"
+        rows.append(
+            (
+                "Backup Dir",
+                f"ok={bd['ok']} count={bd['backup_count']} latest_age={age_s} "
+                f"latest_size={size_b} total={bd['total_size_bytes']}B"
+                + (f" ({bd['error']})" if bd.get("error") else ""),
+            )
+        )
     width = max(len(k) for k, _ in rows)
     lines = ["LDW Relay Doctor", *[f"  {k:<{width}} : {v}" for k, v in rows]]
     for w in report["warnings"]:
@@ -389,6 +494,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--store-dir", default=None, help="Optional directory to inspect read-only.")
     parser.add_argument("--manifest", default=None, help="Optional release manifest JSON to verify read-only.")
     parser.add_argument("--manifest-root", default=None, help="Optional root directory for --manifest verification.")
+    parser.add_argument("--check-backup-dir", default=None, help="Optional backup directory to inspect read-only (rejects symlinks).")
     parser.add_argument(
         "--format",
         choices=("table", "json"),
@@ -405,7 +511,8 @@ def main(argv: list[str] | None = None) -> int:
     sdir = Path(args.store_dir) if args.store_dir else None
     mpath = Path(args.manifest) if args.manifest else None
     mroot = Path(args.manifest_root) if args.manifest_root else None
-    report = run_doctor(store_dir=sdir, manifest_path=mpath, manifest_root=mroot)
+    bdir = Path(args.check_backup_dir) if args.check_backup_dir else None
+    report = run_doctor(store_dir=sdir, manifest_path=mpath, manifest_root=mroot, backup_dir=bdir)
     use_json = bool(args.json) or args.format == "json"
     if use_json:
         safe_report = redact_sensitive(report)

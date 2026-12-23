@@ -159,5 +159,67 @@ class RelayDoctorTests(unittest.TestCase):
         self.assertTrue(json.loads(buf_j.getvalue())["strict_ok"])
 
 
+    def test_check_backup_dir_healthy_empty_missing_and_symlink(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bdir = Path(tmp) / "backups"
+            bdir.mkdir(mode=0o700)
+            old_f = bdir / "backup-1.tar.gz"
+            new_f = bdir / "backup-2.tar.gz"
+            old_f.write_bytes(b"a" * 10)
+            new_f.write_bytes(b"b" * 25)
+            os.utime(old_f, (1000.0, 1000.0))
+            os.utime(new_f, (2000.0, 2000.0))
+
+            res = relay_doctor.inspect_backup_dir(bdir, now=2060.0)
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["backup_count"], 2)
+            self.assertEqual(res["latest_file"], "backup-2.tar.gz")
+            self.assertEqual(res["latest_age_s"], 60.0)
+            self.assertEqual(res["latest_size_bytes"], 25)
+            self.assertEqual(res["total_size_bytes"], 35)
+
+            # CLI table & JSON output
+            buf_t = io.StringIO()
+            with redirect_stdout(buf_t):
+                rc_t = relay_doctor.main(["--check-backup-dir", str(bdir), "--format", "table"])
+            self.assertEqual(rc_t, 0)
+            self.assertIn("Backup Dir", buf_t.getvalue())
+            self.assertIn("count=2", buf_t.getvalue())
+
+            buf_j = io.StringIO()
+            with redirect_stdout(buf_j):
+                rc_j = relay_doctor.main(["--check-backup-dir", str(bdir), "--format", "json"])
+            self.assertEqual(rc_j, 0)
+            parsed = json.loads(buf_j.getvalue())
+            self.assertEqual(parsed["backup_dir"]["backup_count"], 2)
+
+            # Empty directory warns (ok=True, strict_ok=False)
+            edir = Path(tmp) / "empty-backups"
+            edir.mkdir(mode=0o700)
+            r_empty = relay_doctor.run_doctor(backup_dir=edir)
+            self.assertTrue(r_empty["ok"])
+            self.assertFalse(r_empty["strict_ok"])
+            self.assertEqual(r_empty["backup_dir"]["backup_count"], 0)
+
+            # Missing directory fails
+            r_missing = relay_doctor.run_doctor(backup_dir=Path(tmp) / "no-such-dir")
+            self.assertFalse(r_missing["ok"])
+            self.assertEqual(r_missing["backup_dir"]["error"], "MISSING")
+
+            # Regular file fails
+            not_dir = Path(tmp) / "file.bak"
+            not_dir.write_bytes(b"x")
+            r_file = relay_doctor.run_doctor(backup_dir=not_dir)
+            self.assertFalse(r_file["ok"])
+            self.assertEqual(r_file["backup_dir"]["error"], "NOT_A_DIRECTORY")
+
+            # Symlink dir refused
+            if os.name == "posix":
+                sym_dir = Path(tmp) / "sym-backups"
+                sym_dir.symlink_to(bdir)
+                r_sym = relay_doctor.run_doctor(backup_dir=sym_dir)
+                self.assertFalse(r_sym["ok"])
+                self.assertEqual(r_sym["backup_dir"]["error"], "SYMLINK_REFUSED")
+
 if __name__ == "__main__":
     unittest.main()

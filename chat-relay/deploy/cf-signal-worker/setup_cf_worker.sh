@@ -11,6 +11,7 @@
 # Usage:
 #   bash chat-relay/deploy/cf-signal-worker/setup_cf_worker.sh
 set -euo pipefail
+umask 077
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RELAY_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
@@ -65,7 +66,11 @@ chmod 600 "${WRANGLER_TOML}"
 echo "[3/5] Generating/reusing SIGNAL_WRITE_TOKEN in ${ENV_FILE} (never printed)..."
 SIGNAL_WRITE_TOKEN=""
 if [[ -f "${ENV_FILE}" ]]; then
-  SIGNAL_WRITE_TOKEN="$(grep -E '^LDW_SIGNAL_WRITE_TOKEN=' "${ENV_FILE}" | head -n1 | cut -d= -f2- || true)"
+  SIGNAL_WRITE_TOKEN="$(grep -E '^[[:space:]]*(export[[:space:]]+)?LDW_SIGNAL_WRITE_TOKEN=' "${ENV_FILE}" | head -n1 | cut -d= -f2- || true)"
+  SIGNAL_WRITE_TOKEN="${SIGNAL_WRITE_TOKEN#\"}"
+  SIGNAL_WRITE_TOKEN="${SIGNAL_WRITE_TOKEN%\"}"
+  SIGNAL_WRITE_TOKEN="${SIGNAL_WRITE_TOKEN#\'}"
+  SIGNAL_WRITE_TOKEN="${SIGNAL_WRITE_TOKEN%\'}"
 fi
 if [[ -z "${SIGNAL_WRITE_TOKEN}" ]]; then
   if command -v openssl >/dev/null 2>&1; then

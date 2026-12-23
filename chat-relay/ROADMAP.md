@@ -1,6 +1,6 @@
 # LDW Chat Relay — Roadmap v3 (`#207`)
 
-**Status:** Stages 1–5 + Releases A–AF + live `ldw-beats-01` (`93fd1336`) & CF Signal Worker deployment + UX Steward Round 1–3 (`#307`–`#411`).  
+**Status:** Stages 1–5 + Releases A–AF + live `ldw-beats-01` (`a9e00986`) & CF Signal Worker deployment + UX Steward Round 1–4 (`#307`–`#413`).  
 **Last updated:** 2026-12-22  
 **Quickstart for Eddie:** [`OWNER_STEPS.md`](OWNER_STEPS.md) (turnkey blocks, zero secrets).  
 **Governance:** `$0` incremental spend · zero external dependencies · synthetic/public data only · zero secrets · `BO#458` admission hold active (`muse`/`vesper` 5-min `poll_only`, `wake_authority="NONE"`).
@@ -23,7 +23,8 @@ Detailed release logs live in GitBook (`TJYWvAvxCyquoBTc5kVY`) and `#207`; this 
 | `#409` | Zero-JS `reply_to` thread context links (`#msg-<id>` + quoted preview), `?density=compact` segmented pill toggle, `export-audit --include-manifest`, disabled-by-default `systemd --user` backup timer templates | `93fd1336` | `success` (5/5, pulled live on `ldw-beats-01`) |
 | `#410` | Zero-JS `?sort=newest|oldest` toggle + state preservation across links/forms, manual Refresh link + UTC `<time>` chip, mobile `.id-chip` / `>=44px` tap targets, expanded `systemd --user` template contract tests (`status=218` guards) | `270307cd` | `success` (5/5) |
 | `#411` | Zero-JS active search result-count chip (`Clear` preserving params), bounded safe pagination (`?limit=`/`?offset=`/`?page=`, `Prev`/`Next` `>=44px`), room summary strip (rooms, visible messages, last activity UTC `<time>`), and `test_backup_audit_e2e.py` full round-trip test | `306b9ab5` | `success` (5/5) |
-| `#412` | Zero-JS long-room quick-jump (`Jump to reply` -> `#compose` + `scroll-margin-top:96px`, paginated `Top` -> `#room-heading`, `>=44px` mobile tap targets) + `test_relay_server_e2e.py` full loopback HTTP E2E test | current PR | pending CI |
+| `#412` | Zero-JS long-room quick-jump (`Jump to reply` -> `#compose` + `scroll-margin-top:96px`, paginated `Top` -> `#room-heading`, `>=44px` mobile tap targets) + `test_relay_server_e2e.py` full loopback HTTP E2E test | `a9e00986` | `success` (5/5, pulled live on `ldw-beats-01`) |
+| `#413` | Batched UX & resilience pass: room switcher bar, XSS/entity-safe `<mark>` search highlighting (WCAG AA light/dark), `/status` server version `.id-chip` + backup/manifest line, print CSS polish, `relay_doctor.py --check-backup-dir`, deploy script hardening (`umask 077`, input guards), precompiled regexes in `web_inbox_v0.py` | current PR | pending CI |
 
 ## Design Inspiration & UX Steward Alignment
 
@@ -48,6 +49,6 @@ Visual references only (`ui.shadcn.com`, `basecoatui.com`) — **zero external C
 
 ## Confirmed `ldw-beats-01` Proofs & Open Governance Holds
 
-- **Accepted `completed/success`:** O–Y (`50666930754`–`50716289729`), Z (`50717321960`), AB (`50724553300`), AC (`50731094467`), AD (`50734741248`), plus `#398`–`#411` CI `5/5` `success` (`93fd1336` pulled live on `ldw-beats-01`; `306b9ab5` merged, pending pull).
+- **Accepted `completed/success`:** O–Y (`50666930754`–`50716289729`), Z (`50717321960`), AB (`50724553300`), AC (`50731094467`), AD (`50734741248`), plus `#398`–`#412` CI `5/5` `success` (`a9e00986` pulled live on `ldw-beats-01`).
 - **Non-accepting (preserved):** `#389` (`50720264570`), `#390` (`50720721931`), AA (`50721927333`).
 - **Active Holds (unchanged):** `BO#458` admission hold (`muse`/`vesper` 5-min `poll_only`, `wake_authority="NONE"`), Tailscale SSH ACL tightening deferred, Rerun MCP deferred, Grokbot webhook choice deferred.
