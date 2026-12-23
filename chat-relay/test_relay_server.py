@@ -255,7 +255,8 @@ class TestRelayServerHTTP(unittest.TestCase):
             body = raw.decode("utf-8")
             self.assertIn("pilot-room", body)
             self.assertIn("id-chip", body)
-            self.assertIn("Alpha status check", body)
+            expected = "<mark class='search-hit'>Alpha</mark> status check" if "q=alpha" in route else "Alpha status check"
+            self.assertIn(expected, body)
             self.assertNotIn("<script", body.lower())
 
         # Forbidden room -> 403 HTML
