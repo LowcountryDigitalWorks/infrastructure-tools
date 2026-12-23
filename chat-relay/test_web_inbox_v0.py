@@ -497,5 +497,59 @@ class TestWebInboxUxStewardPass6(unittest.TestCase):
         self.assertIn("class='action-link' href='/?role=gm-dot'>Back to Inbox", status)
         self.assertIn("class='action-link' href='/api/health'>JSON Health", status)
 
+
+
+class TestWebInboxComposeAndCsrf(unittest.TestCase):
+    def test_csrf_token_generation_and_verification(self) -> None:
+        from web_inbox_v0 import CSRF_BUCKET_SECONDS, generate_csrf_token, verify_csrf_token
+
+        secret = b"synthetic-csrf-secret-32-bytes!!"
+        now = 1_700_000_000.0
+        tok = generate_csrf_token(secret, "gm-dot", "pilot-room", now=now)
+        self.assertTrue(verify_csrf_token(secret, "gm-dot", tok, "pilot-room", now=now))
+        # Valid across immediate next bucket boundary
+        self.assertTrue(
+            verify_csrf_token(secret, "gm-dot", tok, "pilot-room", now=now + CSRF_BUCKET_SECONDS)
+        )
+        # Expired after 2 buckets
+        self.assertFalse(
+            verify_csrf_token(secret, "gm-dot", tok, "pilot-room", now=now + 2 * CSRF_BUCKET_SECONDS)
+        )
+        # Wrong principal / room / secret / tampered / malformed
+        self.assertFalse(verify_csrf_token(secret, "gemini", tok, "pilot-room", now=now))
+        self.assertFalse(verify_csrf_token(secret, "gm-dot", tok, "other-room", now=now))
+        self.assertFalse(verify_csrf_token(b"other-secret", "gm-dot", tok, "pilot-room", now=now))
+        self.assertFalse(verify_csrf_token(secret, "gm-dot", tok[:-1] + ("0" if tok[-1] != "0" else "1"), "pilot-room", now=now))
+        self.assertFalse(verify_csrf_token(secret, "gm-dot", "malformed", "pilot-room", now=now))
+        self.assertFalse(verify_csrf_token(secret, "gm-dot", None, "pilot-room", now=now))
+
+    def test_compose_form_rendered_escaped_accessible_and_zero_js(self) -> None:
+        html_doc = render_inbox_html(
+            role="gm-dot",
+            rooms=[{"room_id": "pilot-room", "title": "Pilot", "unread_count": 0, "room_kind": "room"}],
+            selected_room="pilot-room",
+            room_rows=[],
+            can_compose=True,
+            csrf_token="123:" + "a" * 64,
+            new_msg_csrf_token="123:" + "b" * 64,
+            form_error="<script>alert(1)</script>",
+            form_body="<img src=x onerror=alert(1)>",
+            form_room_id="pilot-room",
+            allowed_room_ids=["pilot-room"],
+        )
+        self.assertIn("<form method='POST' action='/inbox/rooms/pilot-room/messages'", html_doc)
+        self.assertIn("<form method='POST' action='/inbox/messages'", html_doc)
+        self.assertIn("name='csrf_token'", html_doc)
+        self.assertIn("<label class='compose-label'", html_doc)
+        self.assertIn("min-height:44px", html_doc)
+        self.assertIn("--btn-bg:#4f46e5", html_doc)
+        self.assertIn("--btn-bg:#818cf8", html_doc)
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", html_doc)
+        self.assertIn("&lt;img src=x onerror=alert(1)&gt;", html_doc)
+        self.assertNotIn("<script>", html_doc)
+        self.assertNotIn("<img ", html_doc)
+        self.assertNotIn("http://", html_doc)
+        self.assertNotIn("https://", html_doc)
+
 if __name__ == "__main__":
     unittest.main()

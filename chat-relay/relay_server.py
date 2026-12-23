@@ -46,6 +46,7 @@ import signal
 import sys
 import threading
 import time
+import uuid
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -71,11 +72,14 @@ from stage2_messenger import Stage2Messenger
 from message_board_ui_v0 import Stage2RoomBoardProjection
 from web_inbox_v0 import (
     _CSP,
+    _CSP_COMPOSE,
     _render_landing_html,
     assert_loopback_host,
+    generate_csrf_token,
     render_error_html,
     render_inbox_html,
     render_status_html,
+    verify_csrf_token,
 )
 
 SERVER_VERSION = "0.1"
@@ -214,6 +218,7 @@ class RelayServerApp:
         log_stream: Any = None,
         clock: Any = None,
         local_readonly_inbox: bool = False,
+        csrf_secret: bytes | None = None,
     ) -> None:
         if not bindings:
             raise RelayError(400, "EMPTY_TOKEN_BINDINGS")
@@ -224,6 +229,7 @@ class RelayServerApp:
         self.cf_client = cf_client
         self._log_stream = log_stream if log_stream is not None else sys.stderr
         self.local_readonly_inbox = bool(local_readonly_inbox)
+        self._csrf_secret: bytes | None = bytes(csrf_secret) if csrf_secret else None
         self._log_lock = threading.Lock()
         self._clock = clock if clock is not None else time.time
         self._signaler = EventSignaler(clock=self._clock)
@@ -376,10 +382,17 @@ def _make_handler(app: RelayServerApp) -> type[BaseHTTPRequestHandler]:
             # Suppress default stderr plain-text access logs; emit redacted JSONL instead.
             return
 
-        def _security_headers(self, content_type: str, content_length: int, *, etag: str | None = None) -> None:
+        def _security_headers(
+            self,
+            content_type: str,
+            content_length: int,
+            *,
+            etag: str | None = None,
+            csp: str = _CSP,
+        ) -> None:
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(content_length))
-            self.send_header("Content-Security-Policy", _CSP)
+            self.send_header("Content-Security-Policy", csp)
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("X-Frame-Options", "DENY")
             self.send_header("Referrer-Policy", "no-referrer")
@@ -422,12 +435,98 @@ def _make_handler(app: RelayServerApp) -> type[BaseHTTPRequestHandler]:
                 status=status,
             )
 
-        def _send_html(self, status: int, html_text: str, *, correlation_id: str | None = None) -> None:
+        def _send_html(
+            self,
+            status: int,
+            html_text: str,
+            *,
+            correlation_id: str | None = None,
+            compose_csp: bool = False,
+        ) -> None:
             raw = html_text.encode("utf-8")
             self.send_response(status)
-            self._security_headers("text/html; charset=utf-8", len(raw))
+            self._security_headers(
+                "text/html; charset=utf-8",
+                len(raw),
+                csp=_CSP_COMPOSE if compose_csp else _CSP,
+            )
             self.end_headers()
             self.wfile.write(raw)
+
+        def _send_redirect(self, location: str, *, correlation_id: str | None = None) -> None:
+            self.send_response(303)
+            self.send_header("Location", location)
+            self._security_headers("text/plain; charset=utf-8", 0, csp=_CSP_COMPOSE)
+            self.end_headers()
+            app.log_event(
+                "http_request",
+                correlation_id=correlation_id,
+                method=self.command,
+                path=urlparse(self.path).path,
+                status=303,
+            )
+
+        def _render_authenticated_inbox(
+            self,
+            *,
+            binding: BearerRoleBinding,
+            selected: str | None,
+            search_query: str | None = None,
+            status: int = 200,
+            form_error: str | None = None,
+            form_body: str = "",
+            form_reply_to: str = "",
+            form_room_id: str | None = None,
+            correlation_id: str | None = None,
+        ) -> None:
+            role = binding.principal_id
+            allowed_rooms = set(binding.allowed_rooms)
+            proj = Stage2RoomBoardProjection(role, app.messenger)
+            raw_rooms = proj.list_room_summaries()["rooms"]
+            rooms = [r for r in raw_rooms if r.get("room_id") in allowed_rooms]
+            presence = app.messenger.get_presence(role, role)
+            rows: list[dict[str, Any]] | None = None
+            if selected is not None:
+                try:
+                    room_page = proj.read_room_rows(selected)
+                    rows = room_page.get("rows", []) if isinstance(room_page, dict) else room_page
+                except RelayError:
+                    rows = []
+            can_compose = (
+                "post_message" in binding.allowed_actions
+                and app._csrf_secret is not None
+            )
+            csrf_token = (
+                generate_csrf_token(app._csrf_secret, role, selected or "", now=app._clock())
+                if can_compose and app._csrf_secret is not None
+                else None
+            )
+            new_msg_csrf = (
+                generate_csrf_token(app._csrf_secret, role, "", now=app._clock())
+                if can_compose and app._csrf_secret is not None
+                else None
+            )
+            self._send_html(
+                status,
+                render_inbox_html(
+                    role=role,
+                    rooms=rooms,
+                    selected_room=selected,
+                    room_rows=rows,
+                    presence=presence,
+                    search_query=search_query,
+                    can_compose=can_compose,
+                    csrf_token=csrf_token,
+                    new_msg_csrf_token=new_msg_csrf,
+                    form_error=form_error,
+                    form_body=form_body,
+                    form_reply_to=form_reply_to,
+                    form_room_id=form_room_id,
+                    allowed_room_ids=sorted(allowed_rooms),
+                ),
+                correlation_id=correlation_id,
+                compose_csp=can_compose,
+            )
             app.log_event(
                 "http_request",
                 correlation_id=correlation_id,
@@ -480,13 +579,14 @@ def _make_handler(app: RelayServerApp) -> type[BaseHTTPRequestHandler]:
                 auth_header = self.headers.get("Authorization")
                 role: str | None = None
                 allowed_rooms: set[str] | None = None
+                auth_binding: BearerRoleBinding | None = None
                 if auth_header:
                     try:
-                        binding = app.authenticate_header(auth_header)
-                        if "read_room" not in binding.allowed_actions and "poll_mailbox" not in binding.allowed_actions:
+                        auth_binding = app.authenticate_header(auth_header)
+                        if "read_room" not in auth_binding.allowed_actions and "poll_mailbox" not in auth_binding.allowed_actions:
                             raise RelayError(403, "ACTION_NOT_ALLOWED")
-                        role = binding.principal_id
-                        allowed_rooms = set(binding.allowed_rooms)
+                        role = auth_binding.principal_id
+                        allowed_rooms = set(auth_binding.allowed_rooms)
                     except RelayError as exc:
                         self._handle_error(exc, want_html=True, correlation_id=cid)
                         return
@@ -569,6 +669,21 @@ def _make_handler(app: RelayServerApp) -> type[BaseHTTPRequestHandler]:
                         return
                     rows = room_page.get("rows", []) if isinstance(room_page, dict) else room_page
                 raw_q = qs.get("q", [None])[0]
+                can_compose = (
+                    auth_binding is not None
+                    and "post_message" in auth_binding.allowed_actions
+                    and app._csrf_secret is not None
+                )
+                csrf_token = (
+                    generate_csrf_token(app._csrf_secret, role, selected or "", now=app._clock())
+                    if can_compose and app._csrf_secret is not None
+                    else None
+                )
+                new_msg_csrf = (
+                    generate_csrf_token(app._csrf_secret, role, "", now=app._clock())
+                    if can_compose and app._csrf_secret is not None
+                    else None
+                )
                 self._send_html(
                     200,
                     render_inbox_html(
@@ -578,8 +693,13 @@ def _make_handler(app: RelayServerApp) -> type[BaseHTTPRequestHandler]:
                         room_rows=rows,
                         presence=presence,
                         search_query=raw_q,
+                        can_compose=can_compose,
+                        csrf_token=csrf_token,
+                        new_msg_csrf_token=new_msg_csrf,
+                        allowed_room_ids=sorted(allowed_rooms) if allowed_rooms is not None else None,
                     ),
                     correlation_id=cid,
+                    compose_csp=can_compose,
                 )
                 return
 
@@ -660,11 +780,160 @@ def _make_handler(app: RelayServerApp) -> type[BaseHTTPRequestHandler]:
 
             self._handle_error(RelayError(404, "NOT_FOUND"), want_html=(path == "/"), correlation_id=cid)
 
+        def _handle_html_post(
+            self,
+            *,
+            room_from_path: str | None,
+            correlation_id: str,
+        ) -> None:
+            try:
+                # Fail closed: HTML compose requires an authenticated Bearer session.
+                # --local-readonly-inbox NEVER enables unauthenticated writes.
+                auth_header = self.headers.get("Authorization")
+                if not auth_header:
+                    raise RelayError(401, "UNAUTHORIZED")
+                binding = app.authenticate_header(auth_header)
+                if "post_message" not in binding.allowed_actions:
+                    raise RelayError(403, "ACTION_NOT_ALLOWED")
+                if app._csrf_secret is None:
+                    raise RelayError(403, "CSRF_UNAVAILABLE")
+
+                cl_header = self.headers.get("Content-Length")
+                if cl_header is None:
+                    raise RelayError(411, "LENGTH_REQUIRED")
+                try:
+                    content_length = int(cl_header)
+                except ValueError as exc:
+                    raise RelayError(400, "INVALID_CONTENT_LENGTH") from exc
+                if content_length < 0 or content_length > MAX_JSON_BYTES:
+                    raise RelayError(413, "FORM_TOO_LARGE")
+
+                raw = self.rfile.read(content_length)
+                if len(raw) != content_length:
+                    raise RelayError(400, "INCOMPLETE_BODY")
+                try:
+                    text = raw.decode("utf-8")
+                except UnicodeDecodeError as exc:
+                    raise RelayError(400, "INVALID_ENCODING") from exc
+
+                form = parse_qs(text, keep_blank_values=True)
+                csrf_token = (form.get("csrf_token") or [None])[0]
+                csrf_scope_room = room_from_path if room_from_path is not None else ""
+                if not verify_csrf_token(
+                    app._csrf_secret,
+                    binding.principal_id,
+                    csrf_token,
+                    csrf_scope_room,
+                    now=app._clock(),
+                ):
+                    raise RelayError(403, "CSRF_INVALID")
+
+                room_id = (
+                    room_from_path
+                    if room_from_path is not None
+                    else (form.get("room_id") or [""])[0].strip()
+                )
+                if not _ROOM_ID_RE.match(room_id):
+                    raise RelayError(400, "INVALID_ROOM_ID")
+                if room_id not in binding.allowed_rooms:
+                    raise RelayError(403, "ROOM_NOT_ALLOWED")
+
+                raw_body = (form.get("body") or [""])[0]
+                raw_reply = (form.get("reply_to") or [""])[0].strip()
+                selected_for_err = room_id if room_from_path is not None else None
+
+                if not raw_body or not raw_body.strip():
+                    self._render_authenticated_inbox(
+                        binding=binding,
+                        selected=selected_for_err,
+                        status=400,
+                        form_error="Message body cannot be empty.",
+                        form_body=raw_body,
+                        form_reply_to=raw_reply,
+                        form_room_id=room_id,
+                        correlation_id=correlation_id,
+                    )
+                    return
+                if len(raw_body.encode("utf-8")) > MAX_BODY_BYTES:
+                    self._render_authenticated_inbox(
+                        binding=binding,
+                        selected=selected_for_err,
+                        status=413,
+                        form_error=f"Message body exceeds {MAX_BODY_BYTES} bytes.",
+                        form_body=raw_body[:256],
+                        form_reply_to=raw_reply,
+                        form_room_id=room_id,
+                        correlation_id=correlation_id,
+                    )
+                    return
+                try:
+                    assert_no_secret_markers(raw_body)
+                except RelayError:
+                    self._render_authenticated_inbox(
+                        binding=binding,
+                        selected=selected_for_err,
+                        status=400,
+                        form_error="Message rejected: secret-like markers are not permitted.",
+                        form_body="",
+                        form_reply_to=raw_reply,
+                        form_room_id=room_id,
+                        correlation_id=correlation_id,
+                    )
+                    return
+
+                msg_id = str(uuid.uuid4())
+                envelope: dict[str, Any] = {
+                    "message_id": msg_id,
+                    "room_id": room_id,
+                    "sender": binding.principal_id,
+                    "body": raw_body,
+                }
+                if raw_reply:
+                    try:
+                        envelope["reply_to"] = canonical_id(raw_reply)
+                    except RelayError:
+                        self._render_authenticated_inbox(
+                            binding=binding,
+                            selected=selected_for_err,
+                            status=400,
+                            form_error="Reply-to message ID is invalid.",
+                            form_body=raw_body,
+                            form_reply_to=raw_reply,
+                            form_room_id=room_id,
+                            correlation_id=correlation_id,
+                        )
+                        return
+
+                result = app.messenger.post_message(binding.principal_id, envelope)
+                duplicate = bool(result.get("duplicate", False))
+                seq = result.get("seq")
+                if not duplicate and isinstance(seq, int):
+                    app.emit_signal_async(room_id=room_id, seq=seq)
+
+                self._send_redirect(
+                    f"/?room_id={quote(room_id, safe='')}",
+                    correlation_id=correlation_id,
+                )
+            except RelayError as exc:
+                self._handle_error(exc, want_html=True, correlation_id=correlation_id)
+            except DurableRefused as exc:
+                self._handle_error(RelayError(500, exc.code), want_html=True, correlation_id=correlation_id)
+
         def do_POST(self) -> None:  # noqa: N802
             cid = new_correlation_id()
             parsed = urlparse(self.path)
             path = parsed.path.rstrip("/") or "/"
             parts = [unquote(p) for p in path.strip("/").split("/")]
+            is_html_room_post = (
+                len(parts) == 4 and parts[0] == "inbox" and parts[1] == "rooms" and parts[3] == "messages"
+            )
+            is_html_new_post = (len(parts) == 2 and parts[0] == "inbox" and parts[1] == "messages")
+            if is_html_room_post or is_html_new_post:
+                self._handle_html_post(
+                    room_from_path=parts[2] if is_html_room_post else None,
+                    correlation_id=cid,
+                )
+                return
             if not (len(parts) == 4 and parts[0] == "api" and parts[1] == "rooms" and parts[3] == "messages"):
                 self._handle_error(RelayError(404, "NOT_FOUND"), correlation_id=cid)
                 return
@@ -854,6 +1123,7 @@ def main(argv: list[str] | None = None) -> int:
         signal_file=Path(args.signal_file) if args.signal_file else None,
         cf_client=cf_client,
         local_readonly_inbox=args.local_readonly_inbox,
+        csrf_secret=raw_secret.encode("utf-8"),
     )
     if args.ensure_rooms:
         try:

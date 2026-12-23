@@ -36,6 +36,21 @@ bash chat-relay/deploy/setup_relay_server.sh --start
 
 ## Optional Follow-Ups (Copy-Paste)
 
+### Private Tailscale HTTPS (`enable_tailscale_serve.sh`, Never Funnel)
+
+Expose your loopback relay (`127.0.0.1:8788`) to your private tailnet over HTTPS without opening public internet access:
+
+```bash
+# Preview the exact command without making changes:
+bash chat-relay/deploy/enable_tailscale_serve.sh --port 8788 --dry-run
+
+# Enable private tailnet HTTPS (idempotent; uses `tailscale serve --bg`):
+bash chat-relay/deploy/enable_tailscale_serve.sh --port 8788
+
+# Disable later (leaves local loopback relay running):
+bash chat-relay/deploy/enable_tailscale_serve.sh --off
+```
+
 ### Muse-Vesper `>=5s` Hook Prompt
 
 Keep the `BO#458` 5-minute `poll_only` floor until separately cleared. Once Command 1 prints your `workers.dev` URL, paste this into Muse-Vesper:

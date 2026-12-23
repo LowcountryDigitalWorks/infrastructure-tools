@@ -465,5 +465,208 @@ class TestRelayServerHTTP(unittest.TestCase):
         self.assertNotIn("signal_local_error", logs)
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+class TestRelayServerHtmlComposeAndTailscaleHelper(unittest.TestCase):
+    def setUp(self) -> None:
+        self._td = tempfile.TemporaryDirectory()
+        self.store_dir = Path(self._td.name) / "store"
+        self.store_dir.mkdir(mode=0o700)
+        os.chmod(self.store_dir, 0o700)
+        self.signal_file = Path(self._td.name) / "signal.json"
+        self.raw_token_a = "tok-compose-" + ("c" * 24)
+        self.csrf_secret = b"synthetic-master-secret-32-bytes"
+        self.bindings = (
+            BearerRoleBinding(
+                role="gm-dot",
+                principal_id="gm-dot",
+                token_sha256=digest_bearer_token(self.raw_token_a),
+                allowed_rooms=frozenset({"pilot-room"}),
+            ),
+        )
+        self.messenger = Stage2Messenger(
+            self.csrf_secret,
+            self.store_dir,
+            opt_in=STAGE2_OPT_IN,
+            allowed_roles=("gm-dot", "gemini"),
+        )
+        self.log_buf = StringIO()
+        self.app = RelayServerApp(
+            messenger=self.messenger,
+            bindings=self.bindings,
+            store_dir=self.store_dir,
+            signal_file=self.signal_file,
+            log_stream=self.log_buf,
+            csrf_secret=self.csrf_secret,
+        )
+        self.app.ensure_allowed_rooms()
+        self.server = HardenedRelayHTTPServer(("127.0.0.1", 0), self.app)
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(
+            target=self.server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+        )
+        self.thread.start()
+        self._opener = urllib.request.build_opener(_NoRedirectHandler)
+
+    def tearDown(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=2)
+        self.messenger.close()
+        self._td.cleanup()
+
+    def _req_noredir(
+        self,
+        method: str,
+        path: str,
+        *,
+        token: str | None = None,
+        body: bytes | None = None,
+        content_type: str = "application/x-www-form-urlencoded",
+    ) -> tuple[int, dict[str, str], bytes]:
+        hdrs: dict[str, str] = {}
+        if token is not None:
+            hdrs["Authorization"] = f"Bearer {token}"
+        if body is not None:
+            hdrs["Content-Type"] = content_type
+            hdrs["Content-Length"] = str(len(body))
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}{path}", data=body, headers=hdrs, method=method
+        )
+        try:
+            with self._opener.open(req, timeout=5) as resp:
+                return resp.status, dict(resp.headers.items()), resp.read()
+        except urllib.error.HTTPError as exc:
+            data = exc.read()
+            hdr = dict(exc.headers.items())
+            exc.close()
+            return exc.code, hdr, data
+
+    def test_authenticated_compose_prg_signal_csrf_and_xss(self) -> None:
+        from urllib.parse import urlencode
+        from web_inbox_v0 import generate_csrf_token
+
+        # Authenticated GET returns compose form + form-action 'self'
+        st, hdrs, raw = self._req_noredir("GET", "/?room_id=pilot-room", token=self.raw_token_a)
+        self.assertEqual(st, 200)
+        self.assertIn("form-action 'self'", hdrs.get("Content-Security-Policy", ""))
+        self.assertIn("default-src 'none'", hdrs.get("Content-Security-Policy", ""))
+        page = raw.decode("utf-8")
+        self.assertIn("<form method='POST' action='/inbox/rooms/pilot-room/messages'", page)
+
+        # Unauthenticated POST -> 401
+        csrf_room = generate_csrf_token(self.csrf_secret, "gm-dot", "pilot-room")
+        form_bytes = urlencode({"csrf_token": csrf_room, "body": "should fail"}).encode("utf-8")
+        st_unauth, _, _ = self._req_noredir("POST", "/inbox/rooms/pilot-room/messages", body=form_bytes)
+        self.assertEqual(st_unauth, 401)
+
+        # Missing / invalid CSRF -> 403
+        bad_csrf = urlencode({"csrf_token": "0:" + "0" * 64, "body": "bad csrf"}).encode("utf-8")
+        st_csrf, _, _ = self._req_noredir(
+            "POST", "/inbox/rooms/pilot-room/messages", token=self.raw_token_a, body=bad_csrf
+        )
+        self.assertEqual(st_csrf, 403)
+
+        # Empty body -> 400 inline error
+        empty_form = urlencode({"csrf_token": csrf_room, "body": "   "}).encode("utf-8")
+        st_empty, _, raw_empty = self._req_noredir(
+            "POST", "/inbox/rooms/pilot-room/messages", token=self.raw_token_a, body=empty_form
+        )
+        self.assertEqual(st_empty, 400)
+        self.assertIn(b"Message body cannot be empty.", raw_empty)
+
+        # Valid POST with XSS payload -> 303 PRG redirect + SQLite write + signal.json update
+        xss_body = "<script>alert(1)</script> hello compose"
+        ok_form = urlencode({"csrf_token": csrf_room, "body": xss_body}).encode("utf-8")
+        st_ok, hdrs_ok, _ = self._req_noredir(
+            "POST", "/inbox/rooms/pilot-room/messages", token=self.raw_token_a, body=ok_form
+        )
+        self.assertEqual(st_ok, 303)
+        self.assertEqual(hdrs_ok.get("Location"), "/?room_id=pilot-room")
+
+        # Verify message persisted and XSS escaped in HTML view
+        st_room, _, raw_room = self._req_noredir("GET", "/?room_id=pilot-room", token=self.raw_token_a)
+        self.assertEqual(st_room, 200)
+        room_html = raw_room.decode("utf-8")
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt; hello compose", room_html)
+        self.assertNotIn("<script>alert(1)</script>", room_html)
+
+        # Verify emit_signal_async wrote signal.json
+        deadline = time.monotonic() + 5.0
+        while not self.signal_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(self.signal_file.exists())
+        snap = json.loads(self.signal_file.read_text(encoding="utf-8"))
+        self.assertGreaterEqual(snap["rooms"]["pilot-room"]["seq"], 1)
+
+        # New room message form POST /inbox/messages -> 303 PRG redirect
+        csrf_new = generate_csrf_token(self.csrf_secret, "gm-dot", "")
+        new_form = urlencode({"csrf_token": csrf_new, "room_id": "pilot-room", "body": "second msg"}).encode("utf-8")
+        st_new, hdrs_new, _ = self._req_noredir(
+            "POST", "/inbox/messages", token=self.raw_token_a, body=new_form
+        )
+        self.assertEqual(st_new, 303)
+        self.assertEqual(hdrs_new.get("Location"), "/?room_id=pilot-room")
+
+    def test_local_readonly_inbox_stays_strictly_read_only(self) -> None:
+        from urllib.parse import urlencode
+
+        self.app.local_readonly_inbox = True
+        st, hdrs, raw = self._req_noredir("GET", "/?role=gm-dot&room_id=pilot-room")
+        self.assertEqual(st, 200)
+        self.assertIn("form-action 'none'", hdrs.get("Content-Security-Policy", ""))
+        self.assertNotIn(b"<form", raw.lower())
+
+        # Unauthenticated POST must still fail closed with 401
+        form_bytes = urlencode({"csrf_token": "x", "body": "blocked"}).encode("utf-8")
+        st_post, _, _ = self._req_noredir("POST", "/inbox/rooms/pilot-room/messages", body=form_bytes)
+        self.assertEqual(st_post, 401)
+
+    def test_enable_tailscale_serve_helper_dry_run_and_never_funnel(self) -> None:
+        import subprocess
+
+        script = Path(__file__).resolve().parent / "deploy" / "enable_tailscale_serve.sh"
+        self.assertTrue(script.is_file())
+        content = script.read_text(encoding="utf-8")
+        # Must NEVER execute `tailscale funnel` (only mention it in comments/echo guidance)
+        for line in content.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("#") or stripped.startswith("echo"):
+                continue
+            self.assertNotIn("funnel", stripped.lower())
+
+        syn = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True, check=False)
+        self.assertEqual(syn.returncode, 0, syn.stderr)
+
+        dry = subprocess.run(
+            ["bash", str(script), "--port", "8788", "--dry-run"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(dry.returncode, 0, dry.stderr)
+        self.assertIn("tailscale serve --bg 8788", dry.stdout)
+
+        off = subprocess.run(
+            ["bash", str(script), "--off", "--dry-run"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(off.returncode, 0, off.stderr)
+        self.assertIn("tailscale serve --https=443 off", off.stdout)
+
+        bad_port = subprocess.run(
+            ["bash", str(script), "--port", "99999", "--dry-run"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(bad_port.returncode, 2)
+
+
 if __name__ == "__main__":
     unittest.main()
