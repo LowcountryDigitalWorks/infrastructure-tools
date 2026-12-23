@@ -48,6 +48,8 @@ from relay import RelayError
 from stage2_messenger import OPT_IN as STAGE2_OPT_IN, Stage2Messenger
 
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+_MSG_ANCHOR_RE = re.compile(r"[^A-Za-z0-9._-]")
+_SAFE_INT_RE = re.compile(r"-?[0-9]+")
 MAX_SEARCH_QUERY_LEN = 128
 DEFAULT_PAGE_LIMIT = 20
 MIN_PAGE_LIMIT = 1
@@ -75,12 +77,14 @@ _BASE_CSS = (
     "--focus:#4f46e5;--ring-soft:rgba(79,70,229,0.22);--ok:#ecfdf5;--ok-fg:#065f46;"
     "--ok-dot:#059669;--warn:#fffbeb;--warn-fg:#92400e;--warn-dot:#d97706;"
     "--err:#fef2f2;--err-fg:#991b1b;--err-dot:#dc2626;--btn-bg:#4f46e5;--btn-fg:#ffffff;"
+    "--mark-bg:#fde68a;--mark-fg:#18181b;"
     "--radius-sm:6px;--radius-md:8px;--radius-pill:999px}"
     "@media (prefers-color-scheme:dark){:root{--bg:#09090b;--card:#18181b;--fg:#fafafa;"
     "--muted:#a1a1aa;--line:#27272a;--row-hover:#202024;--badge:#27272a;--accent:#1e1b4b;"
     "--accent-fg:#c7d2fe;--focus:#818cf8;--ring-soft:rgba(129,140,248,0.28);--ok:#064e3b;"
     "--ok-fg:#a7f3d0;--ok-dot:#34d399;--warn:#451a03;--warn-fg:#fde68a;--warn-dot:#fbbf24;"
-    "--err:#450a0a;--err-fg:#fecaca;--err-dot:#f87171;--btn-bg:#818cf8;--btn-fg:#09090b}}"
+    "--err:#450a0a;--err-fg:#fecaca;--err-dot:#f87171;--btn-bg:#818cf8;--btn-fg:#09090b;"
+    "--mark-bg:#854d0e;--mark-fg:#fef9c3}}"
     "*{box-sizing:border-box}"
     "body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;max-width:980px;"
     "margin:0 auto;padding:16px 16px 40px;background:var(--bg);color:var(--fg);line-height:1.45}"
@@ -194,6 +198,12 @@ _BASE_CSS = (
     ".page-link{gap:4px}"
     ".page-link.disabled{opacity:0.5;cursor:not-allowed;background:var(--badge);color:var(--muted)}"
     ".room-summary-strip{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 10px}"
+    ".room-switcher{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:0 0 10px}"
+    ".room-switcher-pill{gap:5px}"
+    ".room-switcher-pill[aria-current='page']{background:var(--accent);color:var(--accent-fg);border-color:var(--focus);font-weight:600}"
+    ".room-count{display:inline-flex;align-items:center;padding:0 6px;border-radius:var(--radius-pill);background:var(--badge);border:1px solid var(--line);font-size:11px;font-variant-numeric:tabular-nums;color:var(--muted)}"
+    ".room-switcher-pill[aria-current='page'] .room-count{background:var(--card);color:var(--accent-fg);border-color:var(--focus)}"
+    "mark.search-hit{background:var(--mark-bg);color:var(--mark-fg);padding:0 2px;border-radius:3px}"
     ".density-compact th,.density-compact td{padding:3px 8px;font-size:12px;line-height:1.3}"
     ".density-compact .room{padding:5px 10px}"
     ".density-compact .reply-context{margin-bottom:2px;font-size:11px}"
@@ -231,7 +241,7 @@ _BASE_CSS = (
     "@media (max-width:520px){body{padding:10px 10px 28px}"
     "header{margin:0 -10px 12px;padding:10px}h1{font-size:18px}"
     "nav a{min-height:44px;padding:6px 12px}"
-    ".filter-pill,.refresh-link,.page-link,.clear-link{min-height:44px;padding:6px 12px}.jump-link{min-height:44px;padding:6px 12px}"
+    ".filter-pill,.refresh-link,.page-link,.clear-link{min-height:44px;padding:6px 12px}.room-switcher-pill,.jump-link{min-height:44px;padding:6px 12px}"
     ".control-group{margin-left:0;width:100%}"
     ".density-pill,.sort-pill{min-height:44px;padding:6px 12px}"
     ".action-link,.room-link,.reply-link{min-height:44px;padding:4px 8px}"
@@ -241,7 +251,8 @@ _BASE_CSS = (
     "th,td{padding:6px 8px;font-size:12px}}"
     "@media print{body{max-width:none;padding:0;background:#fff;color:#000}"
     "header{position:static;margin:0 0 12px;padding:0 0 8px}"
-    ".skip-link,nav,.quick-links,.filter-bar,.pagination,.compose-actions{display:none!important}"
+    ".skip-link,nav,.room-switcher,.quick-links,.filter-bar,.pagination,.compose-form,.compose-actions,.refresh-link,.jump-link,.search-status .clear-link{display:none!important}"
+    "mark.search-hit{background:#eee!important;color:#000!important;border:1px solid #999}"
     ".diag{border-color:#999}.card,.kpi-card,.room,.table-wrap{break-inside:avoid;border-color:#999}}"
 )
 
@@ -352,7 +363,7 @@ def _format_iso_utc(value: Any) -> str:
 
 
 def _msg_anchor_id(raw_id: str) -> str:
-    cleaned = re.sub(r"[^A-Za-z0-9._-]", "-", raw_id.strip())[:128]
+    cleaned = _MSG_ANCHOR_RE.sub("-", raw_id.strip())[:128]
     return f"msg-{cleaned}" if cleaned else ""
 
 
@@ -363,7 +374,7 @@ def _parse_safe_int(raw: Any) -> int | None:
         return raw
     if isinstance(raw, str):
         cleaned = raw.strip()
-        if re.fullmatch(r"-?[0-9]+", cleaned):
+        if _SAFE_INT_RE.fullmatch(cleaned):
             try:
                 return int(cleaned)
             except ValueError:
@@ -470,6 +481,33 @@ def normalize_search_query(raw: str | None) -> str | None:
     if not cleaned:
         return None
     return cleaned[:MAX_SEARCH_QUERY_LEN]
+
+
+def highlight_escaped_text(raw_text: str, query: str | None) -> str:
+    """HTML-escape ``raw_text`` and safely wrap case-insensitive literal matches in ``<mark>``.
+
+    Matches are located on the raw unescaped string and every slice is passed
+    through ``html.escape(..., quote=True)`` so neither XSS injection nor HTML
+    entity corruption (e.g. searching ``amp`` inside ``&amp;``) is possible.
+    """
+    norm = normalize_search_query(query)
+    if norm is None or not raw_text:
+        return html.escape(raw_text, quote=True)
+    pattern = re.compile(re.escape(norm), re.IGNORECASE)
+    parts: list[str] = []
+    last = 0
+    for m in pattern.finditer(raw_text):
+        if m.start() > last:
+            parts.append(html.escape(raw_text[last : m.start()], quote=True))
+        parts.append(
+            f"<mark class='search-hit'>{html.escape(m.group(0), quote=True)}</mark>"
+        )
+        last = m.end()
+    if last == 0:
+        return html.escape(raw_text, quote=True)
+    if last < len(raw_text):
+        parts.append(html.escape(raw_text[last:], quote=True))
+    return "".join(parts)
 
 
 def filter_room_rows(rows: list[dict[str, Any]], query: str | None) -> list[dict[str, Any]]:
@@ -706,6 +744,40 @@ def render_inbox_html(
             + jump_reply_html
             + "</div></div>"
         )
+        switcher_parts: list[str] = []
+        if rooms:
+            for _rm in rooms:
+                _rm_id = str(_rm.get("room_id", "")).strip()
+                if not _rm_id:
+                    continue
+                _rm_title = str(_rm.get("title", _rm_id))
+                _rm_is_active = _rm_id == selected_room
+                _rm_cur = " aria-current='page'" if _rm_is_active else ""
+                _rm_href = _build_inbox_href(
+                    role,
+                    room_id=_rm_id,
+                    density=norm_density,
+                    sort=norm_sort,
+                    limit=norm_limit,
+                )
+                _rm_mc = _rm.get("message_count")
+                if isinstance(_rm_mc, int) and not isinstance(_rm_mc, bool):
+                    _count_val = _rm_mc
+                else:
+                    _count_val = int(_rm.get("unread_count", 0))
+                switcher_parts.append(
+                    f"<a class='filter-pill room-switcher-pill' href='{_rm_href}'{_rm_cur}>"
+                    f"{html.escape(_rm_title, quote=True)}"
+                    f"<span class='room-count' aria-label='{_count_val} messages'>{_count_val}</span></a>"
+                )
+        room_switcher_html = (
+            "<nav class='room-switcher' aria-label='Switch room'>"
+            "<span class='filter-label'>Rooms:</span>"
+            + "".join(switcher_parts)
+            + "</nav>"
+            if switcher_parts
+            else ""
+        )
         rows_by_id: dict[str, dict[str, Any]] = {}
         for _r in all_rows:
             _rid_m = str(_r.get("message_id", "")).strip()
@@ -767,7 +839,8 @@ def render_inbox_html(
                     f"<div class='reply-context'>"
                     f"<a class='reply-link' href='{href_attr}'>{label}</a></div>"
                 )
-            preview = html.escape(str(row.get("preview", row.get("body_preview", ""))), quote=True)
+            raw_preview = str(row.get("preview", row.get("body_preview", "")))
+            preview = highlight_escaped_text(raw_preview, norm_query)
             raw_status = str(row.get("delivery_status", STATUS_NOTICE))
             status = html.escape(raw_status, quote=True)
             row_items.append(
@@ -868,6 +941,7 @@ def render_inbox_html(
         rows_html = (
             f"<section aria-labelledby='room-heading'>"
             f"<h2 id='room-heading'>Room: <code class='id-chip'>{esc_sel}</code></h2>"
+            f"{room_switcher_html}"
             f"{filter_html}"
             "<div class='table-wrap'><table>"
             f"<caption class='sr-only'>Messages in room {esc_sel}</caption>"
@@ -995,7 +1069,12 @@ def render_inbox_html(
     )
 
 
-def render_status_html(report: dict[str, Any], *, role: str | None = None) -> str:
+def render_status_html(
+    report: dict[str, Any],
+    *,
+    role: str | None = None,
+    server_version: str | None = None,
+) -> str:
     """Render a read-only, secret-redacted HTML operator status page."""
     safe_role = role if isinstance(role, str) and _SAFE_ID_RE.match(role) else None
     inbox_href = f"/?role={quote(safe_role, safe='')}" if safe_role else "/"
@@ -1024,9 +1103,15 @@ def render_status_html(report: dict[str, Any], *, role: str | None = None) -> st
         )
 
     cfg_note = "OK" if cfg.get("ok") else html.escape(str(cfg.get("error", "ERROR")), quote=True)
+    raw_ver = server_version if server_version is not None else report.get("server_version")
+    ver_str = html.escape(str(raw_ver), quote=True) if raw_ver else ""
     rows = [
         ("Status", status_label),
         ("Correlation ID", f"<code class='id-chip'>{corr}</code>"),
+    ]
+    if ver_str:
+        rows.append(("Server Version", f"<code class='id-chip'>{ver_str}</code>"))
+    rows.extend([
         ("Generated (UTC)", ts_str),
         ("Core modules", f"{int(doc.get('loaded_modules', 0))}/{int(doc.get('total_modules', 0))}"),
         ("Registry bindings", str(int(doc.get("registry_bindings", 0)))),
@@ -1035,7 +1120,23 @@ def render_status_html(report: dict[str, Any], *, role: str | None = None) -> st
         ("Config", cfg_note),
         ("wake_authority", html.escape(str(report.get("wake_authority", "NONE")), quote=True)),
         ("standing_listener_started", str(bool(report.get("standing_listener_started", False)))),
-    ]
+    ])
+    backup_info = report.get("backup") if isinstance(report.get("backup"), dict) else doc.get("backup_dir")
+    if isinstance(backup_info, dict):
+        b_ok = bool(backup_info.get("ok"))
+        b_cnt = backup_info.get("backup_count", backup_info.get("count", "n/a"))
+        b_age = backup_info.get("latest_age_s")
+        b_age_s = f"{float(b_age):.0f}s ago" if isinstance(b_age, (int, float)) and not isinstance(b_age, bool) and math.isfinite(float(b_age)) else "n/a"
+        rows.append(("Backup", html.escape(f"ok={b_ok} count={b_cnt} latest_age={b_age_s}", quote=True)))
+    manifest_info = doc.get("manifest") if isinstance(doc, dict) else None
+    if isinstance(manifest_info, dict):
+        m_ok = bool(manifest_info.get("ok"))
+        m_err = manifest_info.get("error")
+        m_txt = f"ok={m_ok} error={m_err}" if m_err else (
+            f"ok={m_ok} missing={len(manifest_info.get('missing') or [])} "
+            f"modified={len(manifest_info.get('modified') or [])}"
+        )
+        rows.append(("Manifest", html.escape(m_txt, quote=True)))
     tr_html = "\n".join(
         f"<tr><th scope='row'>{html.escape(k, quote=True)}</th><td>{v}</td></tr>"
         for k, v in rows
