@@ -169,7 +169,7 @@ _BASE_CSS = (
     "overflow-wrap:anywhere;font-variant-numeric:tabular-nums}"
     "th{font-weight:600;font-size:12px;color:var(--muted);background:var(--badge)}"
     "tbody tr:hover{background:var(--row-hover)}"
-    "tr[id^='msg-']{scroll-margin-top:96px}"
+    "#room-heading,tr[id^='msg-']{scroll-margin-top:96px}"
     "tr:target{background:var(--accent);outline:2px solid var(--focus);outline-offset:-2px}"
     "tr:last-child td{border-bottom:none}"
     ".reply-context{margin:0 0 4px;font-size:11.5px;color:var(--muted);line-height:1.3;overflow-wrap:anywhere}"
@@ -186,7 +186,7 @@ _BASE_CSS = (
     ".density-pill:last-child,.sort-pill:last-child{border-right:none}"
     ".density-pill:hover,.sort-pill:hover{background:var(--row-hover)}"
     ".density-pill[aria-current='true'],.sort-pill[aria-current='true']{background:var(--accent);color:var(--accent-fg);font-weight:600}"
-    ".refresh-link{gap:4px}"
+    ".refresh-link,.jump-link{gap:4px}"
     ".search-status{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:0 0 10px}"
     ".search-chip{display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;padding:3px 10px;border-radius:var(--radius-pill);background:var(--accent);color:var(--accent-fg);border:1px solid var(--focus);font-size:12px;font-weight:500;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}"
     ".pagination{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;margin:10px 0 0;padding-top:8px}"
@@ -202,7 +202,7 @@ _BASE_CSS = (
     "font-size:11.5px;font-weight:600;text-align:center;border-top:1px solid var(--focus);"
     "border-bottom:1px solid var(--focus)}"
     ".empty-cell{padding:16px 12px;text-align:center;color:var(--muted)}"
-    ".compose-form{display:flex;flex-direction:column;gap:8px;margin-top:12px;"
+    ".compose-form{display:flex;flex-direction:column;gap:8px;margin-top:12px;scroll-margin-top:96px;"
     "padding:12px 14px;background:var(--card);border:1px solid var(--line);border-radius:var(--radius-md)}"
     ".compose-field{display:flex;flex-direction:column;gap:4px}"
     ".compose-label{font-size:12.5px;font-weight:600;color:var(--fg)}"
@@ -231,7 +231,7 @@ _BASE_CSS = (
     "@media (max-width:520px){body{padding:10px 10px 28px}"
     "header{margin:0 -10px 12px;padding:10px}h1{font-size:18px}"
     "nav a{min-height:44px;padding:6px 12px}"
-    ".filter-pill,.refresh-link,.page-link,.clear-link{min-height:44px;padding:6px 12px}"
+    ".filter-pill,.refresh-link,.page-link,.clear-link{min-height:44px;padding:6px 12px}.jump-link{min-height:44px;padding:6px 12px}"
     ".control-group{margin-left:0;width:100%}"
     ".density-pill,.sort-pill{min-height:44px;padding:6px 12px}"
     ".action-link,.room-link,.reply-link{min-height:44px;padding:4px 8px}"
@@ -692,12 +692,18 @@ def render_inbox_html(
                 s_href = _build_inbox_href(role, room_id=selected_room, q=_s, density=norm_density, sort=norm_sort, limit=norm_limit)
                 s_current = " aria-current='true'" if (norm_query is not None and norm_query.casefold() == _s.casefold()) else ""
                 pill_parts.append(f"<a class='filter-pill' href='{s_href}'{s_current}>{esc_s}</a>")
+        jump_reply_html = (
+            "<a class='filter-pill jump-link' href='#compose'>&#8595; Jump to reply</a>"
+            if (can_compose and csrf_token)
+            else ""
+        )
         pills_html = (
             "<div class='filter-bar' role='group' aria-label='Message filters, sort, and density'>"
             + "".join(pill_parts)
             + "<div class='control-group'>"
             + sort_html
             + density_html
+            + jump_reply_html
             + "</div></div>"
         )
         rows_by_id: dict[str, dict[str, Any]] = {}
@@ -822,7 +828,7 @@ def render_inbox_html(
             pagination_html = (
                 "<nav class='pagination' aria-label='Message pagination'>"
                 f"<span class='meta' style='margin:0'>{range_text}</span>"
-                f"<div class='pagination-links'>{prev_el}{next_el}</div>"
+                f"<div class='pagination-links'>{prev_el}{next_el}<a class='filter-pill jump-link top-link' href='#room-heading'>&#8593; Top</a></div>"
                 "</nav>"
             )
         reply_form_html = ""
@@ -837,7 +843,7 @@ def render_inbox_html(
             esc_fbody = html.escape(form_body if (form_room_id is None or form_room_id == selected_room) else "", quote=True)
             esc_freply = html.escape(form_reply_to if (form_room_id is None or form_room_id == selected_room) else "", quote=True)
             reply_form_html = (
-                f"<form method='POST' action='{esc_action}' class='compose-form' aria-label='Reply in {esc_sel}'>"
+                f"<form method='POST' action='{esc_action}' id='compose' class='compose-form' aria-label='Reply in {esc_sel}'>"
                 f"<input type='hidden' name='csrf_token' value='{esc_csrf}'>"
                 f"<input type='hidden' name='room_id' value='{esc_sel}'>"
                 f"<input type='hidden' name='density' value='{norm_density}'>"
