@@ -697,5 +697,92 @@ class TestWebInboxRoadmapV3(unittest.TestCase):
         self.assertIn("href='/?role=gemini&amp;room_id=r1&amp;density=compact'", comp)
 
 
+    def test_sort_toggle_refresh_and_state_preservation(self) -> None:
+        from web_inbox_v0 import normalize_sort
+
+        self.assertEqual(normalize_sort(None), "oldest")
+        self.assertEqual(normalize_sort("invalid"), "oldest")
+        self.assertEqual(normalize_sort("newest"), "newest")
+        self.assertEqual(normalize_sort("  NEWEST "), "newest")
+
+        rows = [
+            {
+                "message_id": "m-first",
+                "sender": "alice",
+                "preview": "First message",
+                "created_at": 1766448000,
+                "delivery_status": "DELIVERED",
+            },
+            {
+                "message_id": "m-second",
+                "sender": "bob",
+                "reply_to": "m-first",
+                "preview": "Second message",
+                "created_at": 1766448060,
+                "delivery_status": "DELIVERED",
+            },
+        ]
+        html_newest = render_inbox_html(
+            role="alice",
+            rooms=[{"room_id": "pilot-room", "title": "Pilot", "unread_count": 1, "room_kind": "GROUP"}],
+            selected_room="pilot-room",
+            room_rows=rows,
+            presence={"state": "ONLINE"},
+            search_query="message",
+            density="compact",
+            sort="newest",
+            rendered_at=1766448120,
+            can_compose=True,
+            csrf_token="123:abc",
+            new_msg_csrf_token="123:def",
+        )
+        # Newest row appears before oldest row while reply_to preview still resolves.
+        self.assertLess(html_newest.index("id='msg-m-second'"), html_newest.index("id='msg-m-first'"))
+        self.assertIn("href='#msg-m-first'", html_newest)
+        self.assertIn("First message", html_newest)
+        # Segmented toggles and Refresh link preserve role, room_id, q, density, and sort.
+        self.assertIn("class='sort-toggle'", html_newest)
+        self.assertIn("class='density-toggle'", html_newest)
+        self.assertIn("aria-current='true'>Newest</a>", html_newest)
+        self.assertIn("aria-current='true'>Compact</a>", html_newest)
+        self.assertIn(
+            "href='/?role=alice&amp;room_id=pilot-room&amp;q=message&amp;density=compact&amp;sort=newest'>&#8635; Refresh</a>",
+            html_newest,
+        )
+        self.assertIn("href='/?role=alice&amp;density=compact&amp;sort=newest'", html_newest)
+        # Pure HTML timestamp chip, zero meta-refresh, zero script tags.
+        self.assertIn("<time datetime='2025-12-23T00:02:00Z'>2025-12-23 00:02:00Z</time>", html_newest)
+        self.assertNotIn("http-equiv='refresh'", html_newest.lower())
+        self.assertNotIn('http-equiv="refresh"', html_newest.lower())
+        self.assertNotIn("<script", html_newest.lower())
+        # Hidden form fields preserve density/sort/q across compose POST.
+        self.assertIn("<input type='hidden' name='density' value='compact'>", html_newest)
+        self.assertIn("<input type='hidden' name='sort' value='newest'>", html_newest)
+        self.assertIn("<input type='hidden' name='q' value='message'>", html_newest)
+        # Copy-friendly monospace ID chip and mobile >=44px controls in CSS.
+        self.assertIn("-webkit-user-select:all;user-select:all;overflow-wrap:anywhere", html_newest)
+        self.assertIn(".filter-pill,.refresh-link{min-height:44px", html_newest)
+        self.assertIn(".density-pill,.sort-pill{min-height:44px", html_newest)
+
+    def test_status_page_has_refresh_link_time_chip_and_id_chip(self) -> None:
+        html_status = render_status_html(
+            {
+                "ok": True,
+                "status": "READY_READ_ONLY",
+                "correlation_id": "corr-abc-123",
+                "generated_at": 1766448120,
+                "doctor": {"loaded_modules": 10, "total_modules": 10, "registry_bindings": 2},
+                "config": {"ok": True},
+                "wake_authority": "NONE",
+            },
+            role="gm-dot",
+        )
+        self.assertIn("href='/status?role=gm-dot'>&#8635; Refresh</a>", html_status)
+        self.assertIn("<time datetime='2025-12-23T00:02:00Z'>2025-12-23 00:02:00Z</time>", html_status)
+        self.assertIn("<code class='id-chip'>corr-abc-123</code>", html_status)
+        self.assertNotIn("http-equiv", html_status.lower())
+        self.assertNotIn("<script", html_status.lower())
+
+
 if __name__ == "__main__":
     unittest.main()
