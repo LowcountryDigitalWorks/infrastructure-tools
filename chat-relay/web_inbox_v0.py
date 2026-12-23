@@ -139,8 +139,8 @@ _BASE_CSS = (
     ".room-empty{border-style:dashed;color:var(--muted);padding:14px 12px;font-size:13px;"
     "flex-direction:column;align-items:flex-start;gap:4px}"
     ".id-chip{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;"
-    "background:var(--badge);padding:1px 5px;border-radius:4px;border:1px solid var(--line);"
-    "user-select:all;overflow-wrap:anywhere}"
+    "background:var(--badge);padding:2px 6px;border-radius:4px;border:1px solid var(--line);"
+    "-webkit-user-select:all;user-select:all;overflow-wrap:anywhere}"
     ".muted{color:var(--muted);font-size:12.5px}"
     ".card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius-md);"
     "padding:12px 14px;overflow-wrap:anywhere}"
@@ -173,14 +173,16 @@ _BASE_CSS = (
     "border-radius:4px;border:1px solid var(--line);background:var(--badge);color:var(--accent-fg);"
     "text-decoration:none;font-size:11.5px;font-weight:500;overflow-wrap:anywhere}"
     ".reply-link:hover{background:var(--accent);border-color:var(--focus)}"
-    ".density-toggle{display:inline-flex;align-items:center;margin-left:auto;border:1px solid var(--line);"
+    ".control-group{display:inline-flex;flex-wrap:wrap;align-items:center;gap:6px;margin-left:auto}"
+    ".density-toggle,.sort-toggle{display:inline-flex;align-items:center;border:1px solid var(--line);"
     "border-radius:var(--radius-pill);background:var(--card);overflow:hidden}"
-    ".density-pill{display:inline-flex;align-items:center;justify-content:center;min-height:28px;"
+    ".density-pill,.sort-pill{display:inline-flex;align-items:center;justify-content:center;min-height:28px;"
     "padding:2px 10px;font-size:12px;font-weight:500;color:var(--fg);text-decoration:none;"
     "border-right:1px solid var(--line)}"
-    ".density-pill:last-child{border-right:none}"
-    ".density-pill:hover{background:var(--row-hover)}"
-    ".density-pill[aria-current='true']{background:var(--accent);color:var(--accent-fg);font-weight:600}"
+    ".density-pill:last-child,.sort-pill:last-child{border-right:none}"
+    ".density-pill:hover,.sort-pill:hover{background:var(--row-hover)}"
+    ".density-pill[aria-current='true'],.sort-pill[aria-current='true']{background:var(--accent);color:var(--accent-fg);font-weight:600}"
+    ".refresh-link{gap:4px}"
     ".density-compact th,.density-compact td{padding:3px 8px;font-size:12px;line-height:1.3}"
     ".density-compact .room{padding:5px 10px}"
     ".density-compact .reply-context{margin-bottom:2px;font-size:11px}"
@@ -209,7 +211,7 @@ _BASE_CSS = (
     "font-size:12px;color:var(--muted)}"
     ".sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap}"
     "@media (prefers-reduced-motion:no-preference){"
-    "nav a,.room,.filter-pill,.density-pill,.reply-link,.compose-submit,.diag summary,.compose-input,.compose-textarea{"
+    "nav a,.room,.filter-pill,.density-pill,.sort-pill,.reply-link,.compose-submit,.diag summary,.compose-input,.compose-textarea{"
     "transition:background-color 140ms ease,border-color 140ms ease,color 140ms ease,"
     "opacity 140ms ease,box-shadow 140ms ease}}"
     "@media (prefers-reduced-motion:reduce){"
@@ -218,10 +220,11 @@ _BASE_CSS = (
     "@media (max-width:520px){body{padding:10px 10px 28px}"
     "header{margin:0 -10px 12px;padding:10px}h1{font-size:18px}"
     "nav a{min-height:44px;padding:6px 12px}"
-    ".filter-pill{min-height:44px;padding:6px 12px}"
-    ".density-toggle{margin-left:0}"
-    ".density-pill{min-height:44px;padding:6px 12px}"
-    ".reply-link{min-height:28px;padding:2px 8px}"
+    ".filter-pill,.refresh-link{min-height:44px;padding:6px 12px}"
+    ".control-group{margin-left:0;width:100%}"
+    ".density-pill,.sort-pill{min-height:44px;padding:6px 12px}"
+    ".action-link,.room-link,.reply-link{min-height:44px;padding:4px 8px}"
+    ".id-chip{padding:3px 7px}"
     ".room{flex-direction:column;align-items:flex-start}"
     ".compose-submit{width:100%}"
     "th,td{padding:6px 8px;font-size:12px}}"
@@ -317,6 +320,26 @@ def normalize_density(raw: str | None) -> str:
     return "comfortable"
 
 
+def normalize_sort(raw: str | None) -> str:
+    """Normalize optional `?sort=` query parameter (`oldest` or `newest`)."""
+    if isinstance(raw, str) and raw.strip().casefold() == "newest":
+        return "newest"
+    return "oldest"
+
+
+def _format_iso_utc(value: Any) -> str:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        ts = float(value)
+        if math.isfinite(ts):
+            if ts > 1e12:
+                ts /= 1000.0
+            try:
+                return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            except (OSError, OverflowError, ValueError):
+                return ""
+    return ""
+
+
 def _msg_anchor_id(raw_id: str) -> str:
     cleaned = re.sub(r"[^A-Za-z0-9._-]", "-", raw_id.strip())[:128]
     return f"msg-{cleaned}" if cleaned else ""
@@ -328,6 +351,7 @@ def _build_inbox_href(
     room_id: str | None = None,
     q: str | None = None,
     density: str = "comfortable",
+    sort: str = "oldest",
 ) -> str:
     parts = [f"role={quote(role, safe='')}"]
     if room_id is not None:
@@ -336,6 +360,8 @@ def _build_inbox_href(
         parts.append(f"q={quote(q, safe='')}")
     if normalize_density(density) == "compact":
         parts.append("density=compact")
+    if normalize_sort(sort) == "newest":
+        parts.append("sort=newest")
     return "/?" + "&amp;".join(parts)
 
 
@@ -375,10 +401,17 @@ def _page_shell(
     active_nav: str = "inbox",
     role: str | None = None,
     body_class: str = "",
+    density: str = "comfortable",
+    sort: str = "oldest",
 ) -> str:
     q_role = f"?role={quote(role, safe='')}" if role else ""
+    inbox_href = (
+        _build_inbox_href(role, density=density, sort=sort)
+        if role
+        else "/"
+    )
     nav_items = [
-        ("inbox", f"/{q_role}", "Inbox"),
+        ("inbox", inbox_href, "Inbox"),
         ("status", f"/status{q_role}", "Health Status"),
         ("api_health", "/api/health", "JSON Health"),
     ]
@@ -428,6 +461,8 @@ def render_inbox_html(
     presence: dict[str, Any] | None = None,
     search_query: str | None = None,
     density: str | None = None,
+    sort: str | None = None,
+    rendered_at: float | None = None,
     can_compose: bool = False,
     csrf_token: str | None = None,
     new_msg_csrf_token: str | None = None,
@@ -446,6 +481,10 @@ def render_inbox_html(
     )
     total_unread = sum(int(r.get("unread_count", 0)) for r in rooms)
     norm_density = normalize_density(density)
+    norm_sort = normalize_sort(sort)
+    render_ts = time.time() if rendered_at is None else rendered_at
+    rendered_utc = html.escape(format_utc_timestamp(render_ts), quote=True)
+    rendered_iso = html.escape(_format_iso_utc(render_ts), quote=True)
 
     room_items: list[str] = []
     for room in rooms:
@@ -459,7 +498,7 @@ def render_inbox_html(
         unread_dot = "status-dot status-dot-accent" if unread > 0 else "status-dot status-dot-ok"
         unread_text = f"Unread: {unread}" if unread > 0 else "All caught up (0)"
         current_attr = " aria-current='page'" if is_active else ""
-        href = _build_inbox_href(role, room_id=rid, density=norm_density)
+        href = _build_inbox_href(role, room_id=rid, density=norm_density, sort=norm_sort)
         room_items.append(
             f"<li{selected_cls}><div class='room-main'>"
             f"<a class='room-link' href='{href}'{current_attr}>{html.escape(title, quote=True)}</a>"
@@ -486,9 +525,22 @@ def render_inbox_html(
         esc_sel = html.escape(selected_room, quote=True)
         all_rows = list(room_rows or [])
         filtered_rows = filter_room_rows(all_rows, norm_query)
-        base_room_href = _build_inbox_href(role, room_id=selected_room, density=norm_density)
-        comf_href = _build_inbox_href(role, room_id=selected_room, q=norm_query, density="comfortable")
-        comp_href = _build_inbox_href(role, room_id=selected_room, q=norm_query, density="compact")
+        if norm_sort == "newest":
+            filtered_rows = list(reversed(filtered_rows))
+        base_room_href = _build_inbox_href(role, room_id=selected_room, density=norm_density, sort=norm_sort)
+        comf_href = _build_inbox_href(role, room_id=selected_room, q=norm_query, density="comfortable", sort=norm_sort)
+        comp_href = _build_inbox_href(role, room_id=selected_room, q=norm_query, density="compact", sort=norm_sort)
+        oldest_href = _build_inbox_href(role, room_id=selected_room, q=norm_query, density=norm_density, sort="oldest")
+        newest_href = _build_inbox_href(role, room_id=selected_room, q=norm_query, density=norm_density, sort="newest")
+        sort_html = (
+            "<div class='sort-toggle' role='group' aria-label='Message sort order'>"
+            f"<a class='sort-pill' href='{oldest_href}'"
+            + (" aria-current='true'" if norm_sort == "oldest" else "")
+            + ">Oldest</a>"
+            f"<a class='sort-pill' href='{newest_href}'"
+            + (" aria-current='true'" if norm_sort == "newest" else "")
+            + ">Newest</a></div>"
+        )
         density_html = (
             "<div class='density-toggle' role='group' aria-label='Message density'>"
             f"<a class='density-pill' href='{comf_href}'"
@@ -512,14 +564,16 @@ def render_inbox_html(
             pill_parts.append(f"<a class='filter-pill' href='{base_room_href}'{all_current}>All ({len(all_rows)})</a>")
             for _s in distinct_senders:
                 esc_s = html.escape(_s, quote=True)
-                s_href = _build_inbox_href(role, room_id=selected_room, q=_s, density=norm_density)
+                s_href = _build_inbox_href(role, room_id=selected_room, q=_s, density=norm_density, sort=norm_sort)
                 s_current = " aria-current='true'" if (norm_query is not None and norm_query.casefold() == _s.casefold()) else ""
                 pill_parts.append(f"<a class='filter-pill' href='{s_href}'{s_current}>{esc_s}</a>")
         pills_html = (
-            "<div class='filter-bar' role='group' aria-label='Message filters and density'>"
+            "<div class='filter-bar' role='group' aria-label='Message filters, sort, and density'>"
             + "".join(pill_parts)
+            + "<div class='control-group'>"
+            + sort_html
             + density_html
-            + "</div>"
+            + "</div></div>"
         )
         rows_by_id: dict[str, dict[str, Any]] = {}
         for _r in all_rows:
@@ -619,7 +673,10 @@ def render_inbox_html(
                 f"<form method='POST' action='{esc_action}' class='compose-form' aria-label='Reply in {esc_sel}'>"
                 f"<input type='hidden' name='csrf_token' value='{esc_csrf}'>"
                 f"<input type='hidden' name='room_id' value='{esc_sel}'>"
-                f"{err_html}"
+                f"<input type='hidden' name='density' value='{norm_density}'>"
+                f"<input type='hidden' name='sort' value='{norm_sort}'>"
+                + (f"<input type='hidden' name='q' value='{html.escape(norm_query, quote=True)}'>" if norm_query else "")
+                + f"{err_html}"
                 f"<div class='compose-field'>"
                 f"<label class='compose-label' for='reply-to-{esc_sel}'>Reply to message ID (optional)</label>"
                 f"<input id='reply-to-{esc_sel}' name='reply_to' type='text' class='compose-input' "
@@ -681,6 +738,8 @@ def render_inbox_html(
             "<div class='diag-body'>"
             "<form method='POST' action='/inbox/messages' class='compose-form' aria-label='Send a new room message'>"
             f"<input type='hidden' name='csrf_token' value='{esc_nc}'>"
+            f"<input type='hidden' name='density' value='{norm_density}'>"
+            f"<input type='hidden' name='sort' value='{norm_sort}'>"
             f"{global_err_html}"
             "<div class='compose-field'>"
             "<label class='compose-label' for='new-room-id'>Room</label>"
@@ -696,6 +755,18 @@ def render_inbox_html(
         )
 
     unread_pill_cls = "badge badge-unread" if total_unread > 0 else "badge"
+    refresh_href = _build_inbox_href(
+        role,
+        room_id=selected_room,
+        q=norm_query,
+        density=norm_density,
+        sort=norm_sort,
+    )
+    time_chip = (
+        f"<time datetime='{rendered_iso}'>{rendered_utc}</time>"
+        if rendered_iso
+        else rendered_utc
+    )
     body = (
         "<div class='pill-row' role='status' aria-label='Inbox summary'>"
         f"<span class='badge'>Role: {esc_role}</span>"
@@ -703,6 +774,8 @@ def render_inbox_html(
         f"<span class='badge'>Rooms: {len(rooms)}</span>"
         f"<span class='{unread_pill_cls}'><span class='{'status-dot status-dot-accent' if total_unread > 0 else 'status-dot status-dot-ok'}' aria-hidden='true'></span>Total unread: {total_unread}</span>"
         "<span class='badge'>Mode: poll-only</span>"
+        f"<span class='badge'>Updated: {time_chip}</span>"
+        f"<a class='filter-pill refresh-link' href='{refresh_href}'>&#8635; Refresh</a>"
         "</div>"
         "<details class='diag'>"
         "<summary>Diagnostics &amp; delivery guarantees</summary>"
@@ -725,6 +798,8 @@ def render_inbox_html(
         active_nav="inbox",
         role=role,
         body_class="density-compact" if norm_density == "compact" else "",
+        density=norm_density,
+        sort=norm_sort,
     )
 
 
@@ -738,7 +813,11 @@ def render_status_html(report: dict[str, Any], *, role: str | None = None) -> st
     doc = report.get("doctor", {})
     cfg = report.get("config", {})
     corr = html.escape(str(report.get("correlation_id", "")), quote=True)
-    ts_str = html.escape(format_utc_timestamp(report.get("generated_at")), quote=True)
+    raw_gen_ts = report.get("generated_at")
+    ts_str = html.escape(format_utc_timestamp(raw_gen_ts), quote=True)
+    ts_iso = html.escape(_format_iso_utc(raw_gen_ts), quote=True)
+    status_refresh_href = f"/status?role={quote(safe_role, safe='')}" if safe_role else "/status"
+    status_time_chip = f"<time datetime='{ts_iso}'>{ts_str}</time>" if ts_iso else ts_str
     warnings = doc.get("warnings") or []
 
     warn_html = ""
@@ -779,6 +858,8 @@ def render_status_html(report: dict[str, Any], *, role: str | None = None) -> st
         f"<span class='{badge_cls}'><span class='{dot_cls}' aria-hidden='true'></span>{status_label}</span>"
         "<span class='badge'>wake_authority: NONE</span>"
         "<span class='badge'>Read-only snapshot</span>"
+        f"<span class='badge'>Updated: {status_time_chip}</span>"
+        f"<a class='filter-pill refresh-link' href='{status_refresh_href}'>&#8635; Refresh</a>"
         "</div>"
         "<div class='kpi-grid' role='region' aria-label='Health summary metrics'>"
         f"<div class='kpi-card'><span class='kpi-label'>Health</span><span class='kpi-value'><span class='{dot_cls}' aria-hidden='true'></span>{status_label}</span></div>"
@@ -1015,6 +1096,7 @@ def make_inbox_handler(messenger: Stage2Messenger, *, config: Any | None = None)
                     selected = None
                 raw_q = query.get("q", [None])[0]
                 raw_density = query.get("density", [None])[0]
+                raw_sort = query.get("sort", [None])[0]
                 self._send_html(
                     200,
                     render_inbox_html(
@@ -1025,6 +1107,7 @@ def make_inbox_handler(messenger: Stage2Messenger, *, config: Any | None = None)
                         presence=presence,
                         search_query=raw_q,
                         density=raw_density,
+                        sort=raw_sort,
                     ),
                 )
                 return
