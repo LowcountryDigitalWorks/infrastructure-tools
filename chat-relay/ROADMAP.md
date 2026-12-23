@@ -1,6 +1,6 @@
 # LDW Chat Relay — Roadmap v3 (`#207`)
 
-**Status:** Stages 1–5 + Releases A–AF + live `ldw-beats-01` & CF Signal Worker deployment + UX Steward Round 1–3 (`#307`–`#408`).  
+**Status:** Stages 1–5 + Releases A–AF + live `ldw-beats-01` (`93fd1336`) & CF Signal Worker deployment + UX Steward Round 1–3 (`#307`–`#409`).  
 **Last updated:** 2026-12-22  
 **Quickstart for Eddie:** [`OWNER_STEPS.md`](OWNER_STEPS.md) (turnkey blocks, zero secrets).  
 **Governance:** `$0` incremental spend · zero external dependencies · synthetic/public data only · zero secrets · `BO#458` admission hold active (`muse`/`vesper` 5-min `poll_only`, `wake_authority="NONE"`).
@@ -20,7 +20,8 @@ Detailed release logs live in GitBook (`TJYWvAvxCyquoBTc5kVY`) and `#207`; this 
 | `#406` | Pass 6 UX Steward Round 2 (Chromium 320/390/1280px light/dark audit, `/status` overflow fix, 24/44px tap targets, role-link escaping, `event_signal.py` hardening) | `6744c35f` | `success` (5/5) |
 | `#407` | Zero-JS HTML compose/reply UX (room-scoped HMAC-SHA256 CSRF, PRG `303`, `form-action 'self'` on compose only) + `deploy/enable_tailscale_serve.sh` | `1273e8a6` | `success` (5/5) |
 | `#408` | Roadmap v3 + UX Steward Round 3 (sender filter pills, status dots + text labels, role badges, unread divider, `/status` KPI strip, sticky nav/compose ergonomics, CSS-only `prefers-reduced-motion` micro-transitions) | `7403e56f` | `success` (5/5) |
-| `#409` | Zero-JS `reply_to` thread context links (`#msg-<id>` + quoted preview), `?density=compact` segmented pill toggle, `export-audit --include-manifest`, disabled-by-default `systemd --user` backup timer templates | current PR | pending CI |
+| `#409` | Zero-JS `reply_to` thread context links (`#msg-<id>` + quoted preview), `?density=compact` segmented pill toggle, `export-audit --include-manifest`, disabled-by-default `systemd --user` backup timer templates | `93fd1336` | `success` (5/5, pulled live on `ldw-beats-01`) |
+| `#410` | Zero-JS `?sort=newest|oldest` toggle + state preservation across links/forms, manual Refresh link + UTC `<time>` chip, mobile `.id-chip` / `>=44px` tap targets, expanded `systemd --user` template contract tests (`status=218` guards) | current PR | pending CI |
 
 ## Design Inspiration & UX Steward Alignment
 
@@ -37,7 +38,7 @@ Visual references only (`ui.shadcn.com`, `basecoatui.com`) — **zero external C
 
 ## Roadmap v3 Pillars (`$0`, Zero External Deps)
 
-1. **UX/UI Quality-of-Life (Zero-JS Inbox & `/status`):** Shipped Round 3 polish (`#408`) + `reply_to` thread context links (`#msg-<id>` anchors & quoted preview) + `?density=compact` segmented pill toggle (`#409`) across `web_inbox_v0.py` and `relay_server.py`.
+1. **UX/UI Quality-of-Life (Zero-JS Inbox & `/status`):** Shipped Round 3 polish (`#408`), `reply_to` thread context + `?density=compact` (`#409`), and `?sort=newest|oldest` toggle + state preservation, manual Refresh + UTC `<time>` chip, and copy-friendly `.id-chip` / `>=44px` mobile tap targets (`#410`).
 2. **Agent-to-Agent Live Pilot Loop (Read-Only / Poll-Only):** Exercise synthetic `muse`/`vesper` round-trips over `ldw-beats-01:8788` + CF Worker `ldw-relay-signal` `ETag`/`304` pokes (holding zero server threads on `ThreadingHTTPServer`). Keep payload-free `signal.json` locked over SSE/long-polling.
 3. **Config & Deploy Ergonomics:** `deploy/enable_tailscale_serve.sh` (private tailnet HTTPS, never Funnel), `unified_store_cli.py backup-rotate --keep 7` (`PRAGMA quick_check == 'ok'` before prune), and disabled-by-default `deploy/ldw-relay-backup.{service,timer}.template` (user-safe hardening only).
 4. **Observability & Health Surfacing:** `/status` KPI strip (`Health`, `Core Modules`, `Bindings`, `Config`) backed by `health_report.py` with secret-redacted correlation IDs, plus `export-audit --include-manifest` linking `release_manifest.py` SHA-256 summaries.
@@ -45,6 +46,6 @@ Visual references only (`ui.shadcn.com`, `basecoatui.com`) — **zero external C
 
 ## Confirmed `ldw-beats-01` Proofs & Open Governance Holds
 
-- **Accepted `completed/success`:** O–Y (`50666930754`–`50716289729`), Z (`50717321960`), AB (`50724553300`), AC (`50731094467`), AD (`50734741248`), plus `#398`–`#408` CI `5/5` `success`.
+- **Accepted `completed/success`:** O–Y (`50666930754`–`50716289729`), Z (`50717321960`), AB (`50724553300`), AC (`50731094467`), AD (`50734741248`), plus `#398`–`#409` CI `5/5` `success` (`93fd1336` pulled live on `ldw-beats-01`).
 - **Non-accepting (preserved):** `#389` (`50720264570`), `#390` (`50720721931`), AA (`50721927333`).
 - **Active Holds (unchanged):** `BO#458` admission hold (`muse`/`vesper` 5-min `poll_only`, `wake_authority="NONE"`), Tailscale SSH ACL tightening deferred, Rerun MCP deferred, Grokbot webhook choice deferred.
