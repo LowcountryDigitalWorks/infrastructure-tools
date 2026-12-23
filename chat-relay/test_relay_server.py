@@ -547,6 +547,7 @@ class TestRelayServerHtmlComposeAndTailscaleHelper(unittest.TestCase):
 
     def test_authenticated_compose_prg_signal_csrf_and_xss(self) -> None:
         from urllib.parse import urlencode
+        from urllib.parse import urlencode
         from web_inbox_v0 import generate_csrf_token
 
         # Authenticated GET returns compose form + form-action 'self'
@@ -666,6 +667,67 @@ class TestRelayServerHtmlComposeAndTailscaleHelper(unittest.TestCase):
             check=False,
         )
         self.assertEqual(bad_port.returncode, 2)
+
+
+
+    def test_inbox_density_compact_and_reply_context_over_http(self) -> None:
+        from urllib.parse import urlencode
+        from web_inbox_v0 import generate_csrf_token
+
+        csrf = generate_csrf_token(self.csrf_secret, "gm-dot", "pilot-room")
+        p_form = urlencode({"csrf_token": csrf, "body": "Parent HTTP note"}).encode("utf-8")
+        st1, _, _ = self._req_noredir(
+            "POST", "/inbox/rooms/pilot-room/messages", token=self.raw_token_a, body=p_form
+        )
+        self.assertEqual(st1, 303)
+
+        # Retrieve parent message_id from JSON API
+        st_api, _, raw_api = self._req_noredir(
+            "GET", "/api/rooms/pilot-room/messages", token=self.raw_token_a
+        )
+        self.assertEqual(st_api, 200)
+        api_payload = json.loads(raw_api.decode("utf-8"))
+        rows = api_payload.get("rows") or api_payload.get("messages") or api_payload.get("items") or []
+        self.assertTrue(rows, f"unexpected payload keys: {sorted(api_payload.keys())}")
+        parent_id = str(rows[-1]["message_id"])
+
+        c_form = urlencode(
+            {"csrf_token": csrf, "body": "Child HTTP reply", "reply_to": parent_id}
+        ).encode("utf-8")
+        st2, _, _ = self._req_noredir(
+            "POST", "/inbox/rooms/pilot-room/messages", token=self.raw_token_a, body=c_form
+        )
+        self.assertEqual(st2, 303)
+
+        st_get, hdrs, raw = self._req_noredir(
+            "GET",
+            "/inbox?role=gm-dot&room_id=pilot-room&density=compact",
+            token=self.raw_token_a,
+        )
+        self.assertEqual(st_get, 200)
+        html_text = raw.decode("utf-8")
+        self.assertIn("class='density-compact'", html_text)
+        self.assertIn(f"id='msg-{parent_id}'", html_text)
+        self.assertIn("default-src 'none'", hdrs.get("Content-Security-Policy", ""))
+
+    def test_backup_systemd_user_templates_disabled_and_user_safe(self) -> None:
+        deploy_dir = Path(__file__).resolve().parent / "deploy"
+        svc = (deploy_dir / "ldw-relay-backup.service.template").read_text(encoding="utf-8")
+        tmr = (deploy_dir / "ldw-relay-backup.timer.template").read_text(encoding="utf-8")
+        self.assertIn("DISABLED BY DEFAULT", svc)
+        self.assertIn("DISABLED BY DEFAULT", tmr)
+        self.assertIn("NoNewPrivileges=true", svc)
+        self.assertIn("UMask=0077", svc)
+        for forbidden in (
+            "ProtectHostname=",
+            "CapabilityBoundingSet=",
+            "AmbientCapabilities=",
+            "PrivateDevices=",
+            "ProtectSystem=",
+        ):
+            self.assertNotIn(forbidden, svc)
+        self.assertIn("OnCalendar=daily", tmr)
+        self.assertIn("Unit=ldw-relay-backup.service", tmr)
 
 
 if __name__ == "__main__":
