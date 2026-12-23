@@ -431,7 +431,13 @@ class TestRelayServerHTTP(unittest.TestCase):
         self.assertEqual(payload["room_id"], "pilot-room")
         self.assertEqual(payload["seq"], 7)
         self.assertEqual(payload["event_type"], "message_persisted")
+        deadline = time.monotonic() + 5.0
         logs = self.log_buf.getvalue()
+        while (
+            "signal_cf_push" not in logs or not self.signal_file.exists()
+        ) and time.monotonic() < deadline:
+            time.sleep(0.01)
+            logs = self.log_buf.getvalue()
         self.assertIn("signal_cf_push", logs)
         self.assertNotIn("signal_cf_error", logs)
         self.assertNotIn("signal_local_error", logs)
