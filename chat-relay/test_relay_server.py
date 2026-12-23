@@ -710,22 +710,78 @@ class TestRelayServerHtmlComposeAndTailscaleHelper(unittest.TestCase):
         self.assertIn(f"id='msg-{parent_id}'", html_text)
         self.assertIn("default-src 'none'", hdrs.get("Content-Security-Policy", ""))
 
+    def test_inbox_http_sort_refresh_and_post_preserves_state(self) -> None:
+        from urllib.parse import urlencode
+        from web_inbox_v0 import generate_csrf_token
+
+        csrf = generate_csrf_token(self.csrf_secret, "gm-dot", "pilot-room")
+        form_bytes = urlencode(
+            {
+                "csrf_token": csrf,
+                "room_id": "pilot-room",
+                "body": "State preserve msg",
+                "density": "compact",
+                "sort": "newest",
+                "q": "preserve",
+            }
+        ).encode("utf-8")
+        st1, hdrs1, _ = self._req_noredir(
+            "POST",
+            "/inbox/rooms/pilot-room/messages",
+            token=self.raw_token_a,
+            body=form_bytes,
+        )
+        self.assertEqual(st1, 303)
+        self.assertEqual(
+            hdrs1.get("Location"),
+            "/?room_id=pilot-room&q=preserve&density=compact&sort=newest",
+        )
+
+        st_get, hdrs_get, raw = self._req_noredir(
+            "GET",
+            "/inbox?role=gm-dot&room_id=pilot-room&q=preserve&density=compact&sort=newest",
+            token=self.raw_token_a,
+        )
+        self.assertEqual(st_get, 200)
+        html_text = raw.decode("utf-8")
+        self.assertIn("class='density-compact'", html_text)
+        self.assertIn("aria-current='true'>Newest</a>", html_text)
+        self.assertIn("&#8635; Refresh</a>", html_text)
+        self.assertIn("<time datetime=", html_text)
+        self.assertIn("default-src 'none'", hdrs_get.get("Content-Security-Policy", ""))
+        self.assertIn("form-action 'self'", hdrs_get.get("Content-Security-Policy", ""))
+
     def test_backup_systemd_user_templates_disabled_and_user_safe(self) -> None:
         deploy_dir = Path(__file__).resolve().parent / "deploy"
-        svc = (deploy_dir / "ldw-relay-backup.service.template").read_text(encoding="utf-8")
-        tmr = (deploy_dir / "ldw-relay-backup.timer.template").read_text(encoding="utf-8")
-        self.assertIn("DISABLED BY DEFAULT", svc)
-        self.assertIn("DISABLED BY DEFAULT", tmr)
-        self.assertIn("NoNewPrivileges=true", svc)
-        self.assertIn("UMask=0077", svc)
-        for forbidden in (
+        forbidden_directives = (
             "ProtectHostname=",
             "CapabilityBoundingSet=",
             "AmbientCapabilities=",
+            "PrivateUsers=",
             "PrivateDevices=",
+            "ProtectSystem=strict",
             "ProtectSystem=",
-        ):
-            self.assertNotIn(forbidden, svc)
+            "ProtectHome=read-only",
+        )
+        required_service_directives = (
+            "NoNewPrivileges=true",
+            "UMask=0077",
+            "MemoryMax=",
+            "TasksMax=",
+            "LimitNOFILE=",
+        )
+        for name in ("ldw-relay-beats01.service.template", "ldw-relay-backup.service.template"):
+            svc = (deploy_dir / name).read_text(encoding="utf-8")
+            self.assertIn("DISABLED BY DEFAULT", svc, msg=name)
+            for req in required_service_directives:
+                self.assertIn(req, svc, msg=f"{name} missing {req}")
+            for forbidden in forbidden_directives:
+                self.assertNotIn(forbidden, svc, msg=f"{name} contains {forbidden}")
+
+        tmr = (deploy_dir / "ldw-relay-backup.timer.template").read_text(encoding="utf-8")
+        self.assertIn("DISABLED BY DEFAULT", tmr)
+        for forbidden in forbidden_directives:
+            self.assertNotIn(forbidden, tmr, msg=f"timer contains {forbidden}")
         self.assertIn("OnCalendar=daily", tmr)
         self.assertIn("Unit=ldw-relay-backup.service", tmr)
 
