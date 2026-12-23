@@ -34,6 +34,7 @@ def build_health_report(
     store_dir: str | Path | None = None,
     manifest_path: str | Path | None = None,
     manifest_root: str | Path | None = None,
+    backup_dir: str | Path | None = None,
     webhook_dedupe_path: str | Path | None = None,
     dlq: DeadLetterQueue | None = None,
     env: dict[str, str] | None = None,
@@ -43,6 +44,7 @@ def build_health_report(
         store_dir=Path(store_dir) if store_dir else None,
         manifest_path=Path(manifest_path) if manifest_path else None,
         manifest_root=Path(manifest_root) if manifest_root else None,
+        backup_dir=Path(backup_dir) if backup_dir else None,
     )
     correlation_id = doctor.get("correlation_id") or new_correlation_id()
 
@@ -93,6 +95,7 @@ def build_health_report(
             "warnings": doctor["warnings"],
             "store_dir": doctor["store_dir"],
             "manifest": doctor["manifest"],
+            "backup_dir": doctor["backup_dir"],
         },
         "config": cfg_status,
         "webhook_dedupe": dedupe_summary,
@@ -143,6 +146,16 @@ def _format_human(report: dict[str, Any]) -> str:
                 f"symlinks={len(mf.get('symlinks') or [])}"
             )
         rows.append(("Manifest", mf_summary))
+    if doc.get("backup_dir") is not None:
+        bd = doc["backup_dir"]
+        age = bd.get("latest_age_s")
+        age_str = f"{int(age)}s ago" if isinstance(age, (int, float)) else "n/a"
+        rows.append(
+            (
+                "Backup Dir",
+                f"ok={bd.get('ok')} count={bd.get('backup_count', 0)} latest_age={age_str} symlinks={len(bd.get('symlinks') or [])}",
+            )
+        )
     if report["webhook_dedupe"] is not None:
         wd = report["webhook_dedupe"]
         if wd.get("error"):
@@ -184,6 +197,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--store-dir", default=None, help="Optional directory to inspect read-only.")
     parser.add_argument("--manifest", default=None, help="Optional release manifest JSON to verify.")
     parser.add_argument("--manifest-root", default=None, help="Optional root dir for --manifest.")
+    parser.add_argument("--check-backup-dir", default=None, help="Optional backup directory to inspect read-only.")
     parser.add_argument("--webhook-dedupe", default=None, help="Optional webhook dedupe JSON path.")
     parser.add_argument(
         "--format",
@@ -202,6 +216,7 @@ def main(argv: list[str] | None = None) -> int:
         store_dir=args.store_dir,
         manifest_path=args.manifest,
         manifest_root=args.manifest_root,
+        backup_dir=args.check_backup_dir,
         webhook_dedupe_path=args.webhook_dedupe,
     )
     use_json = bool(args.json) or args.format == "json"

@@ -1,6 +1,6 @@
 # LDW Chat Relay — Operator Runbook & Pre-Admission Checklist
 
-**Status:** Internal development baseline (**Releases A–AF + PRs `#398`–`#414`**, zero external deps, `$0` spend, **turnkey scripts ready; NOT auto-started or deployed**).  
+**Status:** Internal development baseline (**Releases A–AF + PRs `#398`–`#415`**, zero external deps, `$0` spend, **turnkey scripts ready; NOT auto-started or deployed**).  
 **Owner action checklist:** See [`OWNER_STEPS.md`](OWNER_STEPS.md) for the two 1-command setup scripts.
 
 Use this runbook when verifying `chat-relay/` locally, on `ldw-beats-01`, or before admitting a Stage 3 pilot surface.
@@ -65,6 +65,7 @@ PYTHONPATH=chat-relay python3 chat-relay/unified_store_cli.py backup --db /path/
 PYTHONPATH=chat-relay python3 chat-relay/unified_store_cli.py verify-restore --backup /path/to/backup.sqlite --format table
 PYTHONPATH=chat-relay python3 chat-relay/unified_store_cli.py --opt-in LDW_UNIFIED_STORE_OPT_IN_V1 --unified-dir /path/to/unified export-audit --dest /path/to/audit.json --bundle-id audit-01 --repo-commit <sha> --include-manifest --format table
 PYTHONPATH=chat-relay python3 chat-relay/relay_doctor.py --check-backup-dir /path/to/backups --format table
+PYTHONPATH=chat-relay python3 chat-relay/health_report.py --check-backup-dir /path/to/backups --format table
 ```
 
 ### Backup & Restore Verification Checklist
@@ -77,7 +78,7 @@ PYTHONPATH=chat-relay python3 chat-relay/relay_doctor.py --check-backup-dir /pat
 
 ## 5. Pre-Admission Checklist (Owner-Gated)
 
-1. **Author-excluded review:** Record independent approving review on release PRs (**Q–AF**, `#379`–`#397` + `#398`–`#414`).
+1. **Author-excluded review:** Record independent approving review on release PRs (**Q–AF**, `#379`–`#397` + `#398`–`#415`).
 2. **Grokbot webhook variant:** Confirm `whsec_` HMAC-SHA256 vs. Cursor-hosted `Authorization: Bearer` (both ready offline in `webhook_verify.py`).
 3. **Cloudflare Worker deploy:** Live on `ldw-relay-signal` (Version `e278224f-0cba-4447-a318-38ab2ae0c3bc`).
 4. **Muse-Vesper (`BO#458` hold):** Keep strictly `poll_only` at **5-min** floor (`300s`).

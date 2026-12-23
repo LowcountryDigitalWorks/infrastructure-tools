@@ -168,6 +168,36 @@ class TestHealthReport(unittest.TestCase):
         self.assertIn(f"{data['doctor']['registry_bindings']} bindings", table)
         self.assertIn(data["wake_authority"], table)
 
+    def test_check_backup_dir_healthy_and_symlink_refused(self) -> None:
+        import os
+
+        bdir = self.root / "backups"
+        bdir.mkdir()
+        (bdir / "unified-20261223.sqlite").write_bytes(b"sqlite-placeholder")
+
+        buf_j = StringIO()
+        buf_t = StringIO()
+        with redirect_stdout(buf_j):
+            rc_j = main(["--check-backup-dir", str(bdir), "--format", "json"])
+        with redirect_stdout(buf_t):
+            rc_t = main(["--check-backup-dir", str(bdir), "--format", "table"])
+        self.assertEqual(rc_j, 0)
+        self.assertEqual(rc_t, 0)
+        data = json.loads(buf_j.getvalue())
+        self.assertTrue(data["doctor"]["backup_dir"]["ok"])
+        self.assertEqual(data["doctor"]["backup_dir"]["backup_count"], 1)
+        table = buf_t.getvalue()
+        self.assertIn("Backup Dir", table)
+        self.assertIn("count=1", table)
+
+        if os.name == "posix":
+            blink = self.root / "backups-link"
+            blink.symlink_to(bdir)
+            bad = build_health_report(backup_dir=blink, env={})
+            self.assertFalse(bad["ok"])
+            self.assertFalse(bad["doctor"]["backup_dir"]["ok"])
+            self.assertIn("symlinks=1", _format_human(bad))
+
 
 if __name__ == "__main__":
     unittest.main()
