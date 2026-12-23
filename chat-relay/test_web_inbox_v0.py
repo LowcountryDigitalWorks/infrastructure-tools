@@ -931,3 +931,70 @@ class TestWebInboxSearchPaginationSummary(unittest.TestCase):
         )
         self.assertIn("Visible messages: 1", html_sel)
         self.assertIn("Last activity: <time datetime='2025-12-22T12:40:00Z'>2025-12-22 12:40:00Z</time>", html_sel)
+
+    def test_quick_jump_to_reply_anchor_and_scroll_margin(self) -> None:
+        import web_inbox_v0
+
+        rooms = [{"room_id": "ops-1", "title": "Ops", "room_kind": "room", "unread_count": 0}]
+        rows = [{"message_id": "m1", "sender": "muse", "preview": "hello", "created_at": 1766400000}]
+
+        # Read-only view: no Jump to reply link and no compose form anchor
+        html_ro = web_inbox_v0.render_inbox_html(
+            role="gm-dot",
+            rooms=rooms,
+            selected_room="ops-1",
+            room_rows=rows,
+            can_compose=False,
+        )
+        self.assertNotIn("href='#compose'", html_ro)
+        self.assertNotIn("id='compose'", html_ro)
+
+        # Authenticated compose view: Jump to reply link, id='compose', scroll-margin-top:96px
+        html_rw = web_inbox_v0.render_inbox_html(
+            role="gm-dot",
+            rooms=rooms,
+            selected_room="ops-1",
+            room_rows=rows,
+            can_compose=True,
+            csrf_token="tok_abc123",
+        )
+        self.assertIn("href='#compose'", html_rw)
+        self.assertIn("Jump to reply", html_rw)
+        self.assertIn("id='compose' class='compose-form'", html_rw)
+        self.assertIn("scroll-margin-top:96px", html_rw)
+        self.assertIn(".jump-link", html_rw)
+        self.assertIn("min-height:44px", html_rw)
+
+    def test_paginated_top_anchor_link(self) -> None:
+        import web_inbox_v0
+
+        rooms = [{"room_id": "ops-1", "title": "Ops", "room_kind": "room", "unread_count": 0}]
+        rows = [
+            {"message_id": f"m{i}", "sender": "muse", "preview": f"msg {i}", "created_at": 1766400000 + i}
+            for i in range(5)
+        ]
+
+        # Non-paginated: no Top anchor link inside pagination
+        html_single = web_inbox_v0.render_inbox_html(
+            role="gm-dot",
+            rooms=rooms,
+            selected_room="ops-1",
+            room_rows=rows,
+            limit=20,
+            offset=0,
+        )
+        self.assertNotIn("top-link", html_single)
+
+        # Paginated: Top anchor link points to #room-heading with scroll-margin-top:96px
+        html_paged = web_inbox_v0.render_inbox_html(
+            role="gm-dot",
+            rooms=rooms,
+            selected_room="ops-1",
+            room_rows=rows,
+            limit=2,
+            offset=0,
+        )
+        self.assertIn("<nav class='pagination'", html_paged)
+        self.assertIn("class='filter-pill jump-link top-link' href='#room-heading'", html_paged)
+        self.assertIn("&#8593; Top", html_paged)
+        self.assertIn("#room-heading,tr[id^='msg-']{scroll-margin-top:96px}", html_paged)
