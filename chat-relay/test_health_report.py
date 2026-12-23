@@ -198,6 +198,41 @@ class TestHealthReport(unittest.TestCase):
             self.assertFalse(bad["doctor"]["backup_dir"]["ok"])
             self.assertIn("symlinks=1", _format_human(bad))
 
+    def test_check_backup_dir_missing_empty_and_internal_symlink_edges(self) -> None:
+        import os
+
+        missing = self.root / "does-not-exist"
+        rep_missing = build_health_report(backup_dir=missing, env={})
+        self.assertFalse(rep_missing["ok"])
+        self.assertFalse(rep_missing["doctor"]["backup_dir"]["ok"])
+        self.assertEqual(rep_missing["doctor"]["backup_dir"]["error"], "MISSING")
+        tbl_missing = _format_human(rep_missing)
+        self.assertIn("latest_age=n/a", tbl_missing)
+        self.assertIn("error=MISSING", tbl_missing)
+
+        empty_dir = self.root / "empty-backups"
+        empty_dir.mkdir()
+        rep_empty = build_health_report(backup_dir=empty_dir, env={})
+        self.assertTrue(rep_empty["ok"])
+        self.assertFalse(rep_empty["strict_ok"])
+        self.assertEqual(rep_empty["doctor"]["backup_dir"]["backup_count"], 0)
+        self.assertIn("latest_age=n/a", _format_human(rep_empty))
+
+        buf_s = StringIO()
+        with redirect_stdout(buf_s):
+            rc_strict = main(["--check-backup-dir", str(empty_dir), "--strict", "--format", "json"])
+        self.assertEqual(rc_strict, 1)
+        self.assertFalse(json.loads(buf_s.getvalue())["strict_ok"])
+
+        if os.name == "posix":
+            sym_inside = self.root / "sym-inside-backups"
+            sym_inside.mkdir()
+            (sym_inside / "link.sqlite").symlink_to(self.root / "missing-target.sqlite")
+            rep_sym = build_health_report(backup_dir=sym_inside, env={})
+            self.assertFalse(rep_sym["ok"])
+            self.assertEqual(rep_sym["doctor"]["backup_dir"]["error"], "SYMLINK_IN_BACKUP_DIR")
+            self.assertIn("error=SYMLINK_IN_BACKUP_DIR", _format_human(rep_sym))
+
 
 if __name__ == "__main__":
     unittest.main()

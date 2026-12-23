@@ -173,6 +173,58 @@ class TestUxA11yAudit(unittest.TestCase):
         self.assertIn("&lt;img src=x ", rendered)
         self.assertIsNone(_INLINE_HANDLER_RE.search(rendered))
 
+    def test_navigation_density_role_switcher_and_status_xss_escaping(self) -> None:
+        rooms = _sample_rooms()
+        rows = _sample_rows()
+        csrf = "123:" + "c" * 64
+        with_roles = web_inbox_v0.render_inbox_html(
+            role="gm-dot",
+            rooms=rooms,
+            selected_room="pilot-room",
+            room_rows=rows,
+            can_compose=True,
+            csrf_token=csrf,
+            available_roles=["gm-dot", "muse"],
+            density="compact",
+            sort="oldest",
+            limit=1,
+        )
+        without_roles = web_inbox_v0.render_inbox_html(
+            role="gm-dot",
+            rooms=rooms,
+            selected_room="pilot-room",
+            room_rows=rows,
+            can_compose=False,
+        )
+        self.assertIn("class='role-switcher'", with_roles)
+        self.assertNotIn("class='role-switcher'", without_roles)
+        self.assertIn("href='#compose'", with_roles)
+        self.assertIn("href='#room-heading'", with_roles)
+        self.assertIn("class='id-chip'", with_roles)
+        self.assertIn("<time ", with_roles)
+        self.assertIn("aria-current=", with_roles)
+        self.assertIn("class='density-compact'", with_roles)
+
+        xss_probe = "<script>alert(1)</script>"
+        degraded = _sample_health_report(ok=False)
+        degraded["doctor"]["warnings"] = [xss_probe]  # type: ignore[index]
+        status_doc = web_inbox_v0.render_status_html(
+            degraded, role="gm-dot", server_version="0.1"
+        )
+        self.assertNotIn(xss_probe, status_doc)
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", status_doc)
+
+        q_doc = web_inbox_v0.render_inbox_html(
+            role="gm-dot",
+            rooms=rooms,
+            selected_room="pilot-room",
+            room_rows=rows,
+            search_query="<svg onload=alert(1)>",
+        )
+        self.assertNotIn("<svg onload=alert(1)>", q_doc)
+        self.assertIn("&lt;svg onload=alert(1)&gt;", q_doc)
+        self.assertIsNone(_INLINE_HANDLER_RE.search(q_doc))
+
 
 if __name__ == "__main__":
     unittest.main()
