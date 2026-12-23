@@ -68,98 +68,145 @@ CSRF_BUCKET_SECONDS = 3600
 _BASE_CSS = (
     ":root{color-scheme:light dark;--bg:#fafafa;--card:#ffffff;--fg:#09090b;--muted:#52525b;"
     "--line:#e4e4e7;--row-hover:#f4f4f5;--badge:#f4f4f5;--accent:#eef2ff;--accent-fg:#3730a3;"
-    "--focus:#4f46e5;--ok:#ecfdf5;--ok-fg:#065f46;--warn:#fffbeb;--warn-fg:#92400e;"
-    "--err:#fef2f2;--err-fg:#991b1b;--btn-bg:#4f46e5;--btn-fg:#ffffff}"
+    "--focus:#4f46e5;--ring-soft:rgba(79,70,229,0.22);--ok:#ecfdf5;--ok-fg:#065f46;"
+    "--ok-dot:#059669;--warn:#fffbeb;--warn-fg:#92400e;--warn-dot:#d97706;"
+    "--err:#fef2f2;--err-fg:#991b1b;--err-dot:#dc2626;--btn-bg:#4f46e5;--btn-fg:#ffffff;"
+    "--radius-sm:6px;--radius-md:8px;--radius-pill:999px}"
     "@media (prefers-color-scheme:dark){:root{--bg:#09090b;--card:#18181b;--fg:#fafafa;"
     "--muted:#a1a1aa;--line:#27272a;--row-hover:#202024;--badge:#27272a;--accent:#1e1b4b;"
-    "--accent-fg:#c7d2fe;--focus:#818cf8;--ok:#064e3b;--ok-fg:#a7f3d0;--warn:#451a03;"
-    "--warn-fg:#fde68a;--err:#450a0a;--err-fg:#fecaca;--btn-bg:#818cf8;--btn-fg:#09090b}}"
+    "--accent-fg:#c7d2fe;--focus:#818cf8;--ring-soft:rgba(129,140,248,0.28);--ok:#064e3b;"
+    "--ok-fg:#a7f3d0;--ok-dot:#34d399;--warn:#451a03;--warn-fg:#fde68a;--warn-dot:#fbbf24;"
+    "--err:#450a0a;--err-fg:#fecaca;--err-dot:#f87171;--btn-bg:#818cf8;--btn-fg:#09090b}}"
     "*{box-sizing:border-box}"
     "body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;max-width:980px;"
-    "margin:0 auto;padding:20px 16px 40px;background:var(--bg);color:var(--fg);line-height:1.45}"
-    ".skip-link{position:absolute;top:-4rem;left:16px;padding:8px 12px;border-radius:6px;"
-    "background:var(--card);color:var(--fg);border:2px solid var(--focus);z-index:10;"
+    "margin:0 auto;padding:16px 16px 40px;background:var(--bg);color:var(--fg);line-height:1.45}"
+    ".skip-link{position:absolute;top:-4rem;left:16px;padding:8px 12px;border-radius:var(--radius-sm);"
+    "background:var(--card);color:var(--fg);border:2px solid var(--focus);z-index:20;"
     "text-decoration:none;font-weight:600}"
     ".skip-link:focus{top:12px}"
     "a{color:var(--accent-fg);text-underline-offset:2px}"
     ".action-link{display:inline-flex;align-items:center;min-height:24px;padding:0 2px}"
     "code{overflow-wrap:anywhere}"
-    ":focus-visible{outline:2px solid var(--focus);outline-offset:2px;border-radius:4px}"
-    "header{margin-bottom:16px;padding-bottom:12px;border-bottom:1px solid var(--line)}"
-    "h1{font-size:20px;letter-spacing:-0.01em;margin:0 0 8px}"
+    ":focus-visible{outline:2px solid var(--focus);outline-offset:2px;border-radius:4px;"
+    "box-shadow:0 0 0 3px var(--ring-soft)}"
+    "header{position:sticky;top:0;z-index:10;background:var(--bg);"
+    "margin:0 -16px 16px;padding:12px 16px;border-bottom:1px solid var(--line)}"
+    "h1{font-size:20px;letter-spacing:-0.015em;margin:0 0 8px}"
     "h2{font-size:15px;letter-spacing:-0.01em;margin:18px 0 8px}"
-    "nav{display:flex;flex-wrap:wrap;gap:6px;margin:10px 0 0}"
+    "nav{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0 0}"
     "nav a{display:inline-flex;align-items:center;min-height:32px;padding:4px 11px;"
-    "border-radius:6px;border:1px solid var(--line);background:var(--card);"
+    "border-radius:var(--radius-sm);border:1px solid var(--line);background:var(--card);"
     "text-decoration:none;font-size:13px;font-weight:500;color:var(--fg)}"
-    "nav a:hover{background:var(--row-hover)}"
+    "nav a:hover{background:var(--row-hover);border-color:var(--muted)}"
     "nav a[aria-current='page']{background:var(--accent);color:var(--accent-fg);"
     "border-color:var(--focus);font-weight:600}"
     ".meta{color:var(--muted);font-size:12.5px;margin:0 0 10px}"
     ".pill-row{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 10px}"
-    ".badge{display:inline-flex;align-items:center;padding:2px 8px;border-radius:999px;"
-    "background:var(--badge);font-variant-numeric:tabular-nums;font-size:12px;"
-    "color:var(--fg);border:1px solid var(--line)}"
+    ".filter-bar{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:0 0 10px}"
+    ".filter-label{font-size:12px;font-weight:600;color:var(--muted);margin-right:2px}"
+    ".filter-pill{display:inline-flex;align-items:center;min-height:28px;padding:2px 10px;"
+    "border-radius:var(--radius-pill);border:1px solid var(--line);background:var(--card);"
+    "color:var(--fg);font-size:12px;font-weight:500;text-decoration:none;overflow-wrap:anywhere}"
+    ".filter-pill:hover{background:var(--row-hover);border-color:var(--muted)}"
+    ".filter-pill[aria-current='true']{background:var(--accent);color:var(--accent-fg);"
+    "border-color:var(--focus);font-weight:600}"
+    ".badge{display:inline-flex;align-items:center;gap:5px;padding:2px 8px;"
+    "border-radius:var(--radius-pill);background:var(--badge);font-variant-numeric:tabular-nums;"
+    "font-size:12px;color:var(--fg);border:1px solid var(--line)}"
     ".badge-unread{background:var(--accent);color:var(--accent-fg);border-color:var(--focus);font-weight:600}"
     ".badge-ok{background:var(--ok);color:var(--ok-fg);border-color:var(--ok-fg);font-weight:600}"
     ".badge-warn{background:var(--warn);color:var(--warn-fg);border-color:var(--warn-fg);font-weight:600}"
     ".badge-err{background:var(--err);color:var(--err-fg);border-color:var(--err-fg);font-weight:600}"
+    ".status-dot{width:7px;height:7px;border-radius:50%;flex-shrink:0;background:var(--muted)}"
+    ".status-dot-ok{background:var(--ok-dot)}"
+    ".status-dot-warn{background:var(--warn-dot)}"
+    ".status-dot-err{background:var(--err-dot)}"
+    ".status-dot-accent{background:var(--focus)}"
+    ".role-badge{display:inline-flex;align-items:center;gap:4px;padding:1px 7px;"
+    "border-radius:var(--radius-pill);background:var(--badge);border:1px solid var(--line);"
+    "font-size:11.5px;font-weight:500;color:var(--fg);overflow-wrap:anywhere}"
+    ".role-badge-self{background:var(--accent);color:var(--accent-fg);border-color:var(--focus);font-weight:600}"
     ".rooms{list-style:none;padding:0;margin:0;display:flex;flex-direction:column;gap:6px}"
-    ".room{background:var(--card);border:1px solid var(--line);border-radius:8px;"
+    ".room{background:var(--card);border:1px solid var(--line);border-radius:var(--radius-md);"
     "padding:8px 12px;display:flex;justify-content:space-between;align-items:center;"
     "gap:10px;flex-wrap:wrap}"
-    ".room:hover{background:var(--row-hover)}"
+    ".room:hover{background:var(--row-hover);border-color:var(--muted)}"
     ".room.active{background:var(--accent);border-color:var(--focus)}"
     ".room-main{min-width:0;display:flex;flex-direction:column;gap:2px}"
     ".room-meta{display:flex;flex-wrap:wrap;align-items:center;gap:6px}"
     ".room-link{text-decoration:none;color:var(--fg);display:inline-flex;align-items:center;"
     "min-height:24px;font-weight:600;font-size:14px;overflow-wrap:anywhere}"
-    ".room-empty{border-style:dashed;color:var(--muted);padding:14px 12px;font-size:13px}"
+    ".room-empty{border-style:dashed;color:var(--muted);padding:14px 12px;font-size:13px;"
+    "flex-direction:column;align-items:flex-start;gap:4px}"
     ".id-chip{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11.5px;"
     "background:var(--badge);padding:1px 5px;border-radius:4px;border:1px solid var(--line);"
     "user-select:all;overflow-wrap:anywhere}"
     ".muted{color:var(--muted);font-size:12.5px}"
-    ".card{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:12px 14px;overflow-wrap:anywhere}"
+    ".card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius-md);"
+    "padding:12px 14px;overflow-wrap:anywhere}"
     ".card ul{margin:6px 0;padding-left:20px}.card li{overflow-wrap:anywhere}"
-    ".diag{margin:10px 0 12px;background:var(--card);border:1px solid var(--line);border-radius:8px}"
+    ".kpi-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));"
+    "gap:8px;margin:0 0 12px}"
+    ".kpi-card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius-md);"
+    "padding:10px 12px;display:flex;flex-direction:column;gap:4px;min-width:0}"
+    ".kpi-label{font-size:11.5px;font-weight:600;color:var(--muted);text-transform:uppercase;"
+    "letter-spacing:0.04em}"
+    ".kpi-value{font-size:15px;font-weight:600;color:var(--fg);font-variant-numeric:tabular-nums;"
+    "display:inline-flex;align-items:center;gap:6px;overflow-wrap:anywhere}"
+    ".diag{margin:10px 0 12px;background:var(--card);border:1px solid var(--line);border-radius:var(--radius-md)}"
     ".diag summary{cursor:pointer;padding:8px 12px;font-size:12.5px;font-weight:600;color:var(--muted);"
     "list-style-position:inside}"
     ".diag summary:hover{color:var(--fg);background:var(--row-hover);border-radius:7px}"
     ".diag[open] summary:hover{border-radius:7px 7px 0 0}"
     ".diag-body{padding:10px 12px;border-top:1px solid var(--line);font-size:12.5px;color:var(--muted);overflow-wrap:anywhere}"
-    ".table-wrap{overflow-x:auto;background:var(--card);border:1px solid var(--line);border-radius:8px}"
+    ".table-wrap{overflow-x:auto;background:var(--card);border:1px solid var(--line);border-radius:var(--radius-md)}"
     "table{border-collapse:collapse;width:100%;font-size:12.5px}"
-    "th,td{border-bottom:1px solid var(--line);padding:6px 10px;text-align:left;vertical-align:top;"
+    "th,td{border-bottom:1px solid var(--line);padding:7px 10px;text-align:left;vertical-align:top;"
     "overflow-wrap:anywhere;font-variant-numeric:tabular-nums}"
     "th{font-weight:600;font-size:12px;color:var(--muted);background:var(--badge)}"
     "tbody tr:hover{background:var(--row-hover)}"
     "tr:last-child td{border-bottom:none}"
+    ".unread-divider td{padding:4px 10px;background:var(--accent);color:var(--accent-fg);"
+    "font-size:11.5px;font-weight:600;text-align:center;border-top:1px solid var(--focus);"
+    "border-bottom:1px solid var(--focus)}"
     ".empty-cell{padding:16px 12px;text-align:center;color:var(--muted)}"
     ".compose-form{display:flex;flex-direction:column;gap:8px;margin-top:12px;"
-    "padding:12px 14px;background:var(--card);border:1px solid var(--line);border-radius:8px}"
+    "padding:12px 14px;background:var(--card);border:1px solid var(--line);border-radius:var(--radius-md)}"
     ".compose-field{display:flex;flex-direction:column;gap:4px}"
     ".compose-label{font-size:12.5px;font-weight:600;color:var(--fg)}"
     ".compose-input,.compose-textarea{width:100%;min-height:44px;padding:10px 12px;"
     "font-family:inherit;font-size:14px;color:var(--fg);background:var(--bg);"
-    "border:1px solid var(--line);border-radius:6px;overflow-wrap:anywhere}"
+    "border:1px solid var(--line);border-radius:var(--radius-sm);overflow-wrap:anywhere}"
     ".compose-textarea{min-height:88px;resize:vertical}"
+    ".compose-actions{position:sticky;bottom:0;padding-top:6px;background:var(--card)}"
     ".compose-submit{display:inline-flex;align-items:center;justify-content:center;"
     "align-self:flex-start;min-height:44px;padding:8px 18px;border:1px solid var(--focus);"
-    "border-radius:6px;background:var(--btn-bg);color:var(--btn-fg);"
+    "border-radius:var(--radius-sm);background:var(--btn-bg);color:var(--btn-fg);"
     "font-family:inherit;font-size:14px;font-weight:600;cursor:pointer}"
     ".compose-submit:hover{opacity:0.92}"
-    ".form-error{margin:0;padding:8px 10px;border-radius:6px;background:var(--err);"
+    ".form-error{margin:0;padding:8px 10px;border-radius:var(--radius-sm);background:var(--err);"
     "color:var(--err-fg);border:1px solid var(--err-fg);font-size:13px;overflow-wrap:anywhere}"
-    "@media (max-width:520px){.compose-submit{width:100%}}"
     "footer{margin-top:24px;padding-top:10px;border-top:1px solid var(--line);"
     "font-size:12px;color:var(--muted)}"
     ".sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap}"
-    "@media (max-width:520px){body{padding:12px 10px 28px}h1{font-size:18px}"
-    "nav a{min-height:44px;padding:6px 12px}.room{flex-direction:column;align-items:flex-start}"
+    "@media (prefers-reduced-motion:no-preference){"
+    "nav a,.room,.filter-pill,.compose-submit,.diag summary,.compose-input,.compose-textarea{"
+    "transition:background-color 140ms ease,border-color 140ms ease,color 140ms ease,"
+    "opacity 140ms ease,box-shadow 140ms ease}}"
+    "@media (prefers-reduced-motion:reduce){"
+    "*,*::before,*::after{animation-duration:0.01ms!important;transition-duration:0.01ms!important;"
+    "scroll-behavior:auto!important}}"
+    "@media (max-width:520px){body{padding:10px 10px 28px}"
+    "header{margin:0 -10px 12px;padding:10px}h1{font-size:18px}"
+    "nav a{min-height:44px;padding:6px 12px}"
+    ".filter-pill{min-height:44px;padding:6px 12px}"
+    ".room{flex-direction:column;align-items:flex-start}"
+    ".compose-submit{width:100%}"
     "th,td{padding:6px 8px;font-size:12px}}"
     "@media print{body{max-width:none;padding:0;background:#fff;color:#000}"
-    ".skip-link,nav,.quick-links{display:none!important}"
-    ".diag{border-color:#999}.card,.room,.table-wrap{break-inside:avoid;border-color:#999}}"
+    "header{position:static;margin:0 0 12px;padding:0 0 8px}"
+    ".skip-link,nav,.quick-links,.filter-bar,.compose-actions{display:none!important}"
+    ".diag{border-color:#999}.card,.kpi-card,.room,.table-wrap{break-inside:avoid;border-color:#999}}"
 )
 
 
@@ -307,6 +354,18 @@ def _page_shell(
     )
 
 
+def _status_dot_class(state: str) -> str:
+    """Map a status/presence string to a decorative status dot CSS modifier."""
+    norm = state.strip().upper()
+    if norm in ("ONLINE", "OK", "READY", "READY_READ_ONLY", "DELIVERED", "ACTIVE"):
+        return "status-dot status-dot-ok"
+    if norm in ("DEGRADED", "STALE", "WARN", "WARNING", "PENDING", "UNKNOWN"):
+        return "status-dot status-dot-warn"
+    if norm in ("OFFLINE", "ERROR", "ERR", "FAIL", "FAILED"):
+        return "status-dot status-dot-err"
+    return "status-dot"
+
+
 def render_inbox_html(
     *,
     role: str,
@@ -342,6 +401,7 @@ def render_inbox_html(
         is_active = selected_room == rid
         selected_cls = " class='room active'" if is_active else " class='room'"
         unread_cls = "badge badge-unread" if unread > 0 else "badge"
+        unread_dot = "status-dot status-dot-accent" if unread > 0 else "status-dot status-dot-ok"
         unread_text = f"Unread: {unread}" if unread > 0 else "All caught up (0)"
         current_attr = " aria-current='page'" if is_active else ""
         href = f"/?role={quote(role, safe='')}&amp;room_id={quote(rid, safe='')}"
@@ -349,13 +409,20 @@ def render_inbox_html(
             f"<li{selected_cls}><div class='room-main'>"
             f"<a class='room-link' href='{href}'{current_attr}>{html.escape(title, quote=True)}</a>"
             f"<span class='room-meta muted'><code class='id-chip'>{html.escape(rid, quote=True)}</code>"
-            f"<span>{html.escape(kind, quote=True)}</span></span></div>"
-            f"<span class='{unread_cls}' aria-label='{unread} unread messages'>{unread_text}</span></li>"
+            f"<span class='role-badge'>{html.escape(kind, quote=True)}</span></span></div>"
+            f"<span class='{unread_cls}' aria-label='{unread} unread messages'>"
+            f"<span class='{unread_dot}' aria-hidden='true'></span>{unread_text}</span></li>"
         )
     rooms_html = (
         "\n".join(room_items)
         if room_items
-        else "<li class='room room-empty' role='status'>No rooms available yet for this role. Rooms appear once initialized.</li>"
+        else (
+            "<li class='room room-empty' role='status'>"
+            "<strong>No rooms available yet for this role.</strong>"
+            "<span>Rooms appear once initialized. Check <a class='action-link' "
+            f"href='/status?role={quote(role, safe='')}'>Health Status</a> to verify preflight readiness.</span>"
+            "</li>"
+        )
     )
 
     rows_html = ""
@@ -364,42 +431,80 @@ def render_inbox_html(
         esc_sel = html.escape(selected_room, quote=True)
         all_rows = list(room_rows or [])
         filtered_rows = filter_room_rows(all_rows, norm_query)
+        base_room_href = f"/?role={quote(role, safe='')}&amp;room_id={quote(selected_room, safe='')}"
+        distinct_senders: list[str] = []
+        for _r in all_rows:
+            _s = str(_r.get("sender", "")).strip()
+            if _s and _s not in distinct_senders:
+                distinct_senders.append(_s)
+            if len(distinct_senders) >= 4:
+                break
+        pills_html = ""
+        if distinct_senders:
+            all_current = " aria-current='true'" if norm_query is None else ""
+            pill_parts = [f"<a class='filter-pill' href='{base_room_href}'{all_current}>All ({len(all_rows)})</a>"]
+            for _s in distinct_senders:
+                esc_s = html.escape(_s, quote=True)
+                s_href = f"{base_room_href}&amp;q={quote(_s, safe='')}"
+                s_current = " aria-current='true'" if (norm_query is not None and norm_query.casefold() == _s.casefold()) else ""
+                pill_parts.append(f"<a class='filter-pill' href='{s_href}'{s_current}>{esc_s}</a>")
+            pills_html = (
+                "<div class='filter-bar' role='group' aria-label='Quick sender filters'>"
+                "<span class='filter-label'>Filter:</span>"
+                + "".join(pill_parts)
+                + "</div>"
+            )
         filter_html = ""
         if norm_query is not None:
             esc_q = html.escape(norm_query, quote=True)
-            clear_href = f"/?role={quote(role, safe='')}&amp;room_id={quote(selected_room, safe='')}"
             filter_html = (
                 "<p class='meta' role='status'>"
                 f"Filter <code class='id-chip'>{esc_q}</code>: "
                 f"showing {len(filtered_rows)} of {len(all_rows)} messages &middot; "
-                f"<a class='action-link' href='{clear_href}'>Clear filter</a></p>"
+                f"<a class='action-link' href='{base_room_href}'>Clear filter</a></p>"
             )
         else:
             filter_html = (
                 "<p class='meta'>Filter messages with "
                 "<code>?q=&lt;term&gt;</code> in the URL (zero-JS, case-insensitive).</p>"
             )
+        filter_html = pills_html + filter_html
         row_items: list[str] = []
+        unread_divider_shown = False
         for row in filtered_rows:
-            sender = html.escape(str(row.get("sender", "UNKNOWN")), quote=True)
+            is_row_unread = bool(row.get("unread") or row.get("is_unread") or row.get("read") is False)
+            if is_row_unread and not unread_divider_shown:
+                unread_divider_shown = True
+                row_items.append(
+                    "<tr class='unread-divider'><td colspan='5'>New unread messages</td></tr>"
+                )
+            raw_sender = str(row.get("sender", "UNKNOWN"))
+            sender = html.escape(raw_sender, quote=True)
+            is_self = raw_sender == role
+            sender_cls = "role-badge role-badge-self" if is_self else "role-badge"
+            self_cue = " (you)" if is_self else ""
             mid = html.escape(str(row.get("message_id", "")), quote=True)
             preview = html.escape(str(row.get("preview", row.get("body_preview", ""))), quote=True)
-            status = html.escape(str(row.get("delivery_status", STATUS_NOTICE)), quote=True)
-            raw_ts = row.get("created_at") or row.get("timestamp") or row.get("created_ms")
-            ts_label = html.escape(format_utc_timestamp(raw_ts), quote=True)
+            raw_status = str(row.get("delivery_status", STATUS_NOTICE))
+            status = html.escape(raw_status, quote=True)
             row_items.append(
                 f"<tr><td><code class='id-chip'>{mid}</code></td>"
-                f"<td>{sender}</td>"
+                f"<td><span class='{sender_cls}'>{sender}{self_cue}</span></td>"
                 f"<td>{preview}</td>"
-                f"<td class='muted'>{ts_label}</td>"
+                f"<td class='muted'>{html.escape(format_utc_timestamp(row.get('created_at') or row.get('timestamp') or row.get('created_ms')), quote=True)}</td>"
                 f"<td><span class='badge'>{status}</span></td></tr>"
             )
+        empty_hint = (
+            "No messages in this room yet. Use the reply form below to post the first message."
+            if can_compose and csrf_token
+            else "No messages in this room yet. Poll-only view updates on refresh."
+        )
         body_rows = (
             "\n".join(row_items)
             or (
                 "<tr><td colspan='5' class='empty-cell' role='status'>No messages matched that filter. Try clearing <code>?q=</code>.</td></tr>"
                 if norm_query is not None
-                else "<tr><td colspan='5' class='empty-cell' role='status'>No messages in this room yet.</td></tr>"
+                else f"<tr><td colspan='5' class='empty-cell' role='status'>{empty_hint}</td></tr>"
             )
         )
         reply_form_html = ""
@@ -428,7 +533,7 @@ def render_inbox_html(
                 f"<textarea id='msg-body-{esc_sel}' name='body' class='compose-textarea' rows='3' "
                 f"required maxlength='8192' placeholder='Write a reply...'>{esc_fbody}</textarea>"
                 f"</div>"
-                f"<button type='submit' class='compose-submit'>Send message</button>"
+                f"<div class='compose-actions'><button type='submit' class='compose-submit'>Send message</button></div>"
                 f"</form>"
             )
         rows_html = (
@@ -489,7 +594,7 @@ def render_inbox_html(
             f"<textarea id='new-msg-body' name='body' class='compose-textarea' rows='3' "
             f"required maxlength='8192' placeholder='Write a message...'>{esc_nbody}</textarea>"
             "</div>"
-            "<button type='submit' class='compose-submit'>Post message</button>"
+            "<div class='compose-actions'><button type='submit' class='compose-submit'>Post message</button></div>"
             "</form></div></details>"
         )
 
@@ -497,9 +602,9 @@ def render_inbox_html(
     body = (
         "<div class='pill-row' role='status' aria-label='Inbox summary'>"
         f"<span class='badge'>Role: {esc_role}</span>"
-        f"<span class='badge'>Presence: {esc_presence}</span>"
+        f"<span class='badge'><span class='{_status_dot_class(esc_presence)}' aria-hidden='true'></span>Presence: {esc_presence}</span>"
         f"<span class='badge'>Rooms: {len(rooms)}</span>"
-        f"<span class='{unread_pill_cls}'>Total unread: {total_unread}</span>"
+        f"<span class='{unread_pill_cls}'><span class='{'status-dot status-dot-accent' if total_unread > 0 else 'status-dot status-dot-ok'}' aria-hidden='true'></span>Total unread: {total_unread}</span>"
         "<span class='badge'>Mode: poll-only</span>"
         "</div>"
         "<details class='diag'>"
@@ -566,11 +671,22 @@ def render_status_html(report: dict[str, Any], *, role: str | None = None) -> st
         f"<tr><th scope='row'>{html.escape(k, quote=True)}</th><td>{v}</td></tr>"
         for k, v in rows
     )
+    dot_cls = "status-dot status-dot-ok" if ok else "status-dot status-dot-warn"
+    cfg_dot = "status-dot status-dot-ok" if cfg.get("ok") else "status-dot status-dot-err"
+    loaded_mods = int(doc.get("loaded_modules", 0))
+    total_mods = int(doc.get("total_modules", 0))
+    bindings = int(doc.get("registry_bindings", 0))
     body = (
         "<div class='pill-row' role='status'>"
-        f"<span class='{badge_cls}'>{status_label}</span>"
+        f"<span class='{badge_cls}'><span class='{dot_cls}' aria-hidden='true'></span>{status_label}</span>"
         "<span class='badge'>wake_authority: NONE</span>"
         "<span class='badge'>Read-only snapshot</span>"
+        "</div>"
+        "<div class='kpi-grid' role='region' aria-label='Health summary metrics'>"
+        f"<div class='kpi-card'><span class='kpi-label'>Health</span><span class='kpi-value'><span class='{dot_cls}' aria-hidden='true'></span>{status_label}</span></div>"
+        f"<div class='kpi-card'><span class='kpi-label'>Core modules</span><span class='kpi-value'>{loaded_mods}/{total_mods}</span></div>"
+        f"<div class='kpi-card'><span class='kpi-label'>Bindings</span><span class='kpi-value'>{bindings}</span></div>"
+        f"<div class='kpi-card'><span class='kpi-label'>Config</span><span class='kpi-value'><span class='{cfg_dot}' aria-hidden='true'></span>{cfg_note}</span></div>"
         "</div>"
         "<details class='diag' open>"
         "<summary id='diag-heading'>Preflight Summary</summary>"
