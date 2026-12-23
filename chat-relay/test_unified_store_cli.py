@@ -354,6 +354,48 @@ class TestUnifiedStoreCliReleaseAF(unittest.TestCase):
             self.assertEqual(rc_ver, 0)
             self.assertIn("Audit Verified", buf_ver.getvalue())
             self.assertIn("[OK]", buf_ver.getvalue())
+            raw_bundle = json.loads(bundle_path.read_text(encoding="ascii"))
+            self.assertNotIn("release_manifest", raw_bundle["payload"]["metadata"])
+
+            # With --include-manifest embeds SHA-256 summary and stays verifiable
+            mroot = base / "pkg"
+            mroot.mkdir()
+            (mroot / "alpha.py").write_text("x = 1\n", encoding="utf-8")
+            bundle_m = base / "audit-manifest.json"
+            buf_m = io.StringIO()
+            with redirect_stdout(buf_m):
+                rc_m = unified_store_cli.main([
+                    "--opt-in", UNIFIED_STORE_OPT_IN,
+                    "--synthetic-dev-key",
+                    "--unified-dir", str(udir),
+                    "export-audit",
+                    "--dest", str(bundle_m),
+                    "--bundle-id", "bundle-v3-manifest",
+                    "--repo-commit", "7403e56fcef60512e2dd3460eda3d57ef952edf0",
+                    "--include-manifest",
+                    "--manifest-root", str(mroot),
+                ])
+            self.assertEqual(rc_m, 0)
+            out_m = json.loads(buf_m.getvalue())
+            self.assertEqual(len(out_m["audit"]["manifest_sha256"]), 64)
+            self.assertEqual(out_m["audit"]["manifest_file_count"], 1)
+            loaded_m = json.loads(bundle_m.read_text(encoding="ascii"))
+            self.assertEqual(
+                loaded_m["payload"]["metadata"]["release_manifest"]["manifest_sha256"],
+                out_m["audit"]["manifest_sha256"],
+            )
+            buf_vm = io.StringIO()
+            with redirect_stdout(buf_vm):
+                rc_vm = unified_store_cli.main([
+                    "--format", "table",
+                    "--opt-in", UNIFIED_STORE_OPT_IN,
+                    "--synthetic-dev-key",
+                    "--unified-dir", str(udir),
+                    "verify-audit",
+                    "--bundle", str(bundle_m),
+                ])
+            self.assertEqual(rc_vm, 0)
+            self.assertIn("[OK]", buf_vm.getvalue())
 
 
 class TestUnifiedStoreCliPass5Hardening(unittest.TestCase):

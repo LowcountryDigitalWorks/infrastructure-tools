@@ -174,3 +174,26 @@ class TestAuditBundleFileReleaseP(unittest.TestCase):
             )
             with self.assertRaises(DurableRefused):
                 verify_audit_bundle_file(bpath)
+
+    def test_release_manifest_metadata_tamper_rejected(self):
+        dlq = DeadLetterQueue(master_secret=b"synthetic-audit-manifest-01")
+        snap = dlq.snapshot()
+        mac = dlq.seal_snapshot(snap)
+        bundle = export_audit_bundle(
+            bundle_id="audit-manifest-01",
+            repo_commit="7403e56fcef60512e2dd3460eda3d57ef952edf0",
+            sections=[AuditSection(name="dead_letter", snapshot=snap, mac=mac, verifier=dlq.verify_snapshot)],
+            extra_metadata={
+                "release_manifest": {
+                    "schema": "ldw-relay-release-manifest-v1",
+                    "file_count": 2,
+                    "total_bytes": 42,
+                    "manifest_sha256": "a" * 64,
+                }
+            },
+        )
+        verify_audit_bundle(bundle)
+        tampered = copy.deepcopy(bundle)
+        tampered["payload"]["metadata"]["release_manifest"]["manifest_sha256"] = "b" * 64
+        with self.assertRaises(DurableRefused):
+            verify_audit_bundle(tampered)

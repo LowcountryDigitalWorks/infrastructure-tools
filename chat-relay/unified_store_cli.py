@@ -35,6 +35,7 @@ from audit_export import AuditSection, export_audit_bundle_file, verify_audit_bu
 from relay import RelayError
 from relay_common import verify_snapshot
 from relay_observability import new_correlation_id
+from release_manifest import generate_manifest
 from snapshot_witness import FileBackedSnapshotWitness
 from unified_store import (
     _UNIFIED_SNAPSHOT_DOMAIN,
@@ -112,6 +113,8 @@ def _format_table(payload: dict[str, Any]) -> str:
             rows.append(("Audit Verified", str(bool(au["verified"]))))
         if "bytes" in au:
             rows.append(("Bytes", str(au["bytes"])))
+        if "manifest_sha256" in au:
+            rows.append(("Manifest SHA256", str(au["manifest_sha256"])[:16] + "..."))
     width = max(len(k) for k, _ in rows)
     lines = ["LDW Relay Unified Store CLI", *[f"  {k:<{width}} : {v}" for k, v in rows]]
     if not ok:
@@ -318,14 +321,30 @@ def _cmd_export_audit(args: argparse.Namespace) -> int:
         mac=mac,
         verifier=lambda m, s: verify_snapshot(mac_key, _UNIFIED_SNAPSHOT_DOMAIN, m, s),
     )
+    extra_meta: dict[str, Any] | None = None
+    manifest_summary: dict[str, Any] | None = None
+    if getattr(args, "include_manifest", False):
+        manifest_root = Path(args.manifest_root) if args.manifest_root else Path(__file__).resolve().parent
+        manifest = generate_manifest(manifest_root)
+        manifest_summary = {
+            "schema": manifest["schema"],
+            "file_count": manifest["file_count"],
+            "total_bytes": manifest["total_bytes"],
+            "manifest_sha256": manifest["manifest_sha256"],
+        }
+        extra_meta = {"release_manifest": manifest_summary}
     result = export_audit_bundle_file(
         Path(args.dest),
         bundle_id=args.bundle_id,
         repo_commit=args.repo_commit,
         sections=[section],
         witness=witness,
+        extra_metadata=extra_meta,
         forbidden_secrets=(secret.decode("utf-8", errors="ignore"),),
     )
+    if manifest_summary is not None:
+        result["manifest_sha256"] = manifest_summary["manifest_sha256"]
+        result["manifest_file_count"] = manifest_summary["file_count"]
     _emit(
         {"ok": True, "command": "export-audit", "audit": result},
         use_json=_use_json(args),
@@ -406,6 +425,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_exp.add_argument("--dest", required=True)
     p_exp.add_argument("--bundle-id", required=True)
     p_exp.add_argument("--repo-commit", required=True)
+    p_exp.add_argument(
+        "--include-manifest",
+        action="store_true",
+        help="Embed SHA-256 release manifest summary in bundle metadata.",
+    )
+    p_exp.add_argument(
+        "--manifest-root",
+        default=None,
+        help="Directory to hash when --include-manifest is set (default: chat-relay/).",
+    )
     p_exp.set_defaults(func=_cmd_export_audit)
 
     p_vaud = sub.add_parser("verify-audit", help="Verify a saved audit bundle JSON file")
