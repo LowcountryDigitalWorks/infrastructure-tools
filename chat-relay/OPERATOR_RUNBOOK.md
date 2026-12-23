@@ -63,7 +63,10 @@ Only applicable if opting into `UnifiedRelayStore` (`LDW_UNIFIED_STORE_OPT_IN_V1
 PYTHONPATH=chat-relay python3 chat-relay/unified_store_cli.py compact --db /path/to/unified.sqlite --format table
 PYTHONPATH=chat-relay python3 chat-relay/unified_store_cli.py backup --db /path/to/unified.sqlite --dest /path/to/backup.sqlite --format table
 PYTHONPATH=chat-relay python3 chat-relay/unified_store_cli.py verify-restore --backup /path/to/backup.sqlite --format table
+PYTHONPATH=chat-relay python3 chat-relay/unified_store_cli.py --opt-in LDW_UNIFIED_STORE_OPT_IN_V1 --unified-dir /path/to/unified export-audit --dest /path/to/audit.json --bundle-id audit-01 --repo-commit <sha> --include-manifest --format table
 ```
+
+Disabled-by-default `systemd --user` templates for scheduled backup rotation (never auto-enabled; user-safe hardening only, zero secrets in unit files): `chat-relay/deploy/ldw-relay-backup.service.template` and `chat-relay/deploy/ldw-relay-backup.timer.template`.
 
 ## 5. Pre-Admission Checklist (Owner-Gated)
 

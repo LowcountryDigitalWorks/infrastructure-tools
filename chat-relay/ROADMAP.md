@@ -19,7 +19,8 @@ Detailed release logs live in GitBook (`TJYWvAvxCyquoBTc5kVY`) and `#207`; this 
 | `#405` | Pass 5 UX Steward polish (`web_inbox_v0.py` zinc/indigo, `<details>` diagnostics, unread/empty labels, 320/390px reflow) + CLI hardening | `d74f1914` | `success` (5/5) |
 | `#406` | Pass 6 UX Steward Round 2 (Chromium 320/390/1280px light/dark audit, `/status` overflow fix, 24/44px tap targets, role-link escaping, `event_signal.py` hardening) | `6744c35f` | `success` (5/5) |
 | `#407` | Zero-JS HTML compose/reply UX (room-scoped HMAC-SHA256 CSRF, PRG `303`, `form-action 'self'` on compose only) + `deploy/enable_tailscale_serve.sh` | `1273e8a6` | `success` (5/5) |
-| `#408` | Roadmap v3 + UX Steward Round 3 (sender filter pills, status dots + text labels, role badges, unread divider, `/status` KPI strip, sticky nav/compose ergonomics, CSS-only `prefers-reduced-motion` micro-transitions) | current PR | pending CI |
+| `#408` | Roadmap v3 + UX Steward Round 3 (sender filter pills, status dots + text labels, role badges, unread divider, `/status` KPI strip, sticky nav/compose ergonomics, CSS-only `prefers-reduced-motion` micro-transitions) | `7403e56f` | `success` (5/5) |
+| `#409` | Zero-JS `reply_to` thread context links (`#msg-<id>` + quoted preview), `?density=compact` segmented pill toggle, `export-audit --include-manifest`, disabled-by-default `systemd --user` backup timer templates | current PR | pending CI |
 
 ## Design Inspiration & UX Steward Alignment
 
@@ -27,23 +28,23 @@ Visual references only (`ui.shadcn.com`, `basecoatui.com`) — **zero external C
 
 | Pattern | Source Inspiration | Zero-JS CSS/HTML Now (v3) | Future Opt-In (Post-Admission) |
 |---|---|---|---|
-| Design tokens & surfaces | shadcn/ui, Basecoat | Neutral zinc/slate + single indigo (`#4f46e5` / `#818cf8`), `--ring-soft`, radii scale | User-selectable density toggle (compact vs comfortable) |
+| Design tokens & surfaces | shadcn/ui, Basecoat | Neutral zinc/slate + single indigo (`#4f46e5` / `#818cf8`), `--ring-soft`, radii scale, `?density=compact` pill toggle | Saved user prefs if opt-in JS ever approved |
 | Micro-transitions | Framer Motion principles | Subtle `140ms ease` CSS transitions wrapped in `@media (prefers-reduced-motion: no-preference)` + `reduce` reset | Smooth thread expand/collapse if opt-in JS ever approved |
 | Keyboard-free filtering | Linear, Raycast, Front | Zero-JS sender quick-filter pills (`?q=<sender>`, `aria-current`) + active filter banner | Multi-facet URL filter builder (`sender`, `since`, `unread`) |
 | Status & trust honesty | UXreviewer, Hatchworks, Merge Rocks | Decorative status dots **paired with explicit text labels**, `UTC` timestamps, copy-friendly `.id-chip` (`user-select: all`) | Live ETag freshness indicator using trusted observation timestamps |
-| Thread scanning & role clarity | Slack, Ando Agent Inbox | `.role-badge` (+ self `(you)` cue), conditional unread divider bar when rows mark unread, empty-state onboarding hints | Thread grouping / reply-chain indentation via `reply_to` graph |
+| Thread scanning & role clarity | Slack, Ando Agent Inbox | `.role-badge` (+ self `(you)` cue), `reply_to` jump links (`#msg-<id>`) + quoted preview, unread divider, empty-state hints | Nested thread graph collapse if opt-in JS approved |
 | Mobile ergonomics | WCAG 2.2 / Smart Interface Patterns | Sticky lightweight nav, `>=44px` mobile controls/pills, `0px` horizontal overflow at `320px`/`390px`/`768px`/`1280px` | Optional PWA manifest (only if approved outside strict CSP) |
 
 ## Roadmap v3 Pillars (`$0`, Zero External Deps)
 
-1. **UX/UI Quality-of-Life (Zero-JS Inbox & `/status`):** Ship Round 3 polish across both `web_inbox_v0.py` and `relay_server.py` (shared renderers). Next incremental step: `reply_to` thread context link inside room rows and compact density toggle via `?density=compact`.
+1. **UX/UI Quality-of-Life (Zero-JS Inbox & `/status`):** Shipped Round 3 polish (`#408`) + `reply_to` thread context links (`#msg-<id>` anchors & quoted preview) + `?density=compact` segmented pill toggle (`#409`) across `web_inbox_v0.py` and `relay_server.py`.
 2. **Agent-to-Agent Live Pilot Loop (Read-Only / Poll-Only):** Exercise synthetic `muse`/`vesper` round-trips over `ldw-beats-01:8788` + CF Worker `ldw-relay-signal` `ETag`/`304` pokes (holding zero server threads on `ThreadingHTTPServer`). Keep payload-free `signal.json` locked over SSE/long-polling.
-3. **Config & Deploy Ergonomics:** `deploy/enable_tailscale_serve.sh` (private tailnet HTTPS, never Funnel), `unified_store_cli.py backup-rotate --keep 7` (`PRAGMA quick_check == 'ok'` before prune) + optional disabled-by-default `systemd --user` backup/audit timer template.
-4. **Observability & Health Surfacing:** `/status` KPI strip (`Health`, `Core Modules`, `Bindings`, `Config`) backed by `health_report.py` with secret-redacted correlation IDs. Next step: optional `--include-manifest` linking `release_manifest.py` digests in `export-audit`.
+3. **Config & Deploy Ergonomics:** `deploy/enable_tailscale_serve.sh` (private tailnet HTTPS, never Funnel), `unified_store_cli.py backup-rotate --keep 7` (`PRAGMA quick_check == 'ok'` before prune), and disabled-by-default `deploy/ldw-relay-backup.{service,timer}.template` (user-safe hardening only).
+4. **Observability & Health Surfacing:** `/status` KPI strip (`Health`, `Core Modules`, `Bindings`, `Config`) backed by `health_report.py` with secret-redacted correlation IDs, plus `export-audit --include-manifest` linking `release_manifest.py` SHA-256 summaries.
 5. **Post-Admission Future Phases (`BO#458` gated):** Offline Grokbot webhook replay harness against `webhook_pipeline.py` once webhook variant (`whsec_` HMAC vs Cursor Bearer) is confirmed; author-excluded reviews for Releases Q–AF and `#398`–`#408`.
 
 ## Confirmed `ldw-beats-01` Proofs & Open Governance Holds
 
-- **Accepted `completed/success`:** O–Y (`50666930754`–`50716289729`), Z (`50717321960`), AB (`50724553300`), AC (`50731094467`), AD (`50734741248`), plus `#398`–`#407` CI `5/5` `success`.
+- **Accepted `completed/success`:** O–Y (`50666930754`–`50716289729`), Z (`50717321960`), AB (`50724553300`), AC (`50731094467`), AD (`50734741248`), plus `#398`–`#408` CI `5/5` `success`.
 - **Non-accepting (preserved):** `#389` (`50720264570`), `#390` (`50720721931`), AA (`50721927333`).
 - **Active Holds (unchanged):** `BO#458` admission hold (`muse`/`vesper` 5-min `poll_only`, `wake_authority="NONE"`), Tailscale SSH ACL tightening deferred, Rerun MCP deferred, Grokbot webhook choice deferred.
