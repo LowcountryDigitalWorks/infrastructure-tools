@@ -630,5 +630,72 @@ class TestWebInboxUxStewardRound3(unittest.TestCase):
         self.assertIn("kpi-label'>Bindings</span>", status_html)
         self.assertIn("status-dot status-dot-ok", status_html)
 
+
+class TestWebInboxRoadmapV3(unittest.TestCase):
+    def test_reply_to_and_in_reply_to_anchors_and_escaping(self) -> None:
+        html_out = render_inbox_html(
+            role="gemini",
+            rooms=[{"room_id": "r1", "title": "R1", "unread_count": 0, "room_kind": "room"}],
+            selected_room="r1",
+            room_rows=[
+                {
+                    "message_id": "m-parent",
+                    "sender": "vesper",
+                    "preview": "Parent <b>hello</b> world message text",
+                    "created_at": 1700000000,
+                },
+                {
+                    "message_id": "m-child-1",
+                    "sender": "gemini",
+                    "reply_to": "m-parent",
+                    "preview": "Direct reply",
+                    "created_at": 1700000010,
+                },
+                {
+                    "message_id": "m-child-2",
+                    "sender": "muse",
+                    "in_reply_to": "m-missing<script>",
+                    "preview": "Orphan reply",
+                    "created_at": 1700000020,
+                },
+            ],
+        )
+        self.assertIn("id='msg-m-parent'", html_out)
+        self.assertIn("id='msg-m-child-1'", html_out)
+        self.assertIn("href='#msg-m-parent'", html_out)
+        self.assertIn("vesper: Parent &lt;b&gt;hello&lt;/b&gt; world message text", html_out)
+        self.assertIn("Reply to m-missing&lt;script&gt;", html_out)
+        self.assertNotIn("<script>", html_out)
+
+    def test_density_compact_toggle_preserves_role_room_and_query(self) -> None:
+        rooms = [{"room_id": "r1", "title": "R1", "unread_count": 0, "room_kind": "room"}]
+        rows = [
+            {"message_id": "m1", "sender": "vesper", "preview": "hello", "created_at": 1700000000},
+        ]
+        comf = render_inbox_html(
+            role="gemini",
+            rooms=rooms,
+            selected_room="r1",
+            room_rows=rows,
+            search_query="vesper",
+            density="comfortable",
+        )
+        self.assertNotIn("class='density-compact'", comf)
+        self.assertIn("role=gemini&amp;room_id=r1&amp;q=vesper&amp;density=compact", comf)
+        self.assertIn("class='density-pill' href='/?role=gemini&amp;room_id=r1&amp;q=vesper' aria-current='true'>Comfortable</a>", comf)
+
+        comp = render_inbox_html(
+            role="gemini",
+            rooms=rooms,
+            selected_room="r1",
+            room_rows=rows,
+            search_query="vesper",
+            density="compact",
+        )
+        self.assertIn("<body class='density-compact'>", comp)
+        self.assertIn("density=compact' aria-current='true'>Compact</a>", comp)
+        self.assertIn("href='/?role=gemini&amp;room_id=r1&amp;density=compact'", comp)
+
+
 if __name__ == "__main__":
     unittest.main()
