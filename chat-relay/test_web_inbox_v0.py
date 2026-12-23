@@ -1100,3 +1100,79 @@ class TestWebInboxSearchPaginationSummary(unittest.TestCase):
         self.assertIn(".refresh-link", html_out)
         self.assertIn(".search-status .clear-link", html_out)
         self.assertIn("mark.search-hit{background:#eee!important", html_out)
+
+    def test_roadmap_v4_zero_js_ux_and_a11y_polish(self) -> None:
+        import web_inbox_v0
+
+        rooms = [
+            {"room_id": "pilot-room", "title": "Pilot Room", "unread_count": 2, "message_count": 5, "room_kind": "group"},
+            {"room_id": "ops-room", "title": "Ops Room", "unread_count": 0, "message_count": 3, "room_kind": "group"},
+        ]
+        # Empty room first-run guidance + unread/total summary + role switcher + prefers-contrast: more
+        empty_html = web_inbox_v0.render_inbox_html(
+            role="gm-dot",
+            rooms=rooms,
+            selected_room="pilot-room",
+            room_rows=[],
+            can_compose=True,
+            csrf_token="123:" + "a" * 64,
+            available_roles=["gm-dot", "muse", "vesper"],
+        )
+        self.assertIn("class='empty-state'", empty_html)
+        self.assertIn("No messages in this room yet", empty_html)
+        self.assertIn("Jump to reply form", empty_html)
+        self.assertIn("Unread: 2", empty_html)
+        self.assertIn("2 new", empty_html)
+        self.assertIn("class='role-switcher'", empty_html)
+        self.assertIn("aria-label='Switch role'", empty_html)
+        self.assertIn("role=muse", empty_html)
+        self.assertIn("prefers-contrast:more", empty_html)
+        self.assertIn("role='region' aria-label='Messages in room pilot-room' tabindex='0'", empty_html)
+        self.assertIn("<caption class='sr-only'>Messages in room pilot-room</caption>", empty_html)
+
+        # Authenticated session without available_roles does NOT render role switcher
+        no_switcher = web_inbox_v0.render_inbox_html(
+            role="gm-dot",
+            rooms=rooms,
+            selected_room="pilot-room",
+            room_rows=[
+                {"message_id": "m-1", "sender": "muse", "preview": "hello root", "created_at": 1766400000},
+                {"message_id": "m-2", "sender": "gm-dot", "preview": "nested reply", "reply_to": "m-1", "created_at": 1766400010},
+            ],
+        )
+        self.assertNotIn("<nav class='role-switcher'", no_switcher)
+        self.assertIn("class='msg-cell-reply'", no_switcher)
+
+        # Filtered empty state offers clear ?q= link
+        filt_empty = web_inbox_v0.render_inbox_html(
+            role="gm-dot",
+            rooms=rooms,
+            selected_room="pilot-room",
+            room_rows=[{"message_id": "m-1", "sender": "muse", "preview": "hello", "created_at": 1766400000}],
+            search_query="nonexistent-term",
+        )
+        self.assertIn("No messages matched that filter", filt_empty)
+        self.assertIn("clear <code>?q=</code>", filt_empty)
+
+        # Status table-wrap is keyboard-scrollable region
+        status_html = web_inbox_v0.render_status_html(
+            {
+                "ok": True,
+                "status": "READY_READ_ONLY",
+                "correlation_id": "cid-v4",
+                "generated_at": 1766400000,
+                "doctor": {"loaded_modules": 29, "total_modules": 29, "registry_bindings": 8, "poll_only_ok": True, "wake_none_ok": True, "warnings": []},
+                "config": {"ok": True},
+            }
+        )
+        self.assertIn("role='region' aria-label='Operator health checks' tabindex='0'", status_html)
+        self.assertIn("<caption class='sr-only'>LDW Relay operator health checks</caption>", status_html)
+        self.assertIn("prefers-contrast:more", status_html)
+
+    def test_highlight_escaped_text_uses_cached_pattern_safely(self) -> None:
+        import web_inbox_v0
+
+        out = web_inbox_v0.highlight_escaped_text("Check <tag> &amp; Relay", "tag")
+        self.assertIn("<mark class='search-hit'>tag</mark>", out)
+        self.assertNotIn("<tag>", out)
+        self.assertIn("&lt;<mark class='search-hit'>tag</mark>&gt;", out)
