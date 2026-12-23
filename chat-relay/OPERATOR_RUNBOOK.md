@@ -1,6 +1,6 @@
 # LDW Chat Relay — Operator Runbook & Pre-Admission Checklist
 
-**Status:** Internal development baseline (**Releases A–AE**, zero external deps, `$0` spend, **turnkey scripts ready; NOT auto-started or deployed**).  
+**Status:** Internal development baseline (**Releases A–AF + PRs `#398`–`#414`**, zero external deps, `$0` spend, **turnkey scripts ready; NOT auto-started or deployed**).  
 **Owner action checklist:** See [`OWNER_STEPS.md`](OWNER_STEPS.md) for the two 1-command setup scripts.
 
 Use this runbook when verifying `chat-relay/` locally, on `ldw-beats-01`, or before admitting a Stage 3 pilot surface.
@@ -14,12 +14,12 @@ Run from repo root without setting real credentials or enabling any listener:
 env -u PYTHONPATH python3 -W error::ResourceWarning -m unittest discover -s chat-relay -p 'test_*.py' -q
 
 # 2. Syntax-check turnkey deploy scripts
-bash -n chat-relay/deploy/cf-signal-worker/setup_cf_worker.sh chat-relay/deploy/setup_relay_server.sh chat-relay/deploy/enable_tailscale_serve.sh
+bash -n chat-relay/deploy/cf-signal-worker/setup_cf_worker.sh chat-relay/deploy/setup_relay_server.sh chat-relay/deploy/enable_tailscale_serve.sh chat-relay/deploy/wire_cf_signal.sh
 
 # 3. Read-only runtime, config, module (29/29), and SQLite quick_check diagnostics
 PYTHONPATH=chat-relay python3 chat-relay/relay_doctor.py --format table --strict
 
-# 4. Synthetic end-to-end pilot & hardening smoke (9/9 surfaces + Stage 4/5 + Hardening)
+# 4. Synthetic end-to-end pilot & hardening smoke (8/8 surfaces + Stage 4/5 + Hardening)
 PYTHONPATH=chat-relay python3 chat-relay/pilot_check.py --surface all --format table
 
 # 5. Inspect effective validated LDW_RELAY_* config (secret-free table or JSON)
@@ -27,7 +27,7 @@ PYTHONPATH=chat-relay python3 chat-relay/relay_cli.py config-show --format table
 
 # 6. Single redacted health snapshot & isolated hot-path latency benchmark
 PYTHONPATH=chat-relay python3 chat-relay/health_report.py --format table
-PYTHONPATH=chat-relay python3 chat-relay/bench_hot_paths.py --iterations 25 --format table
+PYTHONPATH=chat-relay python3 chat-relay/bench_hot_paths.py --iterations 50 --format table
 ```
 
 All non-server operator CLIs support uniform `--format json|table` (with backward-compatible defaults and `--json` aliases), `NO_COLOR`-safe `[OK]`/`[WARN]`/`[ERR]` tags, and explicit exit codes (`0` OK, `1` degraded/failed, `2` usage/config error).
@@ -64,15 +64,22 @@ PYTHONPATH=chat-relay python3 chat-relay/unified_store_cli.py compact --db /path
 PYTHONPATH=chat-relay python3 chat-relay/unified_store_cli.py backup --db /path/to/unified.sqlite --dest /path/to/backup.sqlite --format table
 PYTHONPATH=chat-relay python3 chat-relay/unified_store_cli.py verify-restore --backup /path/to/backup.sqlite --format table
 PYTHONPATH=chat-relay python3 chat-relay/unified_store_cli.py --opt-in LDW_UNIFIED_STORE_OPT_IN_V1 --unified-dir /path/to/unified export-audit --dest /path/to/audit.json --bundle-id audit-01 --repo-commit <sha> --include-manifest --format table
+PYTHONPATH=chat-relay python3 chat-relay/relay_doctor.py --check-backup-dir /path/to/backups --format table
 ```
 
-Disabled-by-default `systemd --user` templates for scheduled backup rotation (never auto-enabled; user-safe hardening only, zero secrets in unit files): `chat-relay/deploy/ldw-relay-backup.service.template` and `chat-relay/deploy/ldw-relay-backup.timer.template`.
+### Backup & Restore Verification Checklist
+
+- **Use SQLite's Online Backup API or `VACUUM INTO` (never `cp`/`rsync` on a live DB):** File-level copies race active writers and can miss uncommitted WAL state or produce torn pages.
+- **Stage to a temp file and verify before rotating:** Confirm `PRAGMA integrity_check` / `quick_check == ok` *and* at least one logical check (row count, snapshot MAC, or `verify-audit`) before promoting or pruning older copies.
+- **Restore into an isolated directory:** Never overwrite the live store in place during a drill; run `verify-restore` in a clean temp path and verify both structural integrity and expected committed rows.
+- **Retain multiple dated snapshots:** Keep a rolling window (e.g., `backup-rotate --keep 7`) and verify directory health/age read-only with `relay_doctor.py --check-backup-dir <dir>`.
+- **Scheduled templates stay disabled by default:** `chat-relay/deploy/ldw-relay-backup.service.template` and `chat-relay/deploy/ldw-relay-backup.timer.template` use user-safe hardening only (`NoNewPrivileges=true`, `UMask=0077`, zero secrets in unit files) and are never auto-enabled.
 
 ## 5. Pre-Admission Checklist (Owner-Gated)
 
-1. **Author-excluded review:** Record independent approving review on release PRs (**Q–AE**, `#379`–`#394` + Release AE).
+1. **Author-excluded review:** Record independent approving review on release PRs (**Q–AF**, `#379`–`#397` + `#398`–`#414`).
 2. **Grokbot webhook variant:** Confirm `whsec_` HMAC-SHA256 vs. Cursor-hosted `Authorization: Bearer` (both ready offline in `webhook_verify.py`).
-3. **Cloudflare Worker deploy:** Run `setup_cf_worker.sh` from your terminal (NOT deployed from cloud sandbox).
+3. **Cloudflare Worker deploy:** Live on `ldw-relay-signal` (Version `e278224f-0cba-4447-a318-38ab2ae0c3bc`).
 4. **Muse-Vesper (`BO#458` hold):** Keep strictly `poll_only` at **5-min** floor (`300s`).
 5. **Loopback default:** `relay_server.py` defaults strictly to `127.0.0.1:8788`; never auto-started by tests or CI.
 
