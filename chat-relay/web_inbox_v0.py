@@ -49,6 +49,10 @@ from stage2_messenger import OPT_IN as STAGE2_OPT_IN, Stage2Messenger
 
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 MAX_SEARCH_QUERY_LEN = 128
+DEFAULT_PAGE_LIMIT = 20
+MIN_PAGE_LIMIT = 1
+MAX_PAGE_LIMIT = 100
+MAX_PAGE_OFFSET = 1_000_000
 _CSP = (
     "default-src 'none'; "
     "style-src 'unsafe-inline'; "
@@ -183,6 +187,13 @@ _BASE_CSS = (
     ".density-pill:hover,.sort-pill:hover{background:var(--row-hover)}"
     ".density-pill[aria-current='true'],.sort-pill[aria-current='true']{background:var(--accent);color:var(--accent-fg);font-weight:600}"
     ".refresh-link{gap:4px}"
+    ".search-status{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:0 0 10px}"
+    ".search-chip{display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;padding:3px 10px;border-radius:var(--radius-pill);background:var(--accent);color:var(--accent-fg);border:1px solid var(--focus);font-size:12px;font-weight:500;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}"
+    ".pagination{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;margin:10px 0 0;padding-top:8px}"
+    ".pagination-links{display:inline-flex;flex-wrap:wrap;align-items:center;gap:6px}"
+    ".page-link{gap:4px}"
+    ".page-link.disabled{opacity:0.5;cursor:not-allowed;background:var(--badge);color:var(--muted)}"
+    ".room-summary-strip{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 10px}"
     ".density-compact th,.density-compact td{padding:3px 8px;font-size:12px;line-height:1.3}"
     ".density-compact .room{padding:5px 10px}"
     ".density-compact .reply-context{margin-bottom:2px;font-size:11px}"
@@ -220,7 +231,7 @@ _BASE_CSS = (
     "@media (max-width:520px){body{padding:10px 10px 28px}"
     "header{margin:0 -10px 12px;padding:10px}h1{font-size:18px}"
     "nav a{min-height:44px;padding:6px 12px}"
-    ".filter-pill,.refresh-link{min-height:44px;padding:6px 12px}"
+    ".filter-pill,.refresh-link,.page-link,.clear-link{min-height:44px;padding:6px 12px}"
     ".control-group{margin-left:0;width:100%}"
     ".density-pill,.sort-pill{min-height:44px;padding:6px 12px}"
     ".action-link,.room-link,.reply-link{min-height:44px;padding:4px 8px}"
@@ -230,7 +241,7 @@ _BASE_CSS = (
     "th,td{padding:6px 8px;font-size:12px}}"
     "@media print{body{max-width:none;padding:0;background:#fff;color:#000}"
     "header{position:static;margin:0 0 12px;padding:0 0 8px}"
-    ".skip-link,nav,.quick-links,.filter-bar,.compose-actions{display:none!important}"
+    ".skip-link,nav,.quick-links,.filter-bar,.pagination,.compose-actions{display:none!important}"
     ".diag{border-color:#999}.card,.kpi-card,.room,.table-wrap{break-inside:avoid;border-color:#999}}"
 )
 
@@ -345,6 +356,84 @@ def _msg_anchor_id(raw_id: str) -> str:
     return f"msg-{cleaned}" if cleaned else ""
 
 
+def _parse_safe_int(raw: Any) -> int | None:
+    if isinstance(raw, bool) or raw is None:
+        return None
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, str):
+        cleaned = raw.strip()
+        if re.fullmatch(r"-?[0-9]+", cleaned):
+            try:
+                return int(cleaned)
+            except ValueError:
+                return None
+    return None
+
+
+def normalize_limit(raw: Any) -> int:
+    """Normalize optional `?limit=` query parameter to `[1, 100]` (default `20`)."""
+    val = _parse_safe_int(raw)
+    if val is None:
+        return DEFAULT_PAGE_LIMIT
+    if val < MIN_PAGE_LIMIT:
+        return MIN_PAGE_LIMIT
+    if val > MAX_PAGE_LIMIT:
+        return MAX_PAGE_LIMIT
+    return val
+
+
+def normalize_offset(raw: Any, *, page: Any = None, limit: int = DEFAULT_PAGE_LIMIT) -> int:
+    """Normalize optional `?offset=` (or 1-indexed `?page=`) to a safe non-negative int."""
+    val = _parse_safe_int(raw)
+    if val is not None:
+        if val < 0:
+            return 0
+        return min(val, MAX_PAGE_OFFSET)
+    page_num = _parse_safe_int(page)
+    if page_num is not None and page_num >= 1:
+        norm_lim = normalize_limit(limit)
+        return min((page_num - 1) * norm_lim, MAX_PAGE_OFFSET)
+    return 0
+
+
+def _extract_last_activity_ts(items: list[dict[str, Any]]) -> Any:
+    """Return the latest valid finite epoch timestamp (or ISO string) across dicts."""
+    keys = (
+        "last_activity",
+        "last_message_at",
+        "updated_at",
+        "last_created_at",
+        "last_ts",
+        "created_at",
+        "timestamp",
+        "created_ms",
+    )
+    best_num: float | None = None
+    best_raw: Any = None
+    best_str: str | None = None
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        for k in keys:
+            val = item.get(k)
+            if val is None or val == "" or isinstance(val, bool):
+                continue
+            if isinstance(val, (int, float)):
+                ts = float(val)
+                if not math.isfinite(ts):
+                    continue
+                cmp_ts = ts / 1000.0 if ts > 1e12 else ts
+                if best_num is None or cmp_ts > best_num:
+                    best_num = cmp_ts
+                    best_raw = val
+            elif isinstance(val, str):
+                cleaned = val.strip()
+                if cleaned and (best_str is None or cleaned > best_str):
+                    best_str = cleaned
+    return best_raw if best_raw is not None else best_str
+
+
 def _build_inbox_href(
     role: str,
     *,
@@ -352,6 +441,8 @@ def _build_inbox_href(
     q: str | None = None,
     density: str = "comfortable",
     sort: str = "oldest",
+    limit: int = DEFAULT_PAGE_LIMIT,
+    offset: int = 0,
 ) -> str:
     parts = [f"role={quote(role, safe='')}"]
     if room_id is not None:
@@ -362,6 +453,12 @@ def _build_inbox_href(
         parts.append("density=compact")
     if normalize_sort(sort) == "newest":
         parts.append("sort=newest")
+    norm_lim = normalize_limit(limit)
+    if norm_lim != DEFAULT_PAGE_LIMIT:
+        parts.append(f"limit={norm_lim}")
+    norm_off = normalize_offset(offset, limit=norm_lim)
+    if norm_off > 0:
+        parts.append(f"offset={norm_off}")
     return "/?" + "&amp;".join(parts)
 
 
@@ -462,6 +559,9 @@ def render_inbox_html(
     search_query: str | None = None,
     density: str | None = None,
     sort: str | None = None,
+    limit: int | str | None = None,
+    offset: int | str | None = None,
+    page: int | str | None = None,
     rendered_at: float | None = None,
     can_compose: bool = False,
     csrf_token: str | None = None,
@@ -482,6 +582,8 @@ def render_inbox_html(
     total_unread = sum(int(r.get("unread_count", 0)) for r in rooms)
     norm_density = normalize_density(density)
     norm_sort = normalize_sort(sort)
+    norm_limit = normalize_limit(limit)
+    norm_offset = normalize_offset(offset, page=page, limit=norm_limit)
     render_ts = time.time() if rendered_at is None else rendered_at
     rendered_utc = html.escape(format_utc_timestamp(render_ts), quote=True)
     rendered_iso = html.escape(_format_iso_utc(render_ts), quote=True)
@@ -498,7 +600,7 @@ def render_inbox_html(
         unread_dot = "status-dot status-dot-accent" if unread > 0 else "status-dot status-dot-ok"
         unread_text = f"Unread: {unread}" if unread > 0 else "All caught up (0)"
         current_attr = " aria-current='page'" if is_active else ""
-        href = _build_inbox_href(role, room_id=rid, density=norm_density, sort=norm_sort)
+        href = _build_inbox_href(role, room_id=rid, density=norm_density, sort=norm_sort, limit=norm_limit)
         room_items.append(
             f"<li{selected_cls}><div class='room-main'>"
             f"<a class='room-link' href='{href}'{current_attr}>{html.escape(title, quote=True)}</a>"
@@ -520,6 +622,11 @@ def render_inbox_html(
     )
 
     rows_html = ""
+    visible_messages_count = (
+        sum(int(r.get('message_count', 0)) for r in rooms if isinstance(r.get('message_count'), int) and not isinstance(r.get('message_count'), bool))
+        if rooms else 0
+    )
+    last_activity_raw = _extract_last_activity_ts(rooms)
     norm_query = normalize_search_query(search_query)
     if selected_room is not None:
         esc_sel = html.escape(selected_room, quote=True)
@@ -527,11 +634,29 @@ def render_inbox_html(
         filtered_rows = filter_room_rows(all_rows, norm_query)
         if norm_sort == "newest":
             filtered_rows = list(reversed(filtered_rows))
-        base_room_href = _build_inbox_href(role, room_id=selected_room, density=norm_density, sort=norm_sort)
-        comf_href = _build_inbox_href(role, room_id=selected_room, q=norm_query, density="comfortable", sort=norm_sort)
-        comp_href = _build_inbox_href(role, room_id=selected_room, q=norm_query, density="compact", sort=norm_sort)
-        oldest_href = _build_inbox_href(role, room_id=selected_room, q=norm_query, density=norm_density, sort="oldest")
-        newest_href = _build_inbox_href(role, room_id=selected_room, q=norm_query, density=norm_density, sort="newest")
+        total_filtered = len(filtered_rows)
+        page_rows = filtered_rows[norm_offset : norm_offset + norm_limit]
+        visible_messages_count = len(page_rows)
+        room_last_ts = _extract_last_activity_ts(all_rows)
+        if room_last_ts is not None:
+            last_activity_raw = room_last_ts
+        base_room_href = _build_inbox_href(
+            role, room_id=selected_room, density=norm_density, sort=norm_sort, limit=norm_limit
+        )
+        comf_href = _build_inbox_href(
+            role, room_id=selected_room, q=norm_query, density="comfortable", sort=norm_sort,
+            limit=norm_limit, offset=norm_offset,
+        )
+        comp_href = _build_inbox_href(
+            role, room_id=selected_room, q=norm_query, density="compact", sort=norm_sort,
+            limit=norm_limit, offset=norm_offset,
+        )
+        oldest_href = _build_inbox_href(
+            role, room_id=selected_room, q=norm_query, density=norm_density, sort="oldest", limit=norm_limit
+        )
+        newest_href = _build_inbox_href(
+            role, room_id=selected_room, q=norm_query, density=norm_density, sort="newest", limit=norm_limit
+        )
         sort_html = (
             "<div class='sort-toggle' role='group' aria-label='Message sort order'>"
             f"<a class='sort-pill' href='{oldest_href}'"
@@ -564,7 +689,7 @@ def render_inbox_html(
             pill_parts.append(f"<a class='filter-pill' href='{base_room_href}'{all_current}>All ({len(all_rows)})</a>")
             for _s in distinct_senders:
                 esc_s = html.escape(_s, quote=True)
-                s_href = _build_inbox_href(role, room_id=selected_room, q=_s, density=norm_density, sort=norm_sort)
+                s_href = _build_inbox_href(role, room_id=selected_room, q=_s, density=norm_density, sort=norm_sort, limit=norm_limit)
                 s_current = " aria-current='true'" if (norm_query is not None and norm_query.casefold() == _s.casefold()) else ""
                 pill_parts.append(f"<a class='filter-pill' href='{s_href}'{s_current}>{esc_s}</a>")
         pills_html = (
@@ -583,11 +708,12 @@ def render_inbox_html(
         filter_html = ""
         if norm_query is not None:
             esc_q = html.escape(norm_query, quote=True)
+            match_word = "match" if total_filtered == 1 else "matches"
             filter_html = (
-                "<p class='meta' role='status'>"
-                f"Filter <code class='id-chip'>{esc_q}</code>: "
-                f"showing {len(filtered_rows)} of {len(all_rows)} messages &middot; "
-                f"<a class='action-link' href='{base_room_href}'>Clear filter</a></p>"
+                "<div class='search-status' role='status'>"
+                f"<span class='search-chip'>Showing {total_filtered} {match_word} for &ldquo;{esc_q}&rdquo; (of {len(all_rows)})</span>"
+                f"<a class='filter-pill clear-link action-link' href='{base_room_href}'>Clear</a>"
+                "</div>"
             )
         else:
             filter_html = (
@@ -597,7 +723,7 @@ def render_inbox_html(
         filter_html = pills_html + filter_html
         row_items: list[str] = []
         unread_divider_shown = False
-        for row in filtered_rows:
+        for row in page_rows:
             is_row_unread = bool(row.get("unread") or row.get("is_unread") or row.get("read") is False)
             if is_row_unread and not unread_divider_shown:
                 unread_divider_shown = True
@@ -655,9 +781,50 @@ def render_inbox_html(
             or (
                 "<tr><td colspan='5' class='empty-cell' role='status'>No messages matched that filter. Try clearing <code>?q=</code>.</td></tr>"
                 if norm_query is not None
-                else f"<tr><td colspan='5' class='empty-cell' role='status'>{empty_hint}</td></tr>"
+                else (
+                    "<tr><td colspan='5' class='empty-cell' role='status'>No messages on this page. Use Prev to return to earlier messages.</td></tr>"
+                    if norm_offset > 0
+                    else f"<tr><td colspan='5' class='empty-cell' role='status'>{empty_hint}</td></tr>"
+                )
             )
         )
+        pagination_html = ""
+        if total_filtered > norm_limit or norm_offset > 0:
+            start_idx = norm_offset + 1 if page_rows else 0
+            end_idx = norm_offset + len(page_rows) if page_rows else 0
+            curr_page = (norm_offset // norm_limit) + 1
+            total_pages = max(1, (total_filtered + norm_limit - 1) // norm_limit)
+            has_prev = norm_offset > 0
+            has_next = norm_offset + norm_limit < total_filtered
+            prev_offset = max(0, norm_offset - norm_limit)
+            next_offset = norm_offset + norm_limit
+            if has_prev:
+                prev_href = _build_inbox_href(
+                    role, room_id=selected_room, q=norm_query,
+                    density=norm_density, sort=norm_sort, limit=norm_limit, offset=prev_offset,
+                )
+                prev_el = f"<a class='filter-pill page-link' rel='prev' href='{prev_href}'>&#8592; Prev</a>"
+            else:
+                prev_el = "<span class='filter-pill page-link disabled' aria-disabled='true'>&#8592; Prev</span>"
+            if has_next:
+                next_href = _build_inbox_href(
+                    role, room_id=selected_room, q=norm_query,
+                    density=norm_density, sort=norm_sort, limit=norm_limit, offset=next_offset,
+                )
+                next_el = f"<a class='filter-pill page-link' rel='next' href='{next_href}'>Next &#8594;</a>"
+            else:
+                next_el = "<span class='filter-pill page-link disabled' aria-disabled='true'>Next &#8594;</span>"
+            range_text = (
+                f"Showing {start_idx}&ndash;{end_idx} of {total_filtered} &middot; Page {curr_page} of {total_pages}"
+                if page_rows
+                else f"0 of {total_filtered} &middot; Offset {norm_offset}"
+            )
+            pagination_html = (
+                "<nav class='pagination' aria-label='Message pagination'>"
+                f"<span class='meta' style='margin:0'>{range_text}</span>"
+                f"<div class='pagination-links'>{prev_el}{next_el}</div>"
+                "</nav>"
+            )
         reply_form_html = ""
         if can_compose and csrf_token:
             esc_csrf = html.escape(csrf_token, quote=True)
@@ -676,6 +843,8 @@ def render_inbox_html(
                 f"<input type='hidden' name='density' value='{norm_density}'>"
                 f"<input type='hidden' name='sort' value='{norm_sort}'>"
                 + (f"<input type='hidden' name='q' value='{html.escape(norm_query, quote=True)}'>" if norm_query else "")
+                + (f"<input type='hidden' name='limit' value='{norm_limit}'>" if norm_limit != DEFAULT_PAGE_LIMIT else "")
+                + (f"<input type='hidden' name='offset' value='{norm_offset}'>" if norm_offset > 0 else "")
                 + f"{err_html}"
                 f"<div class='compose-field'>"
                 f"<label class='compose-label' for='reply-to-{esc_sel}'>Reply to message ID (optional)</label>"
@@ -699,7 +868,7 @@ def render_inbox_html(
             "<thead><tr><th scope='col'>Message ID</th><th scope='col'>Sender</th>"
             "<th scope='col'>Preview</th><th scope='col'>Time (UTC)</th>"
             "<th scope='col'>Status</th></tr></thead>"
-            f"<tbody>{body_rows}</tbody></table></div>{reply_form_html}</section>"
+            f"<tbody>{body_rows}</tbody></table></div>{pagination_html}{reply_form_html}</section>"
         )
 
     new_msg_html = ""
@@ -761,6 +930,22 @@ def render_inbox_html(
         q=norm_query,
         density=norm_density,
         sort=norm_sort,
+        limit=norm_limit,
+        offset=norm_offset,
+    )
+    last_activity_chip = ""
+    if last_activity_raw is not None:
+        la_utc = html.escape(format_utc_timestamp(last_activity_raw), quote=True)
+        la_iso = html.escape(_format_iso_utc(last_activity_raw), quote=True)
+        if la_utc and la_utc != "—":
+            la_time = f"<time datetime='{la_iso}'>{la_utc}</time>" if la_iso else la_utc
+            last_activity_chip = f"<span class='badge'>Last activity: {la_time}</span>"
+    room_summary_strip = (
+        "<div class='room-summary-strip' role='region' aria-label='Room overview'>"
+        f"<span class='badge'>Rooms: {len(rooms)}</span>"
+        f"<span class='badge'>Visible messages: {visible_messages_count}</span>"
+        f"{last_activity_chip}"
+        "</div>"
     )
     time_chip = (
         f"<time datetime='{rendered_iso}'>{rendered_utc}</time>"
@@ -786,6 +971,7 @@ def render_inbox_html(
         "</div></details>"
         "<section aria-labelledby='rooms-heading'>"
         "<h2 id='rooms-heading'>Rooms</h2>"
+        f"{room_summary_strip}"
         f"<ul class='rooms'>{rooms_html}</ul>"
         "</section>"
         f"{rows_html}"
@@ -1097,6 +1283,9 @@ def make_inbox_handler(messenger: Stage2Messenger, *, config: Any | None = None)
                 raw_q = query.get("q", [None])[0]
                 raw_density = query.get("density", [None])[0]
                 raw_sort = query.get("sort", [None])[0]
+                raw_limit = query.get("limit", [None])[0]
+                raw_offset = query.get("offset", [None])[0]
+                raw_page = query.get("page", [None])[0]
                 self._send_html(
                     200,
                     render_inbox_html(
@@ -1108,6 +1297,9 @@ def make_inbox_handler(messenger: Stage2Messenger, *, config: Any | None = None)
                         search_query=raw_q,
                         density=raw_density,
                         sort=raw_sort,
+                        limit=raw_limit,
+                        offset=raw_offset,
+                        page=raw_page,
                     ),
                 )
                 return

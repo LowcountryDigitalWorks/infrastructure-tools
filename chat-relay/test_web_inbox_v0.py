@@ -396,10 +396,10 @@ class TestWebInboxSearchFilter(unittest.TestCase):
             room_rows=rows,
             search_query="DEPLOY",
         )
-        self.assertIn("showing 1 of 2 messages", html_out)
+        self.assertIn("Showing 1 match for", html_out)
         self.assertIn("Deploy approved", html_out)
         self.assertNotIn("Smoke check pending", html_out)
-        self.assertIn("Clear filter", html_out)
+        self.assertIn(">Clear</a>", html_out)
         self.assertNotIn("<form", html_out.lower())
 
         xss_html = render_inbox_html(
@@ -477,7 +477,7 @@ class TestWebInboxUxStewardPass6(unittest.TestCase):
             search_query="hello",
         )
         self.assertIn(".action-link{display:inline-flex;align-items:center;min-height:24px", inbox)
-        self.assertIn("class='action-link'", inbox)
+        self.assertIn("action-link", inbox)
         self.assertIn("code{overflow-wrap:anywhere}", inbox)
         self.assertIn(".card li{overflow-wrap:anywhere}", inbox)
         self.assertIn(".diag[open] summary:hover{border-radius:7px 7px 0 0}", inbox)
@@ -496,7 +496,6 @@ class TestWebInboxUxStewardPass6(unittest.TestCase):
         )
         self.assertIn("class='action-link' href='/?role=gm-dot'>Back to Inbox", status)
         self.assertIn("class='action-link' href='/api/health'>JSON Health", status)
-
 
 
 class TestWebInboxComposeAndCsrf(unittest.TestCase):
@@ -761,7 +760,7 @@ class TestWebInboxRoadmapV3(unittest.TestCase):
         self.assertIn("<input type='hidden' name='q' value='message'>", html_newest)
         # Copy-friendly monospace ID chip and mobile >=44px controls in CSS.
         self.assertIn("-webkit-user-select:all;user-select:all;overflow-wrap:anywhere", html_newest)
-        self.assertIn(".filter-pill,.refresh-link{min-height:44px", html_newest)
+        self.assertIn(".filter-pill,.refresh-link,.page-link,.clear-link{min-height:44px", html_newest)
         self.assertIn(".density-pill,.sort-pill{min-height:44px", html_newest)
 
     def test_status_page_has_refresh_link_time_chip_and_id_chip(self) -> None:
@@ -786,3 +785,149 @@ class TestWebInboxRoadmapV3(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestWebInboxSearchPaginationSummary(unittest.TestCase):
+    def test_search_chip_singular_plural_escape_and_clear_preserves_params(self) -> None:
+        import web_inbox_v0
+
+        rows = [
+            {"message_id": "m1", "sender": "muse", "preview": "alpha beta", "created_at": 1766400000},
+            {"message_id": "m2", "sender": "vesper", "preview": "alpha gamma", "created_at": 1766400060},
+            {"message_id": "m3", "sender": "muse", "preview": "delta", "created_at": 1766400120},
+        ]
+        rooms = [{"room_id": "ops-1", "title": "Ops 1", "room_kind": "room", "unread_count": 1}]
+
+        one_hit = web_inbox_v0.render_inbox_html(
+            role="gm-dot",
+            rooms=rooms,
+            selected_room="ops-1",
+            room_rows=rows,
+            search_query="delta",
+            density="compact",
+            sort="newest",
+            limit=10,
+        )
+        self.assertIn("search-chip", one_hit)
+        self.assertIn("Showing 1 match for &ldquo;delta&rdquo;", one_hit)
+        self.assertIn(
+            "href='/?role=gm-dot&amp;room_id=ops-1&amp;density=compact&amp;sort=newest&amp;limit=10'>Clear</a>",
+            one_hit,
+        )
+
+        two_hits = web_inbox_v0.render_inbox_html(
+            role="gm-dot",
+            rooms=rooms,
+            selected_room="ops-1",
+            room_rows=rows,
+            search_query="alpha",
+            density="comfortable",
+            sort="oldest",
+        )
+        self.assertIn("Showing 2 matches for &ldquo;alpha&rdquo;", two_hits)
+
+        xss_hit = web_inbox_v0.render_inbox_html(
+            role="gm-dot",
+            rooms=rooms,
+            selected_room="ops-1",
+            room_rows=rows,
+            search_query="<script>alert(1)</script>",
+        )
+        self.assertNotIn("<script>", xss_hit)
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", xss_hit)
+        self.assertIn("Showing 0 matches for", xss_hit)
+
+    def test_pagination_bounds_and_prev_next_preserve_query_params(self) -> None:
+        import web_inbox_v0
+
+        self.assertEqual(web_inbox_v0.normalize_limit(None), web_inbox_v0.DEFAULT_PAGE_LIMIT)
+        self.assertEqual(web_inbox_v0.normalize_limit("0"), 1)
+        self.assertEqual(web_inbox_v0.normalize_limit("-5"), 1)
+        self.assertEqual(web_inbox_v0.normalize_limit("999"), 100)
+        self.assertEqual(web_inbox_v0.normalize_limit("abc"), web_inbox_v0.DEFAULT_PAGE_LIMIT)
+        self.assertEqual(web_inbox_v0.normalize_limit(True), web_inbox_v0.DEFAULT_PAGE_LIMIT)
+        self.assertEqual(web_inbox_v0.normalize_offset("-10"), 0)
+        self.assertEqual(web_inbox_v0.normalize_offset("999999999"), web_inbox_v0.MAX_PAGE_OFFSET)
+        self.assertEqual(web_inbox_v0.normalize_offset(None, page="3", limit=5), 10)
+        self.assertEqual(web_inbox_v0.normalize_offset("7", page="3", limit=5), 7)
+
+        rows = [
+            {"message_id": f"m-{i:02d}", "sender": "muse", "preview": f"msg {i}", "created_at": 1766400000 + i * 60}
+            for i in range(1, 6)
+        ]
+        rooms = [{"room_id": "ops-1", "title": "Ops 1", "room_kind": "room", "unread_count": 0}]
+
+        p2 = web_inbox_v0.render_inbox_html(
+            role="gm-dot",
+            rooms=rooms,
+            selected_room="ops-1",
+            room_rows=rows,
+            search_query="msg",
+            density="compact",
+            sort="newest",
+            limit=2,
+            offset=2,
+        )
+        self.assertIn("Showing 3&ndash;4 of 5 &middot; Page 2 of 3", p2)
+        self.assertIn("m-03", p2)
+        self.assertIn("m-02", p2)
+        self.assertNotIn("m-05", p2)
+        self.assertNotIn("m-01", p2)
+        self.assertIn(
+            "rel='prev' href='/?role=gm-dot&amp;room_id=ops-1&amp;q=msg&amp;density=compact&amp;sort=newest&amp;limit=2'",
+            p2,
+        )
+        self.assertIn(
+            "rel='next' href='/?role=gm-dot&amp;room_id=ops-1&amp;q=msg&amp;density=compact&amp;sort=newest&amp;limit=2&amp;offset=4'",
+            p2,
+        )
+        self.assertIn("Visible messages: 2", p2)
+        self.assertIn(".page-link,.clear-link{min-height:44px;padding:6px 12px}", p2)
+
+        p_page = web_inbox_v0.render_inbox_html(
+            role="gm-dot",
+            rooms=rooms,
+            selected_room="ops-1",
+            room_rows=rows,
+            limit=2,
+            page=3,
+        )
+        self.assertIn("Page 3 of 3", p_page)
+        self.assertIn("m-05", p_page)
+        self.assertIn("aria-disabled='true'", p_page)
+
+        p_oor = web_inbox_v0.render_inbox_html(
+            role="gm-dot",
+            rooms=rooms,
+            selected_room="ops-1",
+            room_rows=rows,
+            limit=2,
+            offset=50,
+        )
+        self.assertIn("No messages on this page. Use Prev to return to earlier messages.", p_oor)
+        self.assertIn("0 of 5 &middot; Offset 50", p_oor)
+
+    def test_room_summary_strip_counts_and_last_activity_utc(self) -> None:
+        import web_inbox_v0
+
+        rooms = [
+            {"room_id": "r1", "title": "Room 1", "room_kind": "room", "unread_count": 2, "last_activity": 1766400000},
+            {"room_id": "r2", "title": "Room 2", "room_kind": "dm", "unread_count": 0, "last_activity": 1766403600},
+        ]
+        html_no_sel = web_inbox_v0.render_inbox_html(role="gm-dot", rooms=rooms)
+        self.assertIn("room-summary-strip", html_no_sel)
+        self.assertIn("Rooms: 2", html_no_sel)
+        self.assertIn("Visible messages: 0", html_no_sel)
+        self.assertIn("Last activity: <time datetime='2025-12-22T11:40:00Z'>2025-12-22 11:40:00Z</time>", html_no_sel)
+
+        rows = [
+            {"message_id": "m1", "sender": "muse", "preview": "hi", "created_at": 1766407200},
+        ]
+        html_sel = web_inbox_v0.render_inbox_html(
+            role="gm-dot",
+            rooms=rooms,
+            selected_room="r1",
+            room_rows=rows,
+        )
+        self.assertIn("Visible messages: 1", html_sel)
+        self.assertIn("Last activity: <time datetime='2025-12-22T12:40:00Z'>2025-12-22 12:40:00Z</time>", html_sel)

@@ -77,6 +77,9 @@ from web_inbox_v0 import (
     assert_loopback_host,
     generate_csrf_token,
     render_error_html,
+    DEFAULT_PAGE_LIMIT,
+    normalize_limit,
+    normalize_offset,
     render_inbox_html,
     render_status_html,
     verify_csrf_token,
@@ -474,6 +477,9 @@ def _make_handler(app: RelayServerApp) -> type[BaseHTTPRequestHandler]:
             search_query: str | None = None,
             density: str | None = None,
             sort: str | None = None,
+            limit: int | str | None = None,
+            offset: int | str | None = None,
+            page: int | str | None = None,
             status: int = 200,
             form_error: str | None = None,
             form_body: str = "",
@@ -519,6 +525,9 @@ def _make_handler(app: RelayServerApp) -> type[BaseHTTPRequestHandler]:
                     search_query=search_query,
                     density=density,
                     sort=sort,
+                    limit=limit,
+                    offset=offset,
+                    page=page,
                     can_compose=can_compose,
                     csrf_token=csrf_token,
                     new_msg_csrf_token=new_msg_csrf,
@@ -675,6 +684,9 @@ def _make_handler(app: RelayServerApp) -> type[BaseHTTPRequestHandler]:
                 raw_q = qs.get("q", [None])[0]
                 raw_density = qs.get("density", [None])[0]
                 raw_sort = qs.get("sort", [None])[0]
+                raw_limit = qs.get("limit", [None])[0]
+                raw_offset = qs.get("offset", [None])[0]
+                raw_page = qs.get("page", [None])[0]
                 can_compose = (
                     auth_binding is not None
                     and "post_message" in auth_binding.allowed_actions
@@ -701,6 +713,9 @@ def _make_handler(app: RelayServerApp) -> type[BaseHTTPRequestHandler]:
                         search_query=raw_q,
                         density=raw_density,
                         sort=raw_sort,
+                        limit=raw_limit,
+                        offset=raw_offset,
+                        page=raw_page,
                         can_compose=can_compose,
                         csrf_token=csrf_token,
                         new_msg_csrf_token=new_msg_csrf,
@@ -851,9 +866,13 @@ def _make_handler(app: RelayServerApp) -> type[BaseHTTPRequestHandler]:
                 raw_density = (form.get("density") or [None])[0]
                 raw_sort = (form.get("sort") or [None])[0]
                 raw_q = (form.get("q") or [None])[0]
+                raw_limit = (form.get("limit") or [None])[0]
+                raw_offset = (form.get("offset") or [None])[0]
                 norm_density = "compact" if isinstance(raw_density, str) and raw_density.strip().casefold() == "compact" else "comfortable"
                 norm_sort = "newest" if isinstance(raw_sort, str) and raw_sort.strip().casefold() == "newest" else "oldest"
                 norm_q = " ".join(raw_q.split())[:128] if isinstance(raw_q, str) and raw_q.strip() else None
+                norm_limit = normalize_limit(raw_limit)
+                norm_offset = normalize_offset(raw_offset, limit=norm_limit)
                 selected_for_err = room_id if room_from_path is not None else None
 
                 if not raw_body or not raw_body.strip():
@@ -865,6 +884,8 @@ def _make_handler(app: RelayServerApp) -> type[BaseHTTPRequestHandler]:
                         search_query=norm_q,
                         density=norm_density,
                         sort=norm_sort,
+                        limit=norm_limit,
+                        offset=norm_offset,
                         form_body=raw_body,
                         form_reply_to=raw_reply,
                         form_room_id=room_id,
@@ -880,6 +901,8 @@ def _make_handler(app: RelayServerApp) -> type[BaseHTTPRequestHandler]:
                         search_query=norm_q,
                         density=norm_density,
                         sort=norm_sort,
+                        limit=norm_limit,
+                        offset=norm_offset,
                         form_body=raw_body[:256],
                         form_reply_to=raw_reply,
                         form_room_id=room_id,
@@ -897,6 +920,8 @@ def _make_handler(app: RelayServerApp) -> type[BaseHTTPRequestHandler]:
                         search_query=norm_q,
                         density=norm_density,
                         sort=norm_sort,
+                        limit=norm_limit,
+                        offset=norm_offset,
                         form_body="",
                         form_reply_to=raw_reply,
                         form_room_id=room_id,
@@ -923,6 +948,8 @@ def _make_handler(app: RelayServerApp) -> type[BaseHTTPRequestHandler]:
                             search_query=norm_q,
                             density=norm_density,
                             sort=norm_sort,
+                            limit=norm_limit,
+                            offset=norm_offset,
                             form_body=raw_body,
                             form_reply_to=raw_reply,
                             form_room_id=room_id,
@@ -943,6 +970,10 @@ def _make_handler(app: RelayServerApp) -> type[BaseHTTPRequestHandler]:
                     redir_parts.append("density=compact")
                 if norm_sort == "newest":
                     redir_parts.append("sort=newest")
+                if norm_limit != DEFAULT_PAGE_LIMIT:
+                    redir_parts.append(f"limit={norm_limit}")
+                if norm_offset > 0:
+                    redir_parts.append(f"offset={norm_offset}")
                 self._send_redirect(
                     "/?" + "&".join(redir_parts),
                     correlation_id=correlation_id,
