@@ -216,5 +216,39 @@ class WireCfSignalTests(unittest.TestCase):
             server.server_close()
 
 
+    def test_all_deploy_scripts_bash_syntax_and_hardening(self) -> None:
+        deploy_dir = SCRIPT_PATH.parent
+        scripts = [
+            deploy_dir / "enable_tailscale_serve.sh",
+            deploy_dir / "setup_relay_server.sh",
+            deploy_dir / "wire_cf_signal.sh",
+            deploy_dir / "cf-signal-worker" / "setup_cf_worker.sh",
+        ]
+        for s in scripts:
+            proc = subprocess.run(["bash", "-n", str(s)], capture_output=True, text=True, check=False)
+            self.assertEqual(proc.returncode, 0, msg=f"{s.name}: {proc.stderr or proc.stdout}")
+            text = s.read_text(encoding="utf-8")
+            self.assertIn("set -euo pipefail", text, msg=s.name)
+        for s in (deploy_dir / "setup_relay_server.sh", deploy_dir / "cf-signal-worker" / "setup_cf_worker.sh"):
+            lines = s.read_text(encoding="utf-8").splitlines()
+            umask_idx = next((i for i, l in enumerate(lines) if l.strip() == "umask 077"), -1)
+            self.assertNotEqual(umask_idx, -1, msg=f"missing umask 077 in {s.name}")
+            self.assertLess(umask_idx, 65, msg=f"umask 077 too late in {s.name}")
+
+    def test_invalid_port_room_and_url_rejected(self) -> None:
+        setup_script = SCRIPT_PATH.parent / "setup_relay_server.sh"
+        p_port = subprocess.run(["bash", str(setup_script), "--port", "99999"], capture_output=True, text=True, check=False)
+        self.assertEqual(p_port.returncode, 2)
+        p_room = subprocess.run(["bash", str(setup_script), "--room", "bad room;id"], capture_output=True, text=True, check=False)
+        self.assertEqual(p_room.returncode, 2)
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            self._setup_home(home, env_content="LDW_SIGNAL_WRITE_TOKEN=synthetic-ok-token\n")
+            p_url = self._run_wire(["--dry-run", "--url", "https://bad.example/a b"], home=home)
+            self.assertEqual(p_url.returncode, 2)
+            p_wroom = self._run_wire(["--dry-run", "--room", "bad room"], home=home)
+            self.assertEqual(p_wroom.returncode, 2)
+
 if __name__ == "__main__":
     unittest.main()
