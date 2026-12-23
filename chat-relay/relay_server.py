@@ -730,7 +730,11 @@ def _make_handler(app: RelayServerApp) -> type[BaseHTTPRequestHandler]:
                 role_raw = qs.get("role", [None])[0]
                 safe_role = role_raw if (isinstance(role_raw, str) and _ROOM_ID_RE.match(role_raw)) else None
                 report = app.build_health()
-                self._send_html(200 if report["ok"] else 503, render_status_html(report, role=safe_role), correlation_id=cid)
+                self._send_html(
+                    200 if report["ok"] else 503,
+                    render_status_html(report, role=safe_role, server_version=SERVER_VERSION),
+                    correlation_id=cid,
+                )
                 return
 
             if path == "/api/rooms":
