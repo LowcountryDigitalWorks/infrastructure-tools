@@ -473,6 +473,7 @@ def _make_handler(app: RelayServerApp) -> type[BaseHTTPRequestHandler]:
             selected: str | None,
             search_query: str | None = None,
             density: str | None = None,
+            sort: str | None = None,
             status: int = 200,
             form_error: str | None = None,
             form_body: str = "",
@@ -517,6 +518,7 @@ def _make_handler(app: RelayServerApp) -> type[BaseHTTPRequestHandler]:
                     presence=presence,
                     search_query=search_query,
                     density=density,
+                    sort=sort,
                     can_compose=can_compose,
                     csrf_token=csrf_token,
                     new_msg_csrf_token=new_msg_csrf,
@@ -672,6 +674,7 @@ def _make_handler(app: RelayServerApp) -> type[BaseHTTPRequestHandler]:
                     rows = room_page.get("rows", []) if isinstance(room_page, dict) else room_page
                 raw_q = qs.get("q", [None])[0]
                 raw_density = qs.get("density", [None])[0]
+                raw_sort = qs.get("sort", [None])[0]
                 can_compose = (
                     auth_binding is not None
                     and "post_message" in auth_binding.allowed_actions
@@ -697,6 +700,7 @@ def _make_handler(app: RelayServerApp) -> type[BaseHTTPRequestHandler]:
                         presence=presence,
                         search_query=raw_q,
                         density=raw_density,
+                        sort=raw_sort,
                         can_compose=can_compose,
                         csrf_token=csrf_token,
                         new_msg_csrf_token=new_msg_csrf,
@@ -844,6 +848,12 @@ def _make_handler(app: RelayServerApp) -> type[BaseHTTPRequestHandler]:
 
                 raw_body = (form.get("body") or [""])[0]
                 raw_reply = (form.get("reply_to") or [""])[0].strip()
+                raw_density = (form.get("density") or [None])[0]
+                raw_sort = (form.get("sort") or [None])[0]
+                raw_q = (form.get("q") or [None])[0]
+                norm_density = "compact" if isinstance(raw_density, str) and raw_density.strip().casefold() == "compact" else "comfortable"
+                norm_sort = "newest" if isinstance(raw_sort, str) and raw_sort.strip().casefold() == "newest" else "oldest"
+                norm_q = " ".join(raw_q.split())[:128] if isinstance(raw_q, str) and raw_q.strip() else None
                 selected_for_err = room_id if room_from_path is not None else None
 
                 if not raw_body or not raw_body.strip():
@@ -852,6 +862,9 @@ def _make_handler(app: RelayServerApp) -> type[BaseHTTPRequestHandler]:
                         selected=selected_for_err,
                         status=400,
                         form_error="Message body cannot be empty.",
+                        search_query=norm_q,
+                        density=norm_density,
+                        sort=norm_sort,
                         form_body=raw_body,
                         form_reply_to=raw_reply,
                         form_room_id=room_id,
@@ -864,6 +877,9 @@ def _make_handler(app: RelayServerApp) -> type[BaseHTTPRequestHandler]:
                         selected=selected_for_err,
                         status=413,
                         form_error=f"Message body exceeds {MAX_BODY_BYTES} bytes.",
+                        search_query=norm_q,
+                        density=norm_density,
+                        sort=norm_sort,
                         form_body=raw_body[:256],
                         form_reply_to=raw_reply,
                         form_room_id=room_id,
@@ -878,6 +894,9 @@ def _make_handler(app: RelayServerApp) -> type[BaseHTTPRequestHandler]:
                         selected=selected_for_err,
                         status=400,
                         form_error="Message rejected: secret-like markers are not permitted.",
+                        search_query=norm_q,
+                        density=norm_density,
+                        sort=norm_sort,
                         form_body="",
                         form_reply_to=raw_reply,
                         form_room_id=room_id,
@@ -901,6 +920,9 @@ def _make_handler(app: RelayServerApp) -> type[BaseHTTPRequestHandler]:
                             selected=selected_for_err,
                             status=400,
                             form_error="Reply-to message ID is invalid.",
+                            search_query=norm_q,
+                            density=norm_density,
+                            sort=norm_sort,
                             form_body=raw_body,
                             form_reply_to=raw_reply,
                             form_room_id=room_id,
@@ -914,8 +936,15 @@ def _make_handler(app: RelayServerApp) -> type[BaseHTTPRequestHandler]:
                 if not duplicate and isinstance(seq, int):
                     app.emit_signal_async(room_id=room_id, seq=seq)
 
+                redir_parts = [f"room_id={quote(room_id, safe='')}"]
+                if norm_q is not None:
+                    redir_parts.append(f"q={quote(norm_q, safe='')}")
+                if norm_density == "compact":
+                    redir_parts.append("density=compact")
+                if norm_sort == "newest":
+                    redir_parts.append("sort=newest")
                 self._send_redirect(
-                    f"/?room_id={quote(room_id, safe='')}",
+                    "/?" + "&".join(redir_parts),
                     correlation_id=correlation_id,
                 )
             except RelayError as exc:
