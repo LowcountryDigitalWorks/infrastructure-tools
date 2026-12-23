@@ -472,6 +472,7 @@ def _make_handler(app: RelayServerApp) -> type[BaseHTTPRequestHandler]:
             binding: BearerRoleBinding,
             selected: str | None,
             search_query: str | None = None,
+            density: str | None = None,
             status: int = 200,
             form_error: str | None = None,
             form_body: str = "",
@@ -515,6 +516,7 @@ def _make_handler(app: RelayServerApp) -> type[BaseHTTPRequestHandler]:
                     room_rows=rows,
                     presence=presence,
                     search_query=search_query,
+                    density=density,
                     can_compose=can_compose,
                     csrf_token=csrf_token,
                     new_msg_csrf_token=new_msg_csrf,
@@ -669,6 +671,7 @@ def _make_handler(app: RelayServerApp) -> type[BaseHTTPRequestHandler]:
                         return
                     rows = room_page.get("rows", []) if isinstance(room_page, dict) else room_page
                 raw_q = qs.get("q", [None])[0]
+                raw_density = qs.get("density", [None])[0]
                 can_compose = (
                     auth_binding is not None
                     and "post_message" in auth_binding.allowed_actions
@@ -693,6 +696,7 @@ def _make_handler(app: RelayServerApp) -> type[BaseHTTPRequestHandler]:
                         room_rows=rows,
                         presence=presence,
                         search_query=raw_q,
+                        density=raw_density,
                         can_compose=can_compose,
                         csrf_token=csrf_token,
                         new_msg_csrf_token=new_msg_csrf,
