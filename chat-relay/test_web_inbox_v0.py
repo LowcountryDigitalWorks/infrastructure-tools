@@ -551,5 +551,84 @@ class TestWebInboxComposeAndCsrf(unittest.TestCase):
         self.assertNotIn("http://", html_doc)
         self.assertNotIn("https://", html_doc)
 
+
+class TestWebInboxUxStewardRound3(unittest.TestCase):
+    def test_sender_filter_pills_status_dots_role_badges_unread_divider_and_motion(self) -> None:
+        html_doc = render_inbox_html(
+            role="gm-dot",
+            rooms=[{"room_id": "pilot", "title": "Pilot Room", "unread_count": 1, "room_kind": "room"}],
+            selected_room="pilot",
+            room_rows=[
+                {"message_id": "m1", "sender": "gm-dot", "preview": "First", "created_at": 1700000000},
+                {"message_id": "m2", "sender": "gemini", "preview": "Second", "created_at": 1700000060, "unread": True},
+                {"message_id": "m3", "sender": "<bad>", "preview": "Third", "created_at": 1700000120, "unread": True},
+            ],
+            presence={"state": "ONLINE"},
+            search_query="gemini",
+        )
+        # Sender filter pills (zero-JS links, active aria-current, XSS escaped)
+        self.assertIn("class='filter-bar'", html_doc)
+        self.assertIn("All (3)", html_doc)
+        self.assertIn("href='/?role=gm-dot&amp;room_id=pilot&amp;q=gemini' aria-current='true'", html_doc)
+        self.assertIn("&lt;bad&gt;", html_doc)
+        self.assertNotIn("<bad>", html_doc)
+        # Decorative status dots paired with text labels
+        self.assertIn("class='status-dot status-dot-ok' aria-hidden='true'></span>Presence: ONLINE", html_doc)
+        self.assertIn("status-dot status-dot-accent", html_doc)
+        # Unread divider bar shown once before first unread row
+        self.assertEqual(html_doc.count("class='unread-divider'"), 1)
+        self.assertIn("New unread messages", html_doc)
+        # Reduced-motion safe CSS transitions
+        self.assertIn("@media (prefers-reduced-motion:no-preference)", html_doc)
+        self.assertIn("@media (prefers-reduced-motion:reduce)", html_doc)
+        # Sticky header & strict read-only zero-JS invariants
+        self.assertIn("header{position:sticky;top:0", html_doc)
+        self.assertNotIn("<script", html_doc.lower())
+        self.assertNotIn("<form", html_doc.lower())
+
+        # Unfiltered view highlights self sender with (you) cue
+        unfiltered = render_inbox_html(
+            role="gm-dot",
+            rooms=[{"room_id": "pilot", "title": "Pilot Room", "unread_count": 0, "room_kind": "room"}],
+            selected_room="pilot",
+            room_rows=[{"message_id": "m1", "sender": "gm-dot", "preview": "Self", "created_at": 1700000000}],
+            presence={"state": "ONLINE"},
+        )
+        self.assertIn("role-badge role-badge-self", unfiltered)
+        self.assertIn("gm-dot (you)", unfiltered)
+        self.assertNotIn("class='unread-divider'", unfiltered)
+
+    def test_status_kpi_strip_and_empty_state_onboarding(self) -> None:
+        empty_html = render_inbox_html(role="gemini", rooms=[])
+        self.assertIn("Health Status", empty_html)
+        self.assertIn("href='/status?role=gemini'", empty_html)
+
+        compose_empty = render_inbox_html(
+            role="gemini",
+            rooms=[{"room_id": "r1", "title": "R1", "unread_count": 0, "room_kind": "room"}],
+            selected_room="r1",
+            room_rows=[],
+            can_compose=True,
+            csrf_token="123:" + "c" * 64,
+        )
+        self.assertIn("Use the reply form below to post the first message.", compose_empty)
+        self.assertIn("class='compose-actions'", compose_empty)
+
+        status_html = render_status_html(
+            {
+                "ok": True,
+                "status": "READY_READ_ONLY",
+                "correlation_id": "corr-v3",
+                "generated_at": 1700000000,
+                "doctor": {"loaded_modules": 29, "total_modules": 29, "registry_bindings": 8, "warnings": []},
+                "config": {"ok": True},
+            },
+            role="gemini",
+        )
+        self.assertIn("class='kpi-grid'", status_html)
+        self.assertIn("29/29", status_html)
+        self.assertIn("kpi-label'>Bindings</span>", status_html)
+        self.assertIn("status-dot status-dot-ok", status_html)
+
 if __name__ == "__main__":
     unittest.main()
