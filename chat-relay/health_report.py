@@ -149,13 +149,18 @@ def _format_human(report: dict[str, Any]) -> str:
     if doc.get("backup_dir") is not None:
         bd = doc["backup_dir"]
         age = bd.get("latest_age_s")
-        age_str = f"{int(age)}s ago" if isinstance(age, (int, float)) else "n/a"
-        rows.append(
-            (
-                "Backup Dir",
-                f"ok={bd.get('ok')} count={bd.get('backup_count', 0)} latest_age={age_str} symlinks={len(bd.get('symlinks') or [])}",
-            )
+        age_str = (
+            f"{int(age)}s ago"
+            if isinstance(age, (int, float)) and not isinstance(age, bool)
+            else "n/a"
         )
+        bd_summary = (
+            f"ok={bd.get('ok')} count={bd.get('backup_count', 0)} "
+            f"latest_age={age_str} symlinks={len(bd.get('symlinks') or [])}"
+        )
+        if bd.get("error"):
+            bd_summary += f" error={bd['error']}"
+        rows.append(("Backup Dir", bd_summary))
     if report["webhook_dedupe"] is not None:
         wd = report["webhook_dedupe"]
         if wd.get("error"):

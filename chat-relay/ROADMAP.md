@@ -1,6 +1,6 @@
 # LDW Chat Relay — Roadmap v4 (`#207`)
 
-**Status:** Stages 1–5 + Releases A–AF + live `ldw-beats-01` (`a9e00986`) & CF Signal Worker (`e278224f`) + UX Steward Rounds 1–5 (`#307`–`#415`).  
+**Status:** Stages 1–5 + Releases A–AF + live `ldw-beats-01` (`a9e00986`) & CF Signal Worker (`e278224f`) + UX Steward Rounds 1–5 (`#307`–`#416`).  
 **Last updated:** 2026-12-22  
 **Quickstart for Eddie:** [`OWNER_STEPS.md`](OWNER_STEPS.md) (turnkey blocks, zero secrets).  
 **Governance:** `$0` incremental spend · zero external dependencies · synthetic/public data only · zero secrets · `BO#458` admission hold active (`muse`/`vesper` 5-min `poll_only`, `wake_authority="NONE"`).
@@ -21,7 +21,8 @@ Detailed release logs live in GitBook (`TJYWvAvxCyquoBTc5kVY`) and `#207`; this 
 | `#411`–`#412` | Active `?q=` search chip + `Clear`, bounded safe pagination (`?limit=`/`?offset=`/`?page=`, `Prev`/`Next`), `.room-summary-strip`, `Jump to reply` / `Top` anchors, `test_backup_audit_e2e.py`, `test_relay_server_e2e.py` | through `a9e00986` | `success` (5/5, live on `ldw-beats-01`) |
 | `#413` | Room switcher bar, XSS/entity-safe `<mark>` search highlight (WCAG AA light/dark), `/status` server version `.id-chip` + backup/manifest rows, `@media print`, `relay_doctor.py --check-backup-dir`, deploy script hardening (`umask 077`, input guards), precompiled regexes | `57a4cd17` | `success` (5/5) |
 | `#414` | **Roadmap v4** + zero-JS UX Round 5 (structured empty/first-run guidance, unread/total badges, `.msg-cell-reply`, keyboard table regions, `?role=` switcher gated to `--local-readonly-inbox`, `prefers-contrast: more`), `allow_nan=False` & `--store-dir` symlink hardening, `lru_cache` regex, parity tests, backup checklist | `22f755bb` | `success` (5/5) |
-| `#415` | `health_report.py --check-backup-dir` parity with `relay_doctor.py` & `/status` + standalone zero-JS UX/CSS/ARIA/XSS contract audit suite (`test_ux_a11y_audit.py`) + runbook/roadmap refresh | current PR | pending CI |
+| `#415` | `health_report.py --check-backup-dir` parity with `relay_doctor.py` & `/status` + standalone zero-JS UX/CSS/ARIA/XSS contract audit suite (`test_ux_a11y_audit.py`) + runbook/roadmap refresh | `51160a96` | `success` (5/5) |
+| `#416` | Deterministic `test_relay_server.py` signal-log wait (fixes `called.set()` flake), `health_report.py` `backup_dir` error-tag parity & edge tests, expanded zero-JS UX/a11y/XSS audit, `ldw-beats-01` pull/timer runbook clarity | current PR | pending CI |
 
 ## Design Inspiration & Zero-JS UX Patterns
 

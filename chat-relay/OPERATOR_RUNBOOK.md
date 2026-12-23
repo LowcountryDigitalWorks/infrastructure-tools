@@ -1,6 +1,6 @@
 # LDW Chat Relay — Operator Runbook & Pre-Admission Checklist
 
-**Status:** Internal development baseline (**Releases A–AF + PRs `#398`–`#415`**, zero external deps, `$0` spend, **turnkey scripts ready; NOT auto-started or deployed**).  
+**Status:** Internal development baseline (**Releases A–AF + PRs `#398`–`#416`**, zero external deps, `$0` spend, **turnkey scripts ready; NOT auto-started or deployed**).  
 **Owner action checklist:** See [`OWNER_STEPS.md`](OWNER_STEPS.md) for the two 1-command setup scripts.
 
 Use this runbook when verifying `chat-relay/` locally, on `ldw-beats-01`, or before admitting a Stage 3 pilot surface.
@@ -38,6 +38,23 @@ All non-server operator CLIs support uniform `--format json|table` (with backwar
 - **`ldw-beats-01` Relay HTTP Server (`127.0.0.1:8788`, `systemd --user`):** `bash chat-relay/deploy/setup_relay_server.sh` (pass `--start` only when ready to start).
 - **Private Tailscale HTTPS (optional, never Funnel):** `bash chat-relay/deploy/enable_tailscale_serve.sh --port 8788` (idempotent; supports `--dry-run` and `--off`). Exposes loopback port only to your private tailnet via `tailscale serve --bg`.
 - **`relay_server.py` endpoints:** `GET /`, `GET /inbox` (zero-JS HTML inbox with `?q=` search; Bearer auth enables CSRF-protected `POST /inbox/rooms/<room_id>/messages` & `POST /inbox/messages` with PRG `303` redirect and `form-action 'self'`; `--local-readonly-inbox` stays strictly read-only with `form-action 'none'`), `GET /health` (`ETag`/`304`), `GET /status` (zero-JS HTML, strict CSP), `GET /api/rooms`, `GET /api/rooms/<room_id>/messages`, `POST /api/rooms/<room_id>/messages` (digest-only bearer auth, `8 KiB` body / `16 KiB` JSON cap, capture-before-ACK). Never binds `0.0.0.0` / `::`.
+
+## 2b. `ldw-beats-01` Fast-Forward Pull (`51160a96`+) & Backup Timer Verification
+
+Run on `ldw-beats-01` to pick up merged PRs (`#413`–`#416`) without modifying `.env`, secrets, or unit enablement:
+
+```bash
+cd ~/infrastructure-tools && git status -s && git pull --ff-only origin main
+git rev-parse --short HEAD
+
+# Restart only if code pulled affects the live listener, then verify loopback health
+systemctl --user status ldw-relay-server.service --no-pager
+curl -sf http://127.0.0.1:8788/health | head -c 300; echo
+
+# Verify backup timer template remains disabled-by-default unless explicitly enabled
+systemctl --user list-unit-files 'ldw-relay-backup*' --no-pager || true
+PYTHONPATH=chat-relay python3 chat-relay/health_report.py --format table --strict
+```
 
 ## 3. Release Manifest & Drift Verification
 
@@ -78,7 +95,7 @@ PYTHONPATH=chat-relay python3 chat-relay/health_report.py --check-backup-dir /pa
 
 ## 5. Pre-Admission Checklist (Owner-Gated)
 
-1. **Author-excluded review:** Record independent approving review on release PRs (**Q–AF**, `#379`–`#397` + `#398`–`#415`).
+1. **Author-excluded review:** Record independent approving review on release PRs (**Q–AF**, `#379`–`#397` + `#398`–`#416`).
 2. **Grokbot webhook variant:** Confirm `whsec_` HMAC-SHA256 vs. Cursor-hosted `Authorization: Bearer` (both ready offline in `webhook_verify.py`).
 3. **Cloudflare Worker deploy:** Live on `ldw-relay-signal` (Version `e278224f-0cba-4447-a318-38ab2ae0c3bc`).
 4. **Muse-Vesper (`BO#458` hold):** Keep strictly `poll_only` at **5-min** floor (`300s`).
