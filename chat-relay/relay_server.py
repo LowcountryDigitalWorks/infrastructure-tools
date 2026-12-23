@@ -412,7 +412,16 @@ def _make_handler(app: RelayServerApp) -> type[BaseHTTPRequestHandler]:
             conditional: bool = False,
             correlation_id: str | None = None,
         ) -> None:
-            raw = (json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True) + "\n").encode("utf-8")
+            raw = (
+                json.dumps(
+                    payload,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    ensure_ascii=True,
+                    allow_nan=False,
+                )
+                + "\n"
+            ).encode("utf-8")
             etag = _etag_for_bytes(raw) if conditional else None
             if conditional and etag and _matches_if_none_match(self.headers.get("If-None-Match"), etag):
                 self.send_response(304)
@@ -720,6 +729,11 @@ def _make_handler(app: RelayServerApp) -> type[BaseHTTPRequestHandler]:
                         csrf_token=csrf_token,
                         new_msg_csrf_token=new_msg_csrf,
                         allowed_room_ids=sorted(allowed_rooms) if allowed_rooms is not None else None,
+                        available_roles=(
+                            sorted({b.principal_id for b in app.bindings})
+                            if (app.local_readonly_inbox and auth_binding is None)
+                            else None
+                        ),
                     ),
                     correlation_id=cid,
                     compose_csp=can_compose,
@@ -1166,6 +1180,12 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     store_dir = Path(args.store_dir)
+    if store_dir.is_symlink():
+        print("[ERR] --store-dir must not be a symlink", file=sys.stderr)
+        return 2
+    if store_dir.exists() and not store_dir.is_dir():
+        print("[ERR] --store-dir exists and is not a directory", file=sys.stderr)
+        return 2
     store_dir.mkdir(parents=True, exist_ok=True)
     if os.name == "posix":
         os.chmod(store_dir, 0o700)

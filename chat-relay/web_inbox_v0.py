@@ -36,6 +36,7 @@ import re
 import sys
 import time
 from datetime import datetime, timezone
+from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -198,11 +199,15 @@ _BASE_CSS = (
     ".page-link{gap:4px}"
     ".page-link.disabled{opacity:0.5;cursor:not-allowed;background:var(--badge);color:var(--muted)}"
     ".room-summary-strip{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 10px}"
+    ".role-switcher{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:0 0 10px}"
+    ".role-switcher-pill[aria-current='true']{background:var(--accent);color:var(--accent-fg);border-color:var(--focus);font-weight:600}"
     ".room-switcher{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:0 0 10px}"
     ".room-switcher-pill{gap:5px}"
     ".room-switcher-pill[aria-current='page']{background:var(--accent);color:var(--accent-fg);border-color:var(--focus);font-weight:600}"
     ".room-count{display:inline-flex;align-items:center;padding:0 6px;border-radius:var(--radius-pill);background:var(--badge);border:1px solid var(--line);font-size:11px;font-variant-numeric:tabular-nums;color:var(--muted)}"
     ".room-switcher-pill[aria-current='page'] .room-count{background:var(--card);color:var(--accent-fg);border-color:var(--focus)}"
+    ".room-unread-pill{display:inline-flex;align-items:center;padding:0 6px;border-radius:var(--radius-pill);background:var(--focus);color:var(--btn-fg);font-size:11px;font-weight:600;font-variant-numeric:tabular-nums}"
+    ".msg-cell-reply{border-left:3px solid var(--focus);padding-left:10px}"
     "mark.search-hit{background:var(--mark-bg);color:var(--mark-fg);padding:0 2px;border-radius:3px}"
     ".density-compact th,.density-compact td{padding:3px 8px;font-size:12px;line-height:1.3}"
     ".density-compact .room{padding:5px 10px}"
@@ -211,7 +216,10 @@ _BASE_CSS = (
     ".unread-divider td{padding:4px 10px;background:var(--accent);color:var(--accent-fg);"
     "font-size:11.5px;font-weight:600;text-align:center;border-top:1px solid var(--focus);"
     "border-bottom:1px solid var(--focus)}"
-    ".empty-cell{padding:16px 12px;text-align:center;color:var(--muted)}"
+    ".empty-cell{padding:20px 14px;text-align:center;color:var(--muted)}"
+    ".empty-state{display:flex;flex-direction:column;align-items:center;gap:6px;max-width:440px;margin:0 auto}"
+    ".empty-state strong{color:var(--fg);font-size:13.5px}"
+    ".empty-state span{font-size:12.5px;line-height:1.4}"
     ".compose-form{display:flex;flex-direction:column;gap:8px;margin-top:12px;scroll-margin-top:96px;"
     "padding:12px 14px;background:var(--card);border:1px solid var(--line);border-radius:var(--radius-md)}"
     ".compose-field{display:flex;flex-direction:column;gap:4px}"
@@ -238,10 +246,19 @@ _BASE_CSS = (
     "@media (prefers-reduced-motion:reduce){"
     "*,*::before,*::after{animation-duration:0.01ms!important;transition-duration:0.01ms!important;"
     "scroll-behavior:auto!important}}"
+    "@media (prefers-contrast:more){"
+    ":root{--line:#52525b;--muted:#27272a;--focus:#312e81;--badge:#e4e4e7}"
+    ".skip-link,:focus-visible{outline-width:3px}"
+    ".badge,.room,.room-empty,.filter-pill,.id-chip,mark.search-hit{border-width:2px}"
+    ".room-empty{border-style:solid}"
+    "}"
+    "@media (prefers-contrast:more) and (prefers-color-scheme:dark){"
+    ":root{--line:#a1a1aa;--muted:#e4e4e7;--focus:#c7d2fe;--badge:#27272a}"
+    "}"
     "@media (max-width:520px){body{padding:10px 10px 28px}"
     "header{margin:0 -10px 12px;padding:10px}h1{font-size:18px}"
     "nav a{min-height:44px;padding:6px 12px}"
-    ".filter-pill,.refresh-link,.page-link,.clear-link{min-height:44px;padding:6px 12px}.room-switcher-pill,.jump-link{min-height:44px;padding:6px 12px}"
+    ".filter-pill,.refresh-link,.page-link,.clear-link{min-height:44px;padding:6px 12px}.room-switcher-pill,.role-switcher-pill,.jump-link{min-height:44px;padding:6px 12px}"
     ".control-group{margin-left:0;width:100%}"
     ".density-pill,.sort-pill{min-height:44px;padding:6px 12px}"
     ".action-link,.room-link,.reply-link{min-height:44px;padding:4px 8px}"
@@ -251,7 +268,7 @@ _BASE_CSS = (
     "th,td{padding:6px 8px;font-size:12px}}"
     "@media print{body{max-width:none;padding:0;background:#fff;color:#000}"
     "header{position:static;margin:0 0 12px;padding:0 0 8px}"
-    ".skip-link,nav,.room-switcher,.quick-links,.filter-bar,.pagination,.compose-form,.compose-actions,.refresh-link,.jump-link,.search-status .clear-link{display:none!important}"
+    ".skip-link,nav,.role-switcher,.room-switcher,.quick-links,.filter-bar,.pagination,.compose-form,.compose-actions,.refresh-link,.jump-link,.search-status .clear-link{display:none!important}"
     "mark.search-hit{background:#eee!important;color:#000!important;border:1px solid #999}"
     ".diag{border-color:#999}.card,.kpi-card,.room,.table-wrap{break-inside:avoid;border-color:#999}}"
 )
@@ -483,6 +500,11 @@ def normalize_search_query(raw: str | None) -> str | None:
     return cleaned[:MAX_SEARCH_QUERY_LEN]
 
 
+@lru_cache(maxsize=32)
+def _compile_search_pattern(norm_query: str) -> re.Pattern[str]:
+    return re.compile(re.escape(norm_query), re.IGNORECASE)
+
+
 def highlight_escaped_text(raw_text: str, query: str | None) -> str:
     """HTML-escape ``raw_text`` and safely wrap case-insensitive literal matches in ``<mark>``.
 
@@ -493,7 +515,7 @@ def highlight_escaped_text(raw_text: str, query: str | None) -> str:
     norm = normalize_search_query(query)
     if norm is None or not raw_text:
         return html.escape(raw_text, quote=True)
-    pattern = re.compile(re.escape(norm), re.IGNORECASE)
+    pattern = _compile_search_pattern(norm)
     parts: list[str] = []
     last = 0
     for m in pattern.finditer(raw_text):
@@ -609,6 +631,7 @@ def render_inbox_html(
     form_reply_to: str = "",
     form_room_id: str | None = None,
     allowed_room_ids: list[str] | None = None,
+    available_roles: list[str] | None = None,
 ) -> str:
     """Render a self-contained, zero-script, accessible, XSS-escaped HTML inbox page."""
     esc_role = html.escape(role, quote=True)
@@ -765,10 +788,17 @@ def render_inbox_html(
                     _count_val = _rm_mc
                 else:
                     _count_val = int(_rm.get("unread_count", 0))
+                _rm_unread = int(_rm.get("unread_count", 0))
+                _rm_unread_html = (
+                    f"<span class='room-unread-pill' aria-label='{_rm_unread} unread'>{_rm_unread} new</span>"
+                    if _rm_unread > 0
+                    else ""
+                )
                 switcher_parts.append(
                     f"<a class='filter-pill room-switcher-pill' href='{_rm_href}'{_rm_cur}>"
                     f"{html.escape(_rm_title, quote=True)}"
-                    f"<span class='room-count' aria-label='{_count_val} messages'>{_count_val}</span></a>"
+                    f"<span class='room-count' aria-label='{_count_val} messages'>{_count_val}</span>"
+                    f"{_rm_unread_html}</a>"
                 )
         room_switcher_html = (
             "<nav class='room-switcher' aria-label='Switch room'>"
@@ -843,25 +873,43 @@ def render_inbox_html(
             preview = highlight_escaped_text(raw_preview, norm_query)
             raw_status = str(row.get("delivery_status", STATUS_NOTICE))
             status = html.escape(raw_status, quote=True)
+            msg_td_cls = " class='msg-cell-reply'" if raw_reply else ""
             row_items.append(
                 f"{tr_open}<td><code class='id-chip'>{mid}</code></td>"
                 f"<td><span class='{sender_cls}'>{sender}{self_cue}</span></td>"
-                f"<td>{reply_ctx_html}{preview}</td>"
+                f"<td{msg_td_cls}>{reply_ctx_html}{preview}</td>"
                 f"<td class='muted'>{html.escape(format_utc_timestamp(row.get('created_at') or row.get('timestamp') or row.get('created_ms')), quote=True)}</td>"
                 f"<td><span class='badge'>{status}</span></td></tr>"
             )
-        empty_hint = (
-            "No messages in this room yet. Use the reply form below to post the first message."
+        empty_action = (
+            f" <a class='action-link' href='#compose'>Jump to reply form</a>"
             if can_compose and csrf_token
-            else "No messages in this room yet. Poll-only view updates on refresh."
+            else ""
+        )
+        empty_hint = (
+            "<div class='empty-state'>"
+            "<strong>No messages in this room yet.</strong>"
+            "<span>Use the reply form below to post the first message." + empty_action
+            + "</span></div>"
+            if can_compose and csrf_token
+            else (
+                "<div class='empty-state'>"
+                "<strong>No messages in this room yet.</strong>"
+                "<span>This read-only poll view updates when you refresh. New messages appear automatically on the next check.</span>"
+                "</div>"
+            )
         )
         body_rows = (
             "\n".join(row_items)
             or (
-                "<tr><td colspan='5' class='empty-cell' role='status'>No messages matched that filter. Try clearing <code>?q=</code>.</td></tr>"
+                f"<tr><td colspan='5' class='empty-cell' role='status'>"
+                f"<div class='empty-state'><strong>No messages matched that filter.</strong>"
+                f"<span>Try a different term or <a class='action-link' href='{base_room_href}'>clear <code>?q=</code></a>.</span>"
+                f"</div></td></tr>"
                 if norm_query is not None
                 else (
-                    "<tr><td colspan='5' class='empty-cell' role='status'>No messages on this page. Use Prev to return to earlier messages.</td></tr>"
+                    "<tr><td colspan='5' class='empty-cell' role='status'>"
+                    "<div class='empty-state'><strong>No messages on this page. Use Prev to return to earlier messages.</strong></div></td></tr>"
                     if norm_offset > 0
                     else f"<tr><td colspan='5' class='empty-cell' role='status'>{empty_hint}</td></tr>"
                 )
@@ -943,7 +991,7 @@ def render_inbox_html(
             f"<h2 id='room-heading'>Room: <code class='id-chip'>{esc_sel}</code></h2>"
             f"{room_switcher_html}"
             f"{filter_html}"
-            "<div class='table-wrap'><table>"
+            f"<div class='table-wrap' role='region' aria-label='Messages in room {esc_sel}' tabindex='0'><table>"
             f"<caption class='sr-only'>Messages in room {esc_sel}</caption>"
             "<thead><tr><th scope='col'>Message ID</th><th scope='col'>Sender</th>"
             "<th scope='col'>Preview</th><th scope='col'>Time (UTC)</th>"
@@ -1020,19 +1068,44 @@ def render_inbox_html(
         if la_utc and la_utc != "—":
             la_time = f"<time datetime='{la_iso}'>{la_utc}</time>" if la_iso else la_utc
             last_activity_chip = f"<span class='badge'>Last activity: {la_time}</span>"
+    room_summary_unread_cls = "badge badge-unread" if total_unread > 0 else "badge"
     room_summary_strip = (
         "<div class='room-summary-strip' role='region' aria-label='Room overview'>"
         f"<span class='badge'>Rooms: {len(rooms)}</span>"
         f"<span class='badge'>Visible messages: {visible_messages_count}</span>"
+        f"<span class='{room_summary_unread_cls}'>Unread: {total_unread}</span>"
         f"{last_activity_chip}"
         "</div>"
     )
+    role_switcher_html = ""
+    if available_roles:
+        unique_roles: list[str] = []
+        for _ar in available_roles:
+            _ar_clean = str(_ar).strip()
+            if _ar_clean and _SAFE_ID_RE.match(_ar_clean) and _ar_clean not in unique_roles:
+                unique_roles.append(_ar_clean)
+        if len(unique_roles) > 1:
+            r_parts = []
+            for _ar_clean in unique_roles:
+                _r_cur = " aria-current='true'" if _ar_clean == role else ""
+                _r_href = _build_inbox_href(_ar_clean, density=norm_density, sort=norm_sort, limit=norm_limit)
+                r_parts.append(
+                    f"<a class='filter-pill role-switcher-pill' href='{_r_href}'{_r_cur}>"
+                    f"{html.escape(_ar_clean, quote=True)}</a>"
+                )
+            role_switcher_html = (
+                "<nav class='role-switcher' aria-label='Switch role'>"
+                "<span class='filter-label'>Role:</span>"
+                + "".join(r_parts)
+                + "</nav>"
+            )
     time_chip = (
         f"<time datetime='{rendered_iso}'>{rendered_utc}</time>"
         if rendered_iso
         else rendered_utc
     )
     body = (
+        f"{role_switcher_html}"
         "<div class='pill-row' role='status' aria-label='Inbox summary'>"
         f"<span class='badge'>Role: {esc_role}</span>"
         f"<span class='badge'><span class='{_status_dot_class(esc_presence)}' aria-hidden='true'></span>Presence: {esc_presence}</span>"
@@ -1162,7 +1235,7 @@ def render_status_html(
         "</div>"
         "<details class='diag' open>"
         "<summary id='diag-heading'>Preflight Summary</summary>"
-        "<div class='diag-body'><div class='table-wrap'><table>"
+        "<div class='diag-body'><div class='table-wrap' role='region' aria-label='Operator health checks' tabindex='0'><table>"
         "<caption class='sr-only'>LDW Relay operator health checks</caption>"
         f"<tbody>{tr_html}</tbody></table></div></div></details>"
         f"{warn_html}"
@@ -1291,9 +1364,13 @@ def make_inbox_handler(messenger: Stage2Messenger, *, config: Any | None = None)
             *,
             conditional: bool = False,
         ) -> None:
-            raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode(
-                "utf-8"
-            )
+            raw = json.dumps(
+                payload,
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=True,
+                allow_nan=False,
+            ).encode("utf-8")
             etag = f'"{hashlib.sha256(raw).hexdigest()[:32]}"' if conditional else None
             if conditional and etag is not None and self._etag_matches(etag):
                 self._send_headers(

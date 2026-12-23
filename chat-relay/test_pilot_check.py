@@ -63,5 +63,24 @@ class PilotCheckTests(unittest.TestCase):
         self.assertTrue(json.loads(buf_j.getvalue())["ok"])
 
 
+    def test_table_and_json_parity_all_surfaces(self) -> None:
+        buf_t = io.StringIO()
+        buf_j = io.StringIO()
+        with redirect_stdout(buf_t):
+            rc_t = pilot_check.main(["--surface", "all", "--format", "table"])
+        with redirect_stdout(buf_j):
+            rc_j = pilot_check.main(["--surface", "all", "--format", "json"])
+        self.assertEqual(rc_t, rc_j)
+        self.assertEqual(rc_t, 0)
+        raw_json = buf_j.getvalue()
+        self.assertNotIn("NaN", raw_json)
+        self.assertNotIn("Infinity", raw_json)
+        data = json.loads(raw_json)
+        table = buf_t.getvalue()
+        for pid in data["surfaces_checked"]:
+            self.assertIn(f"Surface {pid}", table)
+        self.assertIn("PASS", table)
+
+
 if __name__ == "__main__":
     unittest.main()

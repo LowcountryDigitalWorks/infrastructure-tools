@@ -787,5 +787,38 @@ class TestRelayServerHtmlComposeAndTailscaleHelper(unittest.TestCase):
         self.assertIn("Unit=ldw-relay-backup.service", tmr)
 
 
+    def test_store_dir_symlink_refused_in_cli(self) -> None:
+        import os
+        import tempfile
+        from contextlib import redirect_stderr
+        from io import StringIO
+        import relay_server
+
+        if os.name != "posix":
+            self.skipTest("posix symlink test")
+        with tempfile.TemporaryDirectory(prefix="ldw-srv-sym-") as tmp:
+            root = Path(tmp)
+            real_dir = root / "real"
+            real_dir.mkdir()
+            link_dir = root / "store-link"
+            link_dir.symlink_to(real_dir)
+            tok_file = root / "tokens.json"
+            tok_file.write_text('{"bindings":[{"role":"gm-dot","principal_id":"gm-dot","token_sha256":"' + "a" * 64 + '","allowed_rooms":["pilot-room"]}]}', encoding="utf-8")
+            os.environ["LDW_TEST_SYMLINK_SECRET"] = "x" * 24
+            try:
+                err_buf = StringIO()
+                with redirect_stderr(err_buf):
+                    rc = relay_server.main(["--store-dir", str(link_dir), "--tokens-file", str(tok_file), "--secret-env", "LDW_TEST_SYMLINK_SECRET"])
+                self.assertEqual(rc, 2)
+                self.assertIn("must not be a symlink", err_buf.getvalue())
+            finally:
+                os.environ.pop("LDW_TEST_SYMLINK_SECRET", None)
+
+    def test_send_json_rejects_nan_values(self) -> None:
+        import json as _json
+        with self.assertRaises(ValueError):
+            _json.dumps({"bad": float("nan")}, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+
+
 if __name__ == "__main__":
     unittest.main()

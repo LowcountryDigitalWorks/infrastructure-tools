@@ -149,5 +149,25 @@ class TestHealthReport(unittest.TestCase):
         self.assertIn("error=SYMLINK_REFUSED", human)
 
 
+    def test_table_and_json_parity(self) -> None:
+        buf_t = StringIO()
+        buf_j = StringIO()
+        with redirect_stdout(buf_t):
+            rc_t = main(["--format", "table"])
+        with redirect_stdout(buf_j):
+            rc_j = main(["--format", "json"])
+        self.assertEqual(rc_t, rc_j)
+        self.assertEqual(rc_t, 0)
+        raw_json = buf_j.getvalue()
+        self.assertNotIn("NaN", raw_json)
+        self.assertNotIn("Infinity", raw_json)
+        data = json.loads(raw_json)
+        table = buf_t.getvalue()
+        self.assertIn(data["status"], table)
+        self.assertIn(f"{data['doctor']['loaded_modules']}/{data['doctor']['total_modules']} loaded", table)
+        self.assertIn(f"{data['doctor']['registry_bindings']} bindings", table)
+        self.assertIn(data["wake_authority"], table)
+
+
 if __name__ == "__main__":
     unittest.main()
