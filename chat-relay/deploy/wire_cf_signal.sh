@@ -40,6 +40,14 @@ while [[ $# -gt 0 ]]; do
 done
 
 WORKER_URL="${WORKER_URL%/}"
+if [[ -z "${WORKER_URL}" || "${WORKER_URL}" =~ [[:space:]] ]]; then
+  echo "[ERR] --url must be non-empty and contain no whitespace." >&2
+  exit 2
+fi
+if ! [[ "${ROOM_ID}" =~ ^[A-Za-z0-9._-]+$ ]]; then
+  echo "[ERR] --room must contain only letters, digits, dots, underscores, or hyphens (got '${ROOM_ID}')." >&2
+  exit 2
+fi
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 CF_ENV_FILE="${HOME}/.config/ldw-relay/cf-signal.env"

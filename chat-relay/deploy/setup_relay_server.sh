@@ -10,6 +10,7 @@
 # Usage:
 #   bash chat-relay/deploy/setup_relay_server.sh [--start] [--port 8788] [--room pilot-room]
 set -euo pipefail
+umask 077
 
 START_NOW=0
 PORT=8788
@@ -40,6 +41,16 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+if ! [[ "${PORT}" =~ ^[0-9]+$ ]] || (( PORT < 1 || PORT > 65535 )); then
+  echo "[ERR] --port must be an integer between 1 and 65535 (got '${PORT}')." >&2
+  exit 2
+fi
+
+if ! [[ "${ROOM_ID}" =~ ^[A-Za-z0-9._-]+$ ]]; then
+  echo "[ERR] --room must contain only letters, digits, dots, underscores, or hyphens (got '${ROOM_ID}')." >&2
+  exit 2
+fi
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 CONFIG_DIR="${HOME}/.config/ldw-relay"
@@ -56,7 +67,6 @@ if ! command -v python3 >/dev/null 2>&1; then
   exit 2
 fi
 
-umask 077
 mkdir -p "${CONFIG_DIR}" "${DATA_DIR}" "${SYSTEMD_DIR}"
 chmod 700 "${CONFIG_DIR}" "${DATA_DIR}"
 
