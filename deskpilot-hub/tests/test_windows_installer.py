@@ -13,6 +13,7 @@ INSTALL_PS1 = REPO_ROOT / "deploy" / "windows" / "install-deskpilot-target.ps1"
 UNINSTALL_PS1 = REPO_ROOT / "deploy" / "windows" / "uninstall-deskpilot-target.ps1"
 ROLLBACK_PS1 = REPO_ROOT / "tests" / "windows" / "test-installer-rollback-regression.ps1"
 OWNERSHIP_PS1 = REPO_ROOT / "tests" / "windows" / "test-installer-ownership-regression.ps1"
+FICTIONAL_PS1 = REPO_ROOT / "tests" / "windows" / "test-installer-fictional-regression.ps1"
 
 
 def _wheelhouse_paths() -> tuple[Path, Path]:
@@ -76,7 +77,9 @@ def test_windows_install_uninstall_rollback_fixture(tmp_path: Path):
     manifest = json.loads(
         (install_root / "install-manifest.json").read_text(encoding="utf-8-sig")
     )
-    task_name = manifest["taskName"]
+    assert manifest["manifestVersion"] == 2
+    assert manifest.get("firewallRules") == []
+    task_name = manifest["task"]["name"]
 
     task_info = subprocess.run(
         [
@@ -106,6 +109,21 @@ def test_windows_install_uninstall_rollback_fixture(tmp_path: Path):
     assert limit_check.returncode == 0
     limit_value = limit_check.stdout.strip()
     assert limit_value in {"PT0S", "00:00:00", ""}
+
+    disabled_check = subprocess.run(
+        [
+            "powershell.exe",
+            "-NoProfile",
+            "-Command",
+            f"(Get-ScheduledTask -TaskName '{task_name}').State",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert disabled_check.returncode == 0
+    assert disabled_check.stdout.strip() == "Disabled"
+    assert manifest["task"]["coldStage"] is True
 
     rollback = _run_ps(UNINSTALL_PS1, "-InstallRoot", str(install_root), "-KeepConfig")
     assert rollback.returncode == 0, rollback.stdout + rollback.stderr
@@ -165,3 +183,27 @@ def test_windows_installer_ownership_regression(tmp_path: Path):
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert "TOTAL 3/3" in result.stdout
+
+
+@pytest.mark.skipif(os.name != "nt", reason="native Windows fictional regression matrix")
+def test_windows_installer_fictional_regression(tmp_path: Path):
+    wheels, req = _wheelhouse_paths()
+    scratch = tmp_path / "fictional-scratch"
+    scratch.mkdir()
+    result = _run_ps(
+        FICTIONAL_PS1,
+        "-Installer",
+        str(INSTALL_PS1),
+        "-Uninstaller",
+        str(UNINSTALL_PS1),
+        "-WheelhouseDir",
+        str(wheels),
+        "-RequirementsPath",
+        str(req),
+        "-ScratchRoot",
+        str(scratch),
+        "-SourceRoot",
+        str(REPO_ROOT),
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "TOTAL 11/11" in result.stdout

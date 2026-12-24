@@ -27,6 +27,13 @@ The approved install must run only under normal enterprise execution policy.
 If the signed artifact cannot be verified or the policy refuses execution,
 stop. Do not change trust or execution policy or elevate to work around refusals.
 
+On **Windows PowerShell 5.1**, the default execution policy for many profiles is
+`Restricted` (scripts do not run until trust is explicit). On **PowerShell 7**,
+`RemoteSigned` is typical for local scripts. Neither environment should rely on a
+per-process `Bypass`; use an approved signed script and the publisher trust your
+release record documents. If verification fails or execution is refused, stop
+cleanly and escalate—do not bypass policy in the installer path.
+
 ## Target setup contract (review candidate)
 
 The installer uses the **fresh-bundle** storage contract: configuration,
@@ -34,7 +41,8 @@ sandbox, and token are created together below a private parent via
 `init-target --fresh-bundle`. Pre-existing or split layouts are refused.
 Neither token bytes nor credentials should be displayed or pasted into chat,
 Git, or tickets. Ambiguous receipts are a hold for inspection, not a retry.
-`install-manifest.json` records task and firewall names for scoped uninstall only.
+`install-manifest.json` (version 2) binds exact task action, principal,
+install root, and only firewall rules this run actually created.
 
 The intended signed-in Windows scheduled task uses `AtLogOn`, `Interactive`, and
 `Limited`, with unlimited `ExecutionTimeLimit` (`PT0S`). Firewall allows TCP
@@ -42,30 +50,44 @@ The intended signed-in Windows scheduled task uses `AtLogOn`, `Interactive`, and
 `pip install` and fresh `init-target` succeed; partial failures roll back
 manifest-scoped resources without deleting unrelated install roots.
 
+**Cold staging:** when immediate listener start is skipped (`-SkipTaskStart`),
+the registered task is created **disabled** so a logon trigger does not start a
+new listener until an approved activation (`Enable-ScheduledTask` / operator
+start) after cutover admission.
+
 Internal-pilot Authenticode ($0): see [PRIVATE-AUTHENTICODE-PILOT.md](./PRIVATE-AUTHENTICODE-PILOT.md).
 Offline wheel verification: see [../../packaging/README.md](../../packaging/README.md).
 
-## Lab / pilot three-step setup
+## Lab / pilot setup (approved hosts only)
 
 Use this flow only on approved pilot hosts (`PC-Office-2023`, `Plex-HTPC`, or
 isolated CI fixtures with `-FixtureInstall`).
 
-1. Provision an owner-private install root (for example `C:\LDW\Apps\DeskPilot`)
-   before running the installer. The script does not create the target bundle
+1. Provision a **private versioned** install root (for example
+   `C:\LDW\Apps\DeskPilot-Pilot-20251224-v1`) before running the installer.
+   Do not use the legacy shared `C:\LDW\Apps\DeskPilot` path when that directory
+   already holds unrelated content. The script does not create the target bundle
    paths ahead of `init-target --fresh-bundle`.
-2. Copy or checkout this repository onto the Windows PC, then open a **signed-in**
-   PowerShell prompt in `deskpilot-hub\deploy\windows`.
-3. Run:
+2. Build or copy the **hash-pinned offline wheelhouse** and
+   `requirements-offline.txt` per [packaging/README.md](../../packaging/README.md).
+3. Verify the signed `install-deskpilot-target.ps1` (see Authenticode pilot
+   doc), then from `deskpilot-hub\deploy\windows` run with **mandatory**
+   `-WheelhouseDir`, explicit `-InstallRoot`, and scoped `-TaskName` / firewall
+   names when not using `-FixtureInstall`:
 
 ```powershell
-Set-ExecutionPolicy -Scope Process Bypass
-.\install-deskpilot-target.ps1
+.\install-deskpilot-target.ps1 `
+  -WheelhouseDir 'C:\LDW\Artifacts\deskpilot-wheelhouse\wheels' `
+  -RequirementsPath 'C:\LDW\Artifacts\deskpilot-wheelhouse\requirements-offline.txt' `
+  -InstallRoot 'C:\LDW\Apps\DeskPilot-Pilot-20251224-v1' `
+  -TaskName 'LDW-DeskPilot-Pilot-PC-Office-2023' `
+  -FirewallRuleName 'LDW-DeskPilot-Pilot-PC-Office-2023' `
+  -FirewallRuleDisplayName 'LDW DeskPilot Pilot PC-Office-2023 8741'
 ```
 
-4. On the hub host (`ldw-beats-01`), copy the generated token from
-   `C:\LDW\Apps\DeskPilot\target\token` into a local `0600` token file and enable
-   the matching entry in `targets.json`. Do not paste the token into chat, Git,
-   or tickets.
+4. On the hub host (`ldw-beats-01`), copy the generated token from the install
+   root `target\token` into a local `0600` token file and enable the matching
+   entry in `targets.json`. Do not paste the token into chat, Git, or tickets.
 
 Token and config ACLs are applied by private file writes (owner-only NTFS), not
 by separate `icacls` username grants.
@@ -89,10 +111,10 @@ Elevated operations stay fail-closed until you pass explicit allowlists:
 deskpilot-hub target-serve `
   --host 100.x.y.z `
   --port 8741 `
-  --token-file C:\LDW\Apps\DeskPilot\target\token `
-  --sandbox-dir C:\LDW\Apps\DeskPilot\target\sandbox `
+  --token-file C:\LDW\Apps\DeskPilot-Pilot-20251224-v1\target\token `
+  --sandbox-dir C:\LDW\Apps\DeskPilot-Pilot-20251224-v1\target\sandbox `
   --allowed-services "ServiceName" `
-  --allowed-read-roots "C:\LDW\Apps\DeskPilot\target\sandbox"
+  --allowed-read-roots "C:\LDW\Apps\DeskPilot-Pilot-20251224-v1\target\sandbox"
 ```
 
 Empty `--allowed-services` or `--allowed-read-roots` refuses those elevated
@@ -100,11 +122,12 @@ operations.
 
 ## Rollback and uninstall
 
-Scoped uninstall reads `install-manifest.json` and removes only the recorded
-task and firewall rule names:
+Scoped uninstall **requires** `install-manifest.json` version 2 at the install
+root. It refuses missing or malformed manifests and never falls back to default
+task, firewall, or root cleanup. Pass the exact install root:
 
 ```powershell
-.\uninstall-deskpilot-target.ps1
+.\uninstall-deskpilot-target.ps1 -InstallRoot 'C:\LDW\Apps\DeskPilot-Pilot-20251224-v1'
 ```
 
 Do not run uninstall against an unrelated pilot installation. Rollback to a prior

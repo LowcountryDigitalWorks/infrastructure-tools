@@ -684,7 +684,12 @@ try {
         -DontStopIfGoingOnBatteries `
         -StartWhenAvailable `
         -ExecutionTimeLimit (New-TimeSpan -Seconds 0)
-    Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger @($logon) -Principal $principal -Settings $settings | Out-Null
+    $coldStage = [bool]$SkipTaskStart
+    if ($coldStage) {
+        Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger @($logon) -Principal $principal -Settings $settings -Disable | Out-Null
+    } else {
+        Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger @($logon) -Principal $principal -Settings $settings | Out-Null
+    }
     Assert-LastExitCode "scheduled task registration"
     $ownership.CreatedResources.Add([ordered]@{ type = "scheduled_task"; name = $TaskName }) | Out-Null
 
@@ -694,19 +699,43 @@ try {
     Assert-InstallManifestWritable -Ownership $ownership -ManifestPath $manifestPath
     Register-IntendedFile -Ownership $ownership -Path $manifestPath
 
-    $manifest = @{
+    $firewallRules = @()
+    if (-not $SkipFirewall) {
+        $firewallRules = @(
+            [ordered]@{
+                name = $FirewallRuleName
+                displayName = $FirewallRuleDisplayName
+                createdByInstall = $true
+            }
+        )
+    }
+    $manifestObject = [ordered]@{
+        manifestVersion = 2
         installRoot = $InstallRoot
-        taskName = $TaskName
-        firewallRuleName = $FirewallRuleName
-        firewallRuleDisplayName = $FirewallRuleDisplayName
-        ruleName = $FirewallRuleDisplayName
+        task = [ordered]@{
+            name = $TaskName
+            coldStage = $coldStage
+            enabled = (-not $coldStage)
+            action = [ordered]@{
+                executable = $hubExe
+                arguments = $argList
+                workingDirectory = $InstallRoot
+            }
+            principal = [ordered]@{
+                userId = $env:USERNAME
+                logonType = "Interactive"
+                runLevel = "Limited"
+            }
+        }
+        firewallRules = $firewallRules
         bindHost = $tailscaleIp
         port = $Port
         installedAt = (Get-Date).ToUniversalTime().ToString("o")
         fixtureInstall = [bool]$FixtureInstall
         wheelhouseDir = $WheelhouseDir
         requirementsPath = $RequirementsPath
-    } | ConvertTo-Json -Depth 4
+    }
+    $manifest = ($manifestObject | ConvertTo-Json -Depth 6)
     $utf8NoBom = New-Object System.Text.UTF8Encoding $false
     [System.IO.File]::WriteAllText($manifestPath, $manifest, $utf8NoBom)
     Mark-ProvenCreatedFile -Ownership $ownership -Path $manifestPath
