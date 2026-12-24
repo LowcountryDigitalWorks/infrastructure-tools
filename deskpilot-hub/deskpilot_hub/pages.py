@@ -49,13 +49,14 @@ STYLE = """
   --surface: #ffffff;
   --text: #18181b;
   --muted: #52525b;
-  --border: #d4d4d8;
-  --accent: #4f46e5;
+  --border: #71717a;
+  --accent: #3730a3;
   --accent-text: #ffffff;
+  --focus: #4338ca;
   --secondary-bg: #e4e4e7;
   --secondary-text: #18181b;
-  --danger: #b91c1c;
-  --ok: #15803d;
+  --danger: #991b1b;
+  --ok: #14532d;
   --shadow: 0 8px 24px rgba(24, 24, 27, .08);
 }
 html[data-theme="dark"] {
@@ -64,13 +65,14 @@ html[data-theme="dark"] {
   --surface: #18181b;
   --text: #fafafa;
   --muted: #a1a1aa;
-  --border: #3f3f46;
-  --accent: #818cf8;
-  --accent-text: #09090b;
+  --border: #a1a1aa;
+  --accent: #c7d2fe;
+  --accent-text: #18181b;
+  --focus: #a5b4fc;
   --secondary-bg: #27272a;
   --secondary-text: #fafafa;
-  --danger: #f87171;
-  --ok: #4ade80;
+  --danger: #fecaca;
+  --ok: #bbf7d0;
   --shadow: 0 8px 28px rgba(0, 0, 0, .45);
 }
 @media (prefers-color-scheme: dark) {
@@ -80,26 +82,31 @@ html[data-theme="dark"] {
     --surface: #18181b;
     --text: #fafafa;
     --muted: #a1a1aa;
-    --border: #3f3f46;
-    --accent: #818cf8;
-    --accent-text: #09090b;
+    --border: #a1a1aa;
+    --accent: #c7d2fe;
+    --accent-text: #18181b;
+    --focus: #a5b4fc;
     --secondary-bg: #27272a;
     --secondary-text: #fafafa;
-    --danger: #f87171;
-    --ok: #4ade80;
+    --danger: #fecaca;
+    --ok: #bbf7d0;
     --shadow: 0 8px 28px rgba(0, 0, 0, .45);
   }
 }
 body { font-family: ui-sans-serif, system-ui, sans-serif; margin: 0; background: var(--bg); color: var(--text); }
 main { max-width: 44rem; margin: 1.2rem auto; padding: 0 1rem 3rem; }
-.card { background: var(--surface); border: 1px solid var(--border); border-radius: 16px; padding: 1.2rem 1.1rem; box-shadow: var(--shadow); margin-bottom: 1rem; }
+.card { background: var(--surface); border: 1px solid var(--border); border-radius: 16px; padding: 1.2rem 1.1rem; box-shadow: var(--shadow); margin-bottom: 1rem; overflow-wrap: anywhere; }
 h1 { font-size: 1.4rem; margin: 0 0 .6rem; }
 h2 { font-size: 1.1rem; margin: 0 0 .6rem; }
 p { line-height: 1.45; }
 .muted { color: var(--muted); }
 label { display: block; margin: 1rem 0 .35rem; font-weight: 600; }
 input[type=password], input[type=text], select { width: 100%; box-sizing: border-box; padding: .7rem; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); color: var(--text); }
-button, .button { display: inline-block; margin-top: .7rem; padding: .7rem 1rem; border: 0; border-radius: 10px; background: var(--accent); color: var(--accent-text); font-weight: 700; text-decoration: none; }
+button, .button { display: inline-block; margin-top: .7rem; padding: .7rem 1rem; min-height: 44px; box-sizing: border-box; border: 0; border-radius: 10px; background: var(--accent); color: var(--accent-text); font-weight: 700; text-decoration: none; }
+:is(a, button, input, select):focus-visible { outline: 3px solid var(--focus, var(--accent)); outline-offset: 2px; }
+@media (forced-colors: active) {
+  :is(a, button, input, select):focus-visible { outline-color: Highlight; }
+}
 .secondary { background: var(--secondary-bg); color: var(--secondary-text); }
 .danger { background: var(--danger); color: #fff; }
 .row { display: flex; gap: .6rem; flex-wrap: wrap; align-items: center; }
@@ -107,7 +114,7 @@ nav.quick { display: flex; gap: .5rem; flex-wrap: wrap; margin-bottom: 1rem; ali
 nav.quick a { background: var(--secondary-bg); color: var(--secondary-text); padding: .45rem .7rem; border-radius: 999px; text-decoration: none; font-weight: 600; font-size: .92rem; }
 nav.quick .theme-picker { margin-left: auto; display: flex; gap: .35rem; align-items: center; }
 nav.quick .theme-picker label { margin: 0; font-size: .85rem; font-weight: 600; }
-nav.quick .theme-picker select { width: auto; min-width: 7rem; padding: .35rem .5rem; margin: 0; font-size: .85rem; }
+nav.quick .theme-picker select { width: auto; min-width: 7rem; min-height: 44px; padding: .35rem .5rem; margin: 0; font-size: .85rem; box-sizing: border-box; }
 @media (max-width: 480px) {
   nav.quick .theme-picker { margin-left: 0; width: 100%; justify-content: flex-start; }
   main { padding: 0 .75rem 2.5rem; }

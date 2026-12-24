@@ -1,6 +1,7 @@
 """Native Windows installer fixture tests (separate from pytest-only mocks on Linux)."""
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 from pathlib import Path
@@ -10,8 +11,6 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[1]
 INSTALL_PS1 = REPO_ROOT / "deploy" / "windows" / "install-deskpilot-target.ps1"
 UNINSTALL_PS1 = REPO_ROOT / "deploy" / "windows" / "uninstall-deskpilot-target.ps1"
-TASK_NAME = "LDW-DeskPilot-Target"
-RULE_NAME = "LDW DeskPilot Target 8741"
 
 
 def _run_ps(script: Path, *args: str) -> subprocess.CompletedProcess[str]:
@@ -42,18 +41,23 @@ def test_windows_install_uninstall_rollback_fixture(tmp_path: Path):
         bind_host,
         "-SkipFirewall",
         "-SkipTaskStart",
+        "-FixtureInstall",
     )
     assert result.returncode == 0, result.stdout + result.stderr
     token_file = install_root / "target" / "token"
     assert token_file.is_file()
+    assert (install_root / "target" / "target.json").is_file()
     assert (install_root / ".venv" / "Scripts" / "deskpilot-hub.exe").is_file()
+
+    manifest = json.loads((install_root / "install-manifest.json").read_text(encoding="utf-8"))
+    task_name = manifest["taskName"]
 
     task_info = subprocess.run(
         [
             "powershell.exe",
             "-NoProfile",
             "-Command",
-            f"(Get-ScheduledTask -TaskName '{TASK_NAME}' -ErrorAction Stop).Principal.LogonType",
+            f"(Get-ScheduledTask -TaskName '{task_name}' -ErrorAction Stop).Principal.LogonType",
         ],
         capture_output=True,
         text=True,
@@ -67,7 +71,7 @@ def test_windows_install_uninstall_rollback_fixture(tmp_path: Path):
             "powershell.exe",
             "-NoProfile",
             "-Command",
-            f"(Get-ScheduledTask -TaskName '{TASK_NAME}' | Get-ScheduledTaskInfo).ExecutionTimeLimit",
+            f"(Get-ScheduledTask -TaskName '{task_name}' | Get-ScheduledTaskInfo).ExecutionTimeLimit",
         ],
         capture_output=True,
         text=True,
@@ -77,16 +81,13 @@ def test_windows_install_uninstall_rollback_fixture(tmp_path: Path):
     limit_value = limit_check.stdout.strip()
     assert limit_value in {"PT0S", "00:00:00", ""}
 
-    manifest = install_root / "install-manifest.json"
-    assert manifest.is_file()
-
     rollback = _run_ps(UNINSTALL_PS1, "-InstallRoot", str(install_root), "-KeepConfig")
     assert rollback.returncode == 0, rollback.stdout + rollback.stderr
     assert install_root.is_dir()
     assert token_file.is_file()
 
     task_gone = subprocess.run(
-        ["powershell.exe", "-NoProfile", "-Command", f"Get-ScheduledTask -TaskName '{TASK_NAME}'"],
+        ["powershell.exe", "-NoProfile", "-Command", f"Get-ScheduledTask -TaskName '{task_name}'"],
         capture_output=True,
         text=True,
         timeout=30,

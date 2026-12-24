@@ -227,6 +227,7 @@ def _windows_acl_is_private(path: Path) -> bool:
 
 
 def write_private_file(path: Path, data: bytes | str) -> None:
+    """Stage a verified private file, then atomically publish complete bytes."""
     payload = data.encode("utf-8") if isinstance(data, str) else data
     _ensure_private_dir_for_write(path.parent)
     if path.exists():
@@ -237,28 +238,34 @@ def write_private_file(path: Path, data: bytes | str) -> None:
         dir=path.parent,
     )
     temp_path = Path(temp_name)
+    published = False
     try:
-        os.write(fd, payload)
-        os.close(fd)
-        fd = -1
         if os.name == "nt":
             _windows_owner_only_acl(temp_path)
         else:
-            os.chmod(temp_path, 0o600)
+            os.fchmod(fd, 0o600)
+        require_private_file(temp_path)
+        unwritten = memoryview(payload)
+        while unwritten:
+            count = os.write(fd, unwritten)
+            if not 0 < count <= len(unwritten):
+                raise OSError("PRIVATE_FILE_WRITE_INCOMPLETE")
+            unwritten = unwritten[count:]
+        os.fsync(fd)
+        closing_fd, fd = fd, -1
+        os.close(closing_fd)
         os.replace(temp_path, path)
-        temp_path = None  # type: ignore[assignment]
+        published = True
     finally:
-        if fd >= 0:
-            os.close(fd)
-        if temp_path is not None and temp_path.exists():
-            try:
-                temp_path.unlink()
-            except OSError:
-                pass
-    if os.name == "nt":
-        _windows_owner_only_acl(path)
-    else:
-        os.chmod(path, 0o600)
+        try:
+            if fd >= 0:
+                os.close(fd)
+        finally:
+            if not published:
+                try:
+                    temp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
 
 def require_private_file(path: Path) -> None:

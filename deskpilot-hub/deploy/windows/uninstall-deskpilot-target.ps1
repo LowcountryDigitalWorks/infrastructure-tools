@@ -25,7 +25,8 @@ function Assert-LastExitCode {
 
 $manifestPath = Join-Path $InstallRoot "install-manifest.json"
 $taskName = "LDW-DeskPilot-Target"
-$ruleName = "LDW DeskPilot Target 8741"
+$ruleDisplayName = "LDW DeskPilot Target 8741"
+$ruleInternalName = "LDW-DeskPilot-Target"
 
 if (Test-Path -LiteralPath $manifestPath) {
     $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
@@ -33,7 +34,9 @@ if (Test-Path -LiteralPath $manifestPath) {
         throw "Manifest install root does not match -InstallRoot. Refusing cleanup."
     }
     if ($manifest.taskName) { $taskName = [string]$manifest.taskName }
-    if ($manifest.ruleName) { $ruleName = [string]$manifest.ruleName }
+    if ($manifest.firewallRuleDisplayName) { $ruleDisplayName = [string]$manifest.firewallRuleDisplayName }
+    elseif ($manifest.ruleName) { $ruleDisplayName = [string]$manifest.ruleName }
+    if ($manifest.firewallRuleName) { $ruleInternalName = [string]$manifest.firewallRuleName }
 }
 
 $task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
@@ -48,7 +51,8 @@ if ($task) {
     Unregister-ScheduledTask -TaskName $taskName -Confirm:$false
 }
 
-Get-NetFirewallRule -DisplayName $ruleName -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+Get-NetFirewallRule -Name $ruleInternalName -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+Get-NetFirewallRule -DisplayName $ruleDisplayName -ErrorAction SilentlyContinue | Remove-NetFirewallRule
 
 if (-not $KeepConfig -and (Test-Path -LiteralPath $InstallRoot)) {
     Remove-Item -LiteralPath $InstallRoot -Recurse -Force

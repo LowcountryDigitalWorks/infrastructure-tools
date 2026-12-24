@@ -28,7 +28,7 @@ from deskpilot_hub.crypto_util import (
 from deskpilot_hub.errors import HubError
 from deskpilot_hub.http_server import serve
 from deskpilot_hub.owner_auth import mint_setup_link, set_passphrase_from_cli
-from deskpilot_hub.target_agent import init_target, parse_csv_list, serve_target
+from deskpilot_hub.target_agent import generate_target_token, init_target, parse_csv_list, serve_target
 
 STARTER_TARGETS = {
     "targets": [
@@ -120,6 +120,11 @@ def build_parser() -> argparse.ArgumentParser:
     init_target_cmd.add_argument("--config-dir", required=True)
     init_target_cmd.add_argument("--sandbox-dir", required=True)
     init_target_cmd.add_argument("--token-out", required=True)
+    init_target_cmd.add_argument(
+        "--fresh-bundle",
+        action="store_true",
+        help="create a new private target bundle without replacing an existing target",
+    )
 
     target_serve = sub.add_parser("target-serve", help="serve the fail-closed target agent")
     target_serve.add_argument("--host", default="127.0.0.1")
@@ -166,11 +171,26 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({"state": "PASSPHRASE_UPDATED"}, sort_keys=True))
             return 0
         if args.command == "init-target":
-            result = init_target(
-                Path(args.config_dir).expanduser(),
-                Path(args.sandbox_dir).expanduser(),
-                Path(args.token_out).expanduser(),
-            )
+            paths = tuple(Path(p).expanduser() for p in (args.config_dir, args.sandbox_dir, args.token_out))
+            if args.fresh_bundle:
+                from deskpilot_hub.target_bootstrap_storage import CommitUnconfirmed, create_target_bundle
+
+                try:
+                    result = create_target_bundle(*paths, generate_target_token() + "\n")
+                except CommitUnconfirmed as exc:
+                    raise HubError(
+                        "TARGET_COMMIT_UNCONFIRMED",
+                        "Inspect the existing target; do not retry setup.",
+                    ) from exc
+                except FileExistsError as exc:
+                    raise HubError("TARGET_ALREADY_EXISTS", "Existing target was not replaced.") from exc
+                except (OSError, ValueError) as exc:
+                    raise HubError(
+                        "TARGET_SETUP_REFUSED",
+                        "Fresh setup requires supported storage, a private parent, and bundled paths.",
+                    ) from exc
+            else:
+                result = init_target(*paths)
             print(json.dumps({"state": "TARGET_INITIALIZED", **result}, sort_keys=True))
             return 0
         if args.command == "target-serve":

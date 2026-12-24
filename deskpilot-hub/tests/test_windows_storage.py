@@ -54,3 +54,9 @@ def test_windows_installer_script_declares_signed_in_task_contract():
     assert "ExecutionTimeLimit" in text
     assert "Assert-LastExitCode" in text
     assert "install-manifest.json" in text
+    assert "Initialize-DeskPilotFreshTarget" in text
+    assert "--fresh-bundle" in text
+    assert "Assert-DeskPilotTaskAbsent" in text
+    assert "Invoke-DeskPilotNative" in text
+    assert "Register-ScheduledTask" in text
+    assert "-Force" not in text.split("Register-ScheduledTask", 1)[1].split("Out-Null", 1)[0]
