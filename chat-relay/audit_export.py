@@ -121,7 +121,7 @@ def verify_audit_bundle(bundle: dict[str, Any]) -> None:
 def dumps_audit_bundle(bundle: dict[str, Any]) -> str:
     """Serialize a verified audit bundle as canonical JSON text."""
     verify_audit_bundle(bundle)
-    return json.dumps(bundle, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return canonical_json(bundle)
 
 
 def compute_section_digests(bundle: dict[str, Any]) -> dict[str, str]:
