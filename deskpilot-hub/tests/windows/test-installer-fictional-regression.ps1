@@ -59,8 +59,15 @@ function Invoke-Uninstall {
     param([string]$InstallRoot, [switch]$KeepConfig)
     $params = @{ InstallRoot = $InstallRoot }
     if ($KeepConfig) { $params.KeepConfig = $true }
-    & $Uninstaller @params 2>&1 | Out-Null
-    return ($LASTEXITCODE -eq 0)
+    try {
+        & $Uninstaller @params 2>&1 | Out-Null
+        if ($null -ne $LASTEXITCODE -and $LASTEXITCODE -ne 0) {
+            return $false
+        }
+        return $true
+    } catch {
+        return $false
+    }
 }
 
 function Invoke-UninstallExpectRefusal {
