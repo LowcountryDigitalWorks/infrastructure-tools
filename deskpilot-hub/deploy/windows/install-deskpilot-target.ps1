@@ -5,12 +5,9 @@
 
 .DESCRIPTION
   Creates a local venv, installs deskpilot-hub, initializes a fail-closed target
-  token with owner-only NTFS ACLs, binds later to the machine Tailscale IPv4,
-  registers the LDW-DeskPilot-Target scheduled task for the signed-in interactive
-  user only (At log on, LogonType Interactive, RunLevel Limited — not SYSTEM or
-  At startup before sign-in). Optional firewall rule is scoped to 100.64.0.0/10
-  TCP 8741. Does not print or copy the token. Run as the normal signed-in owner,
-  not elevated Administrator, when firewall/task APIs allow it.
+  token with owner-only NTFS ACLs, then registers firewall and scheduled task
+  only after package installation and init-target succeed. Roll back task/firewall
+  on partial failure without deleting an unrelated install root.
 #>
 [CmdletBinding()]
 param(
@@ -24,15 +21,35 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+function Assert-LastExitCode {
+    param([string]$Step)
+    if ($LASTEXITCODE -ne 0) {
+        throw "$Step failed with exit code $LASTEXITCODE."
+    }
+}
+
+function Invoke-Rollback {
+    param(
+        [string]$TaskName,
+        [string]$RuleName,
+        [bool]$FirewallRegistered
+    )
+    if ($TaskName) {
+        $existing = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+        if ($existing) {
+            Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
+        }
+    }
+    if ($FirewallRegistered -and $RuleName) {
+        Get-NetFirewallRule -DisplayName $RuleName -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+    }
+}
+
 function Get-Python {
     foreach ($candidate in @("py -3.14", "py -3", "python")) {
-        try {
-            $exe = $candidate.Split(" ")[0]
-            if (Get-Command $exe -ErrorAction SilentlyContinue) {
-                return $candidate
-            }
-        } catch {
-            continue
+        $exe = $candidate.Split(" ")[0]
+        if (Get-Command $exe -ErrorAction SilentlyContinue) {
+            return $candidate
         }
     }
     throw "Python 3.14+ was not found on PATH."
@@ -62,54 +79,92 @@ $configDir = Join-Path $InstallRoot "target"
 $sandboxDir = Join-Path $configDir "sandbox"
 $tokenFile = Join-Path $configDir "token"
 $hubExe = Join-Path $venv "Scripts\deskpilot-hub.exe"
+$manifestPath = Join-Path $InstallRoot "install-manifest.json"
+$taskName = "LDW-DeskPilot-Target"
+$ruleName = "LDW DeskPilot Target 8741"
+$firewallRegistered = $false
+$taskRegistered = $false
 
 New-Item -ItemType Directory -Force -Path $InstallRoot | Out-Null
 New-Item -ItemType Directory -Force -Path $configDir | Out-Null
 New-Item -ItemType Directory -Force -Path $sandboxDir | Out-Null
 
-if (-not (Test-Path $venv)) {
-    if ($python -eq "py -3.14") {
-        & py -3.14 -m venv $venv
-    } elseif ($python -eq "py -3") {
-        & py -3 -m venv $venv
-    } else {
-        & python -m venv $venv
+try {
+    if (-not (Test-Path $venv)) {
+        if ($python -eq "py -3.14") {
+            & py -3.14 -m venv $venv
+        } elseif ($python -eq "py -3") {
+            & py -3 -m venv $venv
+        } else {
+            & python -m venv $venv
+        }
+        Assert-LastExitCode "venv creation"
     }
-}
 
-$pip = Join-Path $venv "Scripts\pip.exe"
-& $pip install --upgrade pip
-& $pip install $SourceRoot
+    $pip = Join-Path $venv "Scripts\pip.exe"
+    & $pip install --upgrade pip
+    Assert-LastExitCode "pip upgrade"
+    & $pip install $SourceRoot
+    Assert-LastExitCode "pip install deskpilot-hub"
 
-if (-not (Test-Path $tokenFile)) {
-    & $hubExe init-target --config-dir $configDir --sandbox-dir $sandboxDir --token-out $tokenFile
-}
+    if (-not (Test-Path $hubExe)) {
+        throw "deskpilot-hub.exe was not installed under $venv"
+    }
 
-if ($BindHost) {
-    $tailscaleIp = $BindHost
-} else {
-    $tailscaleIp = Get-TailscaleIPv4
-}
+    if (-not (Test-Path $tokenFile)) {
+        & $hubExe init-target --config-dir $configDir --sandbox-dir $sandboxDir --token-out $tokenFile
+        Assert-LastExitCode "init-target"
+    }
 
-$ruleName = "LDW DeskPilot Target 8741"
-if (-not $SkipFirewall) {
-    Get-NetFirewallRule -DisplayName $ruleName -ErrorAction SilentlyContinue | Remove-NetFirewallRule
-    New-NetFirewallRule -DisplayName $ruleName -Direction Inbound -Action Allow -Protocol TCP -LocalPort $Port -RemoteAddress "100.64.0.0/10" | Out-Null
-}
+    if ($BindHost) {
+        $tailscaleIp = $BindHost
+    } else {
+        $tailscaleIp = Get-TailscaleIPv4
+    }
 
-$taskName = "LDW-DeskPilot-Target"
-$argList = "target-serve --host $tailscaleIp --port $Port --token-file `"$tokenFile`" --sandbox-dir `"$sandboxDir`""
-$action = New-ScheduledTaskAction -Execute $hubExe -Argument $argList -WorkingDirectory $InstallRoot
-$logon = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
-$principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
-$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
-Register-ScheduledTask -TaskName $taskName -Action $action -Trigger @($logon) -Principal $principal -Settings $settings -Force | Out-Null
-if (-not $SkipTaskStart) {
-    Start-ScheduledTask -TaskName $taskName
+    if (-not $SkipFirewall) {
+        Get-NetFirewallRule -DisplayName $ruleName -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+        New-NetFirewallRule -DisplayName $ruleName -Direction Inbound -Action Allow -Protocol TCP -LocalPort $Port -RemoteAddress "100.64.0.0/10" | Out-Null
+        Assert-LastExitCode "firewall rule"
+        $firewallRegistered = $true
+    }
+
+    $argList = "target-serve --host $tailscaleIp --port $Port --token-file `"$tokenFile`" --sandbox-dir `"$sandboxDir`" --allow-wildcard-bind"
+    $action = New-ScheduledTaskAction -Execute $hubExe -Argument $argList -WorkingDirectory $InstallRoot
+    $logon = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+    $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
+    $settings = New-ScheduledTaskSettingsSet `
+        -AllowStartIfOnBatteries `
+        -DontStopIfGoingOnBatteries `
+        -StartWhenAvailable `
+        -ExecutionTimeLimit (New-TimeSpan -Seconds 0)
+    Register-ScheduledTask -TaskName $taskName -Action $action -Trigger @($logon) -Principal $principal -Settings $settings -Force | Out-Null
+    Assert-LastExitCode "scheduled task registration"
+    $taskRegistered = $true
+
+    $manifest = @{
+        installRoot = $InstallRoot
+        taskName = $taskName
+        ruleName = $ruleName
+        bindHost = $tailscaleIp
+        port = $Port
+        installedAt = (Get-Date).ToUniversalTime().ToString("o")
+    } | ConvertTo-Json -Depth 4
+    Set-Content -LiteralPath $manifestPath -Value $manifest -Encoding UTF8
+
+    if (-not $SkipTaskStart) {
+        Start-ScheduledTask -TaskName $taskName
+        Assert-LastExitCode "scheduled task start"
+    }
+} catch {
+    if ($taskRegistered -or $firewallRegistered) {
+        Invoke-Rollback -TaskName $taskName -RuleName $ruleName -FirewallRegistered $firewallRegistered
+    }
+    throw
 }
 
 Write-Output "DeskPilot target installed."
 Write-Output "Install root: $InstallRoot"
 Write-Output "Bind address: $tailscaleIp`:$Port"
 Write-Output "Token file ACL: owner-only (token value is not displayed)."
-Write-Output "Scheduled task: $taskName (At log on, Interactive, Limited, user $env:USERNAME)"
+Write-Output "Scheduled task: $taskName (At log on, Interactive, Limited, ExecutionTimeLimit unlimited, user $env:USERNAME)"

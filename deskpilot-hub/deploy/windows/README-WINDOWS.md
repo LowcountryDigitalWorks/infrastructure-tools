@@ -23,8 +23,15 @@ Set-ExecutionPolicy -Scope Process Bypass
 
 The scheduled task `LDW-DeskPilot-Target` starts the agent **when you sign in**
 (`At log on` trigger, `LogonType Interactive`, `RunLevel Limited`, your Windows
-user). It does not run at startup before anyone is signed in. The Windows
+user). Task `ExecutionTimeLimit` is **unlimited** (`PT0S`), not the default
+72-hour cap. Firewall and task registration run **only after** `pip install` and
+`init-target` succeed; partial failures roll back the task/rule without deleting
+unrelated install roots. `install-manifest.json` records the install for safe
+uninstall. It does not run at startup before anyone is signed in. The Windows
 Firewall rule allows TCP `8741` only from `100.64.0.0/10`.
+
+Internal-pilot Authenticode ($0): see [PRIVATE-AUTHENTICODE-PILOT.md](./PRIVATE-AUTHENTICODE-PILOT.md).
+Offline wheel verification: see [../../packaging/README.md](../../packaging/README.md).
 
 Token and config ACLs are applied by `deskpilot-hub init-target` / private file
 writes (owner-only NTFS), not by separate `icacls` username grants.

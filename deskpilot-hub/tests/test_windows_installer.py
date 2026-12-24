@@ -62,6 +62,24 @@ def test_windows_install_uninstall_rollback_fixture(tmp_path: Path):
     assert task_info.returncode == 0
     assert task_info.stdout.strip() == "Interactive"
 
+    limit_check = subprocess.run(
+        [
+            "powershell.exe",
+            "-NoProfile",
+            "-Command",
+            f"(Get-ScheduledTask -TaskName '{TASK_NAME}' | Get-ScheduledTaskInfo).ExecutionTimeLimit",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert limit_check.returncode == 0
+    limit_value = limit_check.stdout.strip()
+    assert limit_value in {"PT0S", "00:00:00", ""}
+
+    manifest = install_root / "install-manifest.json"
+    assert manifest.is_file()
+
     rollback = _run_ps(UNINSTALL_PS1, "-InstallRoot", str(install_root), "-KeepConfig")
     assert rollback.returncode == 0, rollback.stdout + rollback.stderr
     assert install_root.is_dir()

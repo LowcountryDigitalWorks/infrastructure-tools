@@ -51,3 +51,6 @@ def test_windows_installer_script_declares_signed_in_task_contract():
     assert "AtStartup" not in text
     assert "LogonType Interactive" in text
     assert "RunLevel Limited" in text
+    assert "ExecutionTimeLimit" in text
+    assert "Assert-LastExitCode" in text
+    assert "install-manifest.json" in text
