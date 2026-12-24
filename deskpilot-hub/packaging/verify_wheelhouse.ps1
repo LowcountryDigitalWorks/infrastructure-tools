@@ -19,7 +19,7 @@ $errors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($installer, [ref]$tokens, [ref]$errors)
 if ($errors.Count -gt 0) { throw "Installer parse failed" }
 foreach ($name in @(
-        'Get-WheelPrefixFromDist', 'Find-WheelForRequirement', 'Test-OfflineWheelhouseManifest')) {
+        'Get-Sha256HexOfFile', 'Get-WheelPrefixFromDist', 'Find-WheelForRequirement', 'Test-OfflineWheelhouseManifest')) {
     $found = @($ast.FindAll({
             param($node)
             $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq $name
