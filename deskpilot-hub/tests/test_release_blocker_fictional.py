@@ -35,7 +35,7 @@ def test_pilot_doc_non_exportable_no_localmachine_root() -> None:
         "firewallRules",
         "coldStage",
         "Register-ScheduledTask",
-        "-Disable",
+        "Disable-ScheduledTask",
     ],
 )
 def test_install_script_release_blocker_markers(needle: str) -> None:

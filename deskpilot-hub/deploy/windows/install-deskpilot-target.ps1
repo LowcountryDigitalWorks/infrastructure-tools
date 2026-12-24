@@ -685,12 +685,12 @@ try {
         -StartWhenAvailable `
         -ExecutionTimeLimit (New-TimeSpan -Seconds 0)
     $coldStage = [bool]$SkipTaskStart
-    if ($coldStage) {
-        Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger @($logon) -Principal $principal -Settings $settings -Disable | Out-Null
-    } else {
-        Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger @($logon) -Principal $principal -Settings $settings | Out-Null
-    }
+    Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger @($logon) -Principal $principal -Settings $settings | Out-Null
     Assert-LastExitCode "scheduled task registration"
+    if ($coldStage) {
+        Disable-ScheduledTask -TaskName $TaskName | Out-Null
+        Assert-LastExitCode "scheduled task cold-stage disable"
+    }
     $ownership.CreatedResources.Add([ordered]@{ type = "scheduled_task"; name = $TaskName }) | Out-Null
 
     Invoke-SimulatedFailure -Stage "AfterTask"
