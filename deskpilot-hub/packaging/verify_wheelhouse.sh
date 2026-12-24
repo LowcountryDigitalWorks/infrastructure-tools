@@ -10,5 +10,5 @@ if [[ ! -f "${REQ}" ]]; then
   exit 1
 fi
 
-python3 -m pip install --no-index --find-links "${WHEELS}" --require-hashes -r "${REQ}"
+python -m pip install --no-index --find-links "${WHEELS}" --require-hashes -r "${REQ}"
 echo "Offline hash-pinned wheel install verified."

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import subprocess
 import sys
@@ -25,19 +26,55 @@ def wheel_hashes(wheel_path: Path) -> tuple[str, str]:
     return f"sha256:{digest}", digest
 
 
+def parse_wheel_filename(path: Path) -> tuple[str, str]:
+    """Return (normalized distribution name, version) from a wheel file name."""
+    name = path.name
+    if not name.endswith(".whl"):
+        raise ValueError(f"not a wheel: {name}")
+    body = name[: -len(".whl")]
+    head, _pyver, _abi, _platform = body.rsplit("-", 3)
+    dist, version = head.rsplit("-", 1)
+    return dist.replace("_", "-"), version
+
+
 def format_offline_requirements(package: str, version: str, hash_algo: str) -> str:
     """pip --require-hashes format: requirement line continued with backslash, then --hash."""
+    return format_offline_requirements_bundle([(package, version, hash_algo)])
+
+
+def format_offline_requirements_bundle(entries: list[tuple[str, str, str]]) -> str:
+    """One pip requirement block per (name, version), sorted by name then version."""
     lines = [
         "# Offline wheelhouse for deskpilot-hub (regenerate via packaging/build_wheelhouse.py)",
-        f"{package}=={version} \\",
-        f"    --hash={hash_algo}",
     ]
+    ordered: dict[tuple[str, str], list[str]] = {}
+    for dist, version, algo in entries:
+        key = (dist, version)
+        ordered.setdefault(key, []).append(algo)
+    for key in sorted(ordered, key=lambda item: (item[0].lower(), item[1])):
+        dist, version = key
+        hashes = sorted(set(ordered[key]))
+        lines.append(f"{dist}=={version} \\")
+        for algo in hashes:
+            lines.append(f"    --hash={algo}")
     return "\n".join(lines) + "\n"
+
+
+def collect_wheelhouse_requirements(wheels_dir: Path) -> list[tuple[str, str, str]]:
+    entries: list[tuple[str, str, str]] = []
+    for wheel in sorted(wheels_dir.glob("*.whl"), key=lambda p: p.name.lower()):
+        dist, version = parse_wheel_filename(wheel)
+        algo, _digest = wheel_hashes(wheel)
+        entries.append((dist, version, algo))
+    return entries
 
 
 def main() -> int:
     DIST.mkdir(parents=True, exist_ok=True)
     WHEELS.mkdir(parents=True, exist_ok=True)
+    for old in WHEELS.glob("*.whl"):
+        old.unlink()
+
     run(
         [sys.executable, "-m", "build", "--wheel", "--outdir", str(DIST), str(ROOT)],
         SOURCE_DATE_EPOCH="0",
@@ -49,18 +86,39 @@ def main() -> int:
     wheel = wheels[-1]
     target = WHEELS / wheel.name
     target.write_bytes(wheel.read_bytes())
-    algo, digest = wheel_hashes(target)
-    name_part = wheel.name.split("-", 1)[0].replace("_", "-")
-    version = wheel.name.split("-")[1] if "-" in wheel.name else "0"
+
+    run(
+        [
+            sys.executable,
+            "-m",
+            "pip",
+            "download",
+            "--only-binary=:all:",
+            "--dest",
+            str(WHEELS),
+            str(target),
+        ],
+    )
+
+    entries = collect_wheelhouse_requirements(WHEELS)
+    if not entries:
+        raise SystemExit("no wheels in wheelhouse after download")
+
     (OUT / "requirements-offline.txt").write_text(
-        format_offline_requirements(name_part, version, algo),
+        format_offline_requirements_bundle(entries),
         encoding="utf-8",
     )
-    (OUT / "wheel-meta.json").write_text(
-        '{"wheel": "' + wheel.name + '", "sha256": "' + digest + '"}\n',
-        encoding="utf-8",
-    )
-    print(f"Wrote {target} and {OUT / 'requirements-offline.txt'}")
+    meta = {
+        "wheel": wheel.name,
+        "sha256": wheel_hashes(target)[1],
+        "wheels": [
+            {"name": dist, "version": version, "file": whl.name}
+            for whl in sorted(WHEELS.glob("*.whl"), key=lambda p: p.name.lower())
+            for dist, version in [parse_wheel_filename(whl)]
+        ],
+    }
+    (OUT / "wheel-meta.json").write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    print(f"Wrote {len(list(WHEELS.glob('*.whl')))} wheels and {OUT / 'requirements-offline.txt'}")
     return 0
 
 
