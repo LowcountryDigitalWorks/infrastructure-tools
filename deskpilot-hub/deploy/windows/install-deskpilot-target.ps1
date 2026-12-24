@@ -321,7 +321,8 @@ try {
         installedAt = (Get-Date).ToUniversalTime().ToString("o")
         fixtureInstall = [bool]$FixtureInstall
     } | ConvertTo-Json -Depth 4
-    Set-Content -LiteralPath $manifestPath -Value $manifest -Encoding UTF8
+    $utf8NoBom = New-Object System.Text.UTF8Encoding $false
+    [System.IO.File]::WriteAllText($manifestPath, $manifest, $utf8NoBom)
 
     if (-not $SkipTaskStart) {
         Start-ScheduledTask -TaskName $TaskName

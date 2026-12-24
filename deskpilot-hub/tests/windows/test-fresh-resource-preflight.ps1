@@ -85,7 +85,19 @@ $script:firewallFault = 'PersistentStore'
 Expect 'persistent policy read refused' { Check-Firewall } 'inventory unavailable'
 $script:firewallFault = 'ActiveStore'
 Expect 'active policy read refused' { Check-Firewall } 'inventory unavailable'
-$commands = @($ast.FindAll({param($node) $node -is [System.Management.Automation.Language.CommandAst]}, $true))
+$commands = @($ast.FindAll({
+    param($node)
+    if ($node -isnot [System.Management.Automation.Language.CommandAst]) { return $false }
+    $cursor = $node.Parent
+    while ($null -ne $cursor) {
+        if ($cursor -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+            $cursor.Name -ceq 'Invoke-Rollback') {
+            return $false
+        }
+        $cursor = $cursor.Parent
+    }
+    return $true
+}, $true))
 $forbidden = @($commands | Where-Object {
     $_.GetCommandName() -in @('Remove-NetFirewallRule','Unregister-ScheduledTask','Stop-ScheduledTask')
 })

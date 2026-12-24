@@ -49,7 +49,9 @@ def test_windows_install_uninstall_rollback_fixture(tmp_path: Path):
     assert (install_root / "target" / "target.json").is_file()
     assert (install_root / ".venv" / "Scripts" / "deskpilot-hub.exe").is_file()
 
-    manifest = json.loads((install_root / "install-manifest.json").read_text(encoding="utf-8"))
+    manifest = json.loads(
+        (install_root / "install-manifest.json").read_text(encoding="utf-8-sig")
+    )
     task_name = manifest["taskName"]
 
     task_info = subprocess.run(

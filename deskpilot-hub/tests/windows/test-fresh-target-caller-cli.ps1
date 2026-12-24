@@ -21,13 +21,16 @@ $count = 0
 foreach ($case in @("fresh","occupied","missing-parent","split")) {
     $parent = Join-Path $Scratch $case
     if ($case -ne "missing-parent") { New-Item -ItemType Directory -Path $parent | Out-Null }
-    if ($IsLinux -or $IsMacOS) {
-        if (Test-Path -LiteralPath $parent) { & chmod 700 $parent; if ($LASTEXITCODE -ne 0) { throw "Private fixture setup failed" } }
-    } else {
-        $env:PYTHONPATH = (Resolve-Path (Join-Path $PSScriptRoot "../..")).Path
-        $code = "from pathlib import Path; from deskpilot_hub.crypto_util import chmod_private_dir; chmod_private_dir(Path(r'$parent'))"
-        python -c $code
-        if ($LASTEXITCODE -ne 0) { throw "Private fixture setup failed" }
+    if ($case -ne "missing-parent") {
+        if ($IsLinux -or $IsMacOS) {
+            & chmod 700 $parent
+            if ($LASTEXITCODE -ne 0) { throw "Private fixture setup failed" }
+        } else {
+            $env:PYTHONPATH = (Resolve-Path (Join-Path $PSScriptRoot "../..")).Path
+            $code = "from pathlib import Path; from deskpilot_hub.crypto_util import chmod_private_dir; chmod_private_dir(Path(r'$parent'))"
+            python -c $code
+            if ($LASTEXITCODE -ne 0) { throw "Private fixture setup failed" }
+        }
     }
     $config = Join-Path $parent "target"
     $sandbox = Join-Path $config "sandbox"
