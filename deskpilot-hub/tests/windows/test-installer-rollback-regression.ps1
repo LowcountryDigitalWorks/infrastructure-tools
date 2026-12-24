@@ -24,12 +24,26 @@ function New-FixtureRoot {
     return $root
 }
 
+function Invoke-InstallerExpectingFailure {
+    param([scriptblock]$Invoke)
+    $failed = $false
+    try {
+        & $Invoke
+    } catch {
+        $failed = $true
+    }
+    if (-not $failed -and $LASTEXITCODE -eq 0) {
+        throw "expected installer failure"
+    }
+}
+
 Expect "missing wheelhouse fails before venv" {
     $root = New-FixtureRoot "bad-missing-wh"
     $bad = Join-Path $root "nope"
-    & $Installer -WheelhouseDir $bad -RequirementsPath $RequirementsPath `
-        -InstallRoot $root -FixtureInstall -SkipFirewall -SkipTaskStart 2>&1 | Out-Null
-    if ($LASTEXITCODE -eq 0) { throw "expected failure" }
+    Invoke-InstallerExpectingFailure {
+        & $Installer -WheelhouseDir $bad -RequirementsPath $RequirementsPath `
+            -InstallRoot $root -FixtureInstall -SkipFirewall -SkipTaskStart 2>&1 | Out-Null
+    }
     if (Test-Path (Join-Path $root ".venv")) { throw "venv created despite bad wheelhouse" }
 }
 
@@ -41,9 +55,10 @@ Expect "tampered wheel hash fails closed" {
     Copy-Item -LiteralPath $RequirementsPath -Destination $localReq
     $wheel = Get-ChildItem -LiteralPath $localWheels -Filter "*.whl" -File | Select-Object -First 1
     Add-Content -LiteralPath $wheel.FullName -Value " " -NoNewline -Encoding Ascii
-    & $Installer -WheelhouseDir $localWheels -RequirementsPath $localReq `
-        -InstallRoot $root -FixtureInstall -SkipFirewall -SkipTaskStart 2>&1 | Out-Null
-    if ($LASTEXITCODE -eq 0) { throw "expected failure" }
+    Invoke-InstallerExpectingFailure {
+        & $Installer -WheelhouseDir $localWheels -RequirementsPath $localReq `
+            -InstallRoot $root -FixtureInstall -SkipFirewall -SkipTaskStart 2>&1 | Out-Null
+    }
     if (Test-Path (Join-Path $root ".venv")) { throw "venv left after tampered manifest" }
 }
 
@@ -51,10 +66,11 @@ Expect "rollback after mid-install removes artifacts" {
     $root = New-FixtureRoot "rollback-mid"
     $sibling = Join-Path $root "pilot-keep.txt"
     Set-Content -LiteralPath $sibling -Value "keep" -Encoding UTF8
-    & $Installer -WheelhouseDir $WheelhouseDir -RequirementsPath $RequirementsPath `
-        -InstallRoot $root -FixtureInstall -SkipFirewall -SkipTaskStart `
-        -SimulateFailureStage AfterInitTarget 2>&1 | Out-Null
-    if ($LASTEXITCODE -eq 0) { throw "expected simulated failure" }
+    Invoke-InstallerExpectingFailure {
+        & $Installer -WheelhouseDir $WheelhouseDir -RequirementsPath $RequirementsPath `
+            -InstallRoot $root -FixtureInstall -SkipFirewall -SkipTaskStart `
+            -SimulateFailureStage AfterInitTarget 2>&1 | Out-Null
+    }
     if (-not (Test-Path -LiteralPath $sibling)) { throw "pre-existing sibling removed" }
     if (Test-Path (Join-Path $root ".venv")) { throw "venv not rolled back" }
     if (Test-Path (Join-Path $root "target")) { throw "target dir not rolled back" }
@@ -64,10 +80,11 @@ Expect "rollback after mid-install removes artifacts" {
 
 Expect "locked path rollback records ambiguous quarantine state" {
     $root = New-FixtureRoot "rollback-locked"
-    & $Installer -WheelhouseDir $WheelhouseDir -RequirementsPath $RequirementsPath `
-        -InstallRoot $root -FixtureInstall -SkipFirewall -SkipTaskStart `
-        -SimulateFailureStage AfterInitTarget -FixtureSimulateRollbackQuarantine 2>&1 | Out-Null
-    if ($LASTEXITCODE -eq 0) { throw "expected simulated failure" }
+    Invoke-InstallerExpectingFailure {
+        & $Installer -WheelhouseDir $WheelhouseDir -RequirementsPath $RequirementsPath `
+            -InstallRoot $root -FixtureInstall -SkipFirewall -SkipTaskStart `
+            -SimulateFailureStage AfterInitTarget -FixtureSimulateRollbackQuarantine 2>&1 | Out-Null
+    }
     $reportPath = Join-Path $root "install-rollback-report.json"
     if (-not (Test-Path -LiteralPath $reportPath)) { throw "rollback report missing" }
     $report = Get-Content -LiteralPath $reportPath -Raw | ConvertFrom-Json
@@ -77,10 +94,11 @@ Expect "locked path rollback records ambiguous quarantine state" {
 
 Expect "immediate re-run after rollback succeeds" {
     $root = New-FixtureRoot "rerun-clean"
-    & $Installer -WheelhouseDir $WheelhouseDir -RequirementsPath $RequirementsPath `
-        -InstallRoot $root -FixtureInstall -SkipFirewall -SkipTaskStart `
-        -SimulateFailureStage AfterInitTarget 2>&1 | Out-Null
-    if ($LASTEXITCODE -eq 0) { throw "expected first-run failure" }
+    Invoke-InstallerExpectingFailure {
+        & $Installer -WheelhouseDir $WheelhouseDir -RequirementsPath $RequirementsPath `
+            -InstallRoot $root -FixtureInstall -SkipFirewall -SkipTaskStart `
+            -SimulateFailureStage AfterInitTarget 2>&1 | Out-Null
+    }
     & $Installer -WheelhouseDir $WheelhouseDir -RequirementsPath $RequirementsPath `
         -InstallRoot $root -FixtureInstall -SkipFirewall -SkipTaskStart 2>&1 | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "second run failed" }

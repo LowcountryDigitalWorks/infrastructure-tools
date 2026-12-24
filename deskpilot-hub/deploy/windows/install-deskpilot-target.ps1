@@ -50,6 +50,22 @@ function Invoke-DeskPilotNative {
     return $lines
 }
 
+function Get-Sha256HexOfFile {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $stream = [System.IO.File]::OpenRead($Path)
+        try {
+            $bytes = $sha.ComputeHash($stream)
+        } finally {
+            $stream.Dispose()
+        }
+    } finally {
+        $sha.Dispose()
+    }
+    return ([BitConverter]::ToString($bytes) -replace '-', '').ToLowerInvariant()
+}
+
 function Get-WheelPrefixFromDist {
     param([string]$Distribution)
     return ($Distribution -replace '-', '_')
@@ -142,7 +158,7 @@ function Test-OfflineWheelhouseManifest {
             throw "Requirement $($req.Name)==$($req.Version) has no hashes."
         }
         $wheelPath = Find-WheelForRequirement -WheelhouseDir $WheelhouseDir -Distribution $req.Name -Version $req.Version
-        $digest = (Get-FileHash -LiteralPath $wheelPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        $digest = Get-Sha256HexOfFile -Path $wheelPath
         if ($req.Hashes -notcontains $digest) {
             throw "Wheel hash mismatch for $($req.Name)==$($req.Version) in $wheelPath"
         }
