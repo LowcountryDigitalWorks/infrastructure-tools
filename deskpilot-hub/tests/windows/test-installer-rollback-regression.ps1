@@ -3,7 +3,8 @@ param(
     [Parameter(Mandatory = $true)][string]$Installer,
     [Parameter(Mandatory = $true)][string]$WheelhouseDir,
     [Parameter(Mandatory = $true)][string]$RequirementsPath,
-    [Parameter(Mandatory = $true)][string]$ScratchRoot
+    [Parameter(Mandatory = $true)][string]$ScratchRoot,
+    [string]$FixtureBindHost = "100.64.0.42"
 )
 
 $ErrorActionPreference = "Stop"
@@ -101,7 +102,7 @@ Expect "immediate re-run after rollback succeeds" {
             -SimulateFailureStage AfterInitTarget 2>&1 | Out-Null
     }
     & $Installer -WheelhouseDir $WheelhouseDir -RequirementsPath $RequirementsPath `
-        -InstallRoot $root -FixtureInstall -SkipFirewall -SkipTaskStart 2>&1 | Out-Null
+        -InstallRoot $root -FixtureInstall -SkipFirewall -SkipTaskStart -BindHost $FixtureBindHost 2>&1 | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "second run failed" }
     if (-not (Test-Path (Join-Path $root ".venv\Scripts\deskpilot-hub.exe"))) { throw "hub exe missing" }
 }
