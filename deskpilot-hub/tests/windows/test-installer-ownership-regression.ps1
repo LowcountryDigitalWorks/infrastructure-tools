@@ -112,14 +112,16 @@ Expect "pre-existing install-manifest refused verbatim" {
     $payload = '{"version":1,"marker":"preserve-me"}'
     Set-Content -LiteralPath $manifest -Value $payload -Encoding UTF8 -NoNewline
     $msg = Invoke-InstallerExpectingFailure {
-        $args = @(
-            "-WheelhouseDir", $WheelhouseDir,
-            "-RequirementsPath", $RequirementsPath,
-            "-InstallRoot", $root,
-            "-FixtureInstall", "-SkipFirewall", "-SkipTaskStart"
-        )
-        if ($SourceRoot) { $args += @("-SourceRoot", $SourceRoot) }
-        & $Installer @args 2>&1 | Out-Null
+        $invokeArgs = @{
+            WheelhouseDir    = $WheelhouseDir
+            RequirementsPath = $RequirementsPath
+            InstallRoot      = $root
+            FixtureInstall   = $true
+            SkipFirewall     = $true
+            SkipTaskStart    = $true
+        }
+        if ($SourceRoot) { $invokeArgs.SourceRoot = $SourceRoot }
+        & $Installer @invokeArgs 2>&1 | Out-Null
     }
     if ($msg -notmatch "EXISTING_INSTALL_MANIFEST") { throw "expected EXISTING_INSTALL_MANIFEST, got: $msg" }
     $after = Get-Content -LiteralPath $manifest -Raw
