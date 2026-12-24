@@ -11,6 +11,8 @@ from pathlib import Path
 
 import pytest
 
+from fixture_permissions import private_fixture_root
+
 _REPO = Path(__file__).resolve().parents[1]
 _BUILD_WHEELHOUSE = _REPO / "packaging" / "build_wheelhouse.py"
 
@@ -151,13 +153,10 @@ def test_offline_wheel_install_serves_hub_css(tmp_path: Path):
     )
     py = sys.executable
     checker = tmp_path / "serve_hub_css.py"
-    cfg_parent = tmp_path / "run"
-    cfg_parent.mkdir()
+    cfg_parent = private_fixture_root(tmp_path / "run")
     checker.write_text(
         textwrap.dedent(
             f"""
-            import os
-            import stat
             import threading
             from http.client import HTTPConnection
             from pathlib import Path
@@ -166,9 +165,6 @@ def test_offline_wheel_install_serves_hub_css(tmp_path: Path):
             from deskpilot_hub.http_server import HubHttpServer
 
             root = Path({str(cfg_parent)!r})
-            root.mkdir(parents=True, exist_ok=True)
-            if os.name != "nt":
-                os.chmod(root, stat.S_IRWXU)
             config_dir = root / "config"
             passphrase_out = root / "owner.passphrase"
             init_owner(config_dir, "https://wheel-packaging.test", passphrase_out)

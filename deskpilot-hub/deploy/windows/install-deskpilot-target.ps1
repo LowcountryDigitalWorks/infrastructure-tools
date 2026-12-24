@@ -230,6 +230,10 @@ function Remove-InstallPathSafely {
 
 function Write-RollbackReport {
     param([string]$ReportPath, [hashtable]$Report)
+    $parent = Split-Path -Parent $ReportPath
+    if ($parent -and -not (Test-Path -LiteralPath $parent)) {
+        New-Item -ItemType Directory -Path $parent -Force | Out-Null
+    }
     $utf8NoBom = New-Object System.Text.UTF8Encoding $false
     $json = ($Report | ConvertTo-Json -Depth 6)
     [System.IO.File]::WriteAllText($ReportPath, $json, $utf8NoBom)

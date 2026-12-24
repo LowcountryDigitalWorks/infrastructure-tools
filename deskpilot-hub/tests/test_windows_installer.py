@@ -141,4 +141,4 @@ def test_windows_installer_rollback_regression(tmp_path: Path):
         str(scratch),
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "TOTAL 4/4" in result.stdout
+    assert "TOTAL 5/5" in result.stdout

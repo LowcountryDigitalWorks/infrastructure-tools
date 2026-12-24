@@ -88,8 +88,9 @@ Expect "locked path rollback records ambiguous quarantine state" {
     $reportPath = Join-Path $root "install-rollback-report.json"
     if (-not (Test-Path -LiteralPath $reportPath)) { throw "rollback report missing" }
     $report = Get-Content -LiteralPath $reportPath -Raw | ConvertFrom-Json
+    $remaining = @($report.remaining)
     if (-not $report.ambiguous) { throw "expected ambiguous rollback state" }
-    if (-not $report.remaining -or $report.remaining.Count -lt 1) { throw "expected remaining entries" }
+    if ($remaining.Count -lt 1) { throw "expected remaining entries" }
 }
 
 Expect "immediate re-run after rollback succeeds" {
