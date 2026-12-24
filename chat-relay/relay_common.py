@@ -43,12 +43,13 @@ def non_empty_id(value: object, error_code: str, *, max_len: int = 128) -> str:
 
 
 def canonical_json(data: object) -> str:
-    """Serialize data deterministically as compact ASCII JSON."""
+    """Serialize data deterministically as compact strict ASCII JSON."""
     return json.dumps(
         data,
         sort_keys=True,
         separators=(",", ":"),
         ensure_ascii=True,
+        allow_nan=False,
     )
 
 
