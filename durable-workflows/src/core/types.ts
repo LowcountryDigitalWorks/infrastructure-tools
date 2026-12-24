@@ -117,6 +117,24 @@ export interface ReconciliationRunRecord {
   report_json: string;
 }
 
+export const PRIMARY_PORTALS = ["CLIENTHUB", "FORMALOO"] as const;
+export type PrimaryPortal = (typeof PRIMARY_PORTALS)[number];
+
+export interface CommercialRecord {
+  scope_key: string;
+  workspace_id: string;
+  form_id: string;
+  stage: string;
+  revision: number;
+  draft_ref: string | null;
+  source_revision: string | null;
+  contract_ref: string | null;
+  service_ref: string | null;
+  primary_portal: PrimaryPortal | null;
+  commercial_ready: boolean;
+  updated_at: string;
+}
+
 export interface SchemaStatus {
   ok: boolean;
   tables: string[];
@@ -190,6 +208,13 @@ export interface WorkflowStore {
     consumedAt: string,
   ): Promise<"consumed" | "already_consumed" | "missing" | "expired">;
   insertReconciliationRun(record: ReconciliationRunRecord): Promise<void>;
+  getLatestReconciliationRun(): Promise<ReconciliationRunRecord | null>;
+  listHeldReceipts(): Promise<StoredReceipt[]>;
+  upsertCommercialRecord(record: CommercialRecord): Promise<void>;
+  getCommercialRecord(scopeKey: string): Promise<CommercialRecord | null>;
+  getCommercialRecordByServiceRef(
+    serviceRef: string,
+  ): Promise<CommercialRecord | null>;
 }
 
 export const REQUIRED_TABLES = [
@@ -198,6 +223,7 @@ export const REQUIRED_TABLES = [
   "approval_requests",
   "reconciliation_runs",
   "formaloo_dispatches",
+  "commercial_records",
 ] as const;
 
 export const EVENT_ID_PATTERN = /^[a-zA-Z0-9_][a-zA-Z0-9-_]*$/;

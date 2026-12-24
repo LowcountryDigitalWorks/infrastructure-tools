@@ -41,11 +41,9 @@ class SqliteStatement implements D1PreparedStatementLike {
 
 export function createSqliteD1(): D1DatabaseLike {
   const db = new DatabaseSync(":memory:");
-  const migration = readFileSync(
-    join(dirname(fileURLToPath(import.meta.url)), "../migrations/0001_init.sql"),
-    "utf8",
-  );
-  db.exec(migration);
+  const migrationsDir = join(dirname(fileURLToPath(import.meta.url)), "../migrations");
+  db.exec(readFileSync(join(migrationsDir, "0001_init.sql"), "utf8"));
+  db.exec(readFileSync(join(migrationsDir, "0002_commercial.sql"), "utf8"));
   return {
     prepare(query: string) {
       return new SqliteStatement(db, query);

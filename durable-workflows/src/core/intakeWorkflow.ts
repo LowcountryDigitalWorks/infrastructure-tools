@@ -42,6 +42,11 @@ export interface IntakeWorkflowDeps {
   approvalSecret: string;
   nowIso?: () => string;
   nowSeconds?: () => number;
+  onApprovalTokens?: (tokens: {
+    workflow_id: string;
+    approve_token: string;
+    reject_token: string;
+  }) => void;
 }
 
 export interface IntakeWorkflowParams {
@@ -150,6 +155,11 @@ export async function runIntakeWorkflow(
       normalized: validation.normalized,
     });
     await deps.store.upsertReceipt(awaiting);
+    deps.onApprovalTokens?.({
+      workflow_id: workflowId,
+      approve_token: pair.approve_token,
+      reject_token: pair.reject_token,
+    });
     return pair;
   });
 

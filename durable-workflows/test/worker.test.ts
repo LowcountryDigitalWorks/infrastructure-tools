@@ -9,7 +9,7 @@ import {
   handleWebhook,
   type Env,
   type WorkflowBindingLike,
-} from "../src/worker.js";
+} from "../src/handlers.js";
 import {
   TEST_APPROVAL_SECRET,
   TEST_FORMALOO_WEBHOOK_SECRET,

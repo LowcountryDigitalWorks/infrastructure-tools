@@ -2,6 +2,7 @@ import {
   REQUIRED_TABLES,
   type ApprovalDecision,
   type ApprovalRequestRecord,
+  type CommercialRecord,
   type FormalooDispatchRecord,
   type ProcessedEventRecord,
   type ReconciliationRunRecord,
@@ -21,6 +22,7 @@ export class InMemoryWorkflowStore implements WorkflowStore {
   private readonly approvalsByWorkflow = new Map<string, ApprovalRequestRecord>();
   private readonly reconciliations = new Map<string, ReconciliationRunRecord>();
   private readonly dispatches = new Map<string, FormalooDispatchRecord>();
+  private readonly commercial = new Map<string, CommercialRecord>();
 
   async getSchemaStatus(): Promise<SchemaStatus> {
     return {
@@ -136,6 +138,38 @@ export class InMemoryWorkflowStore implements WorkflowStore {
 
   async insertReconciliationRun(record: ReconciliationRunRecord): Promise<void> {
     this.reconciliations.set(record.run_id, record);
+  }
+
+  async getLatestReconciliationRun(): Promise<ReconciliationRunRecord | null> {
+    const runs = [...this.reconciliations.values()];
+    return runs.at(-1) ?? null;
+  }
+
+  async listHeldReceipts(): Promise<StoredReceipt[]> {
+    return [...this.receipts.values()].filter(
+      (receipt) =>
+        receipt.status === "HELD" ||
+        receipt.status === "AMBIGUOUS_HOLD" ||
+        receipt.status === "DISPATCHING",
+    );
+  }
+
+  async upsertCommercialRecord(record: CommercialRecord): Promise<void> {
+    this.commercial.set(record.scope_key, record);
+  }
+
+  async getCommercialRecord(scopeKey: string): Promise<CommercialRecord | null> {
+    return this.commercial.get(scopeKey) ?? null;
+  }
+
+  async getCommercialRecordByServiceRef(
+    serviceRef: string,
+  ): Promise<CommercialRecord | null> {
+    return (
+      [...this.commercial.values()].find(
+        (record) => record.service_ref === serviceRef,
+      ) ?? null
+    );
   }
 
   async reserveDispatch(

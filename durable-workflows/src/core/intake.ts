@@ -73,7 +73,6 @@ const PHONE_PATTERN = /^\+?[0-9 ()-]{7,20}$/;
 const SAFE_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
 const CONTROL_CHARS = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g;
 const CONTROL_CHARS_TEST = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/;
-const HTML_TAG = /<[^>]*>/;
 
 export interface FormalooWebhookContext {
   workspace_id: string;
@@ -89,8 +88,16 @@ function sanitizeText(value: string): string {
   return value.replaceAll(CONTROL_CHARS, "").trim();
 }
 
+function hasHtmlTag(value: string): boolean {
+  const start = value.indexOf("<");
+  if (start === -1) {
+    return false;
+  }
+  return value.indexOf(">", start + 1) !== -1;
+}
+
 function hasUnsafeContent(value: string): boolean {
-  return CONTROL_CHARS_TEST.test(value) || HTML_TAG.test(value);
+  return CONTROL_CHARS_TEST.test(value) || hasHtmlTag(value);
 }
 
 function readString(value: unknown): string | null {

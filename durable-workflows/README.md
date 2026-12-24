@@ -26,7 +26,11 @@ cd durable-workflows
 npm ci
 npm run typecheck
 npm test
+npm run start:local
+npm run reconcile:local
 ```
+
+See [docs/DEPLOY_CLOUDFLARE.md](docs/DEPLOY_CLOUDFLARE.md) and [docs/DEPLOY_LOCAL_AND_DBOS.md](docs/DEPLOY_LOCAL_AND_DBOS.md).
 
 ## Cloudflare Free-tier setup (operators)
 

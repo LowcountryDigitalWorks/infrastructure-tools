@@ -2,6 +2,7 @@ import {
   REQUIRED_TABLES,
   type ApprovalDecision,
   type ApprovalRequestRecord,
+  type CommercialRecord,
   type FormalooDispatchRecord,
   type ProcessedEventRecord,
   type ReconciliationRunRecord,
@@ -373,4 +374,87 @@ export class D1WorkflowStore implements WorkflowStore {
       )
       .run();
   }
+
+  async getLatestReconciliationRun(): Promise<ReconciliationRunRecord | null> {
+    return (
+      (await this.db
+        .prepare(
+          "SELECT * FROM reconciliation_runs ORDER BY started_at DESC LIMIT 1",
+        )
+        .first<ReconciliationRunRecord>()) ?? null
+    );
+  }
+
+  async listHeldReceipts(): Promise<StoredReceipt[]> {
+    const result = await this.db
+      .prepare(
+        `SELECT * FROM workflow_receipts
+         WHERE status IN ('HELD', 'AMBIGUOUS_HOLD', 'DISPATCHING')`,
+      )
+      .all<ReceiptRow>();
+    return result.results.map(mapReceipt);
+  }
+
+  async upsertCommercialRecord(record: CommercialRecord): Promise<void> {
+    await this.db
+      .prepare(
+        `INSERT INTO commercial_records (
+          scope_key, workspace_id, form_id, stage, revision, draft_ref,
+          source_revision, contract_ref, service_ref, primary_portal,
+          commercial_ready, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(scope_key) DO UPDATE SET
+          stage = excluded.stage,
+          revision = excluded.revision,
+          draft_ref = excluded.draft_ref,
+          source_revision = excluded.source_revision,
+          contract_ref = excluded.contract_ref,
+          service_ref = excluded.service_ref,
+          primary_portal = excluded.primary_portal,
+          commercial_ready = excluded.commercial_ready,
+          updated_at = excluded.updated_at`,
+      )
+      .bind(
+        record.scope_key,
+        record.workspace_id,
+        record.form_id,
+        record.stage,
+        record.revision,
+        record.draft_ref,
+        record.source_revision,
+        record.contract_ref,
+        record.service_ref,
+        record.primary_portal,
+        record.commercial_ready ? 1 : 0,
+        record.updated_at,
+      )
+      .run();
+  }
+
+  async getCommercialRecord(scopeKey: string): Promise<CommercialRecord | null> {
+    const row = await this.db
+      .prepare("SELECT * FROM commercial_records WHERE scope_key = ?")
+      .bind(scopeKey)
+      .first<CommercialRecord & { commercial_ready: number }>();
+    return row ? mapCommercial(row) : null;
+  }
+
+  async getCommercialRecordByServiceRef(
+    serviceRef: string,
+  ): Promise<CommercialRecord | null> {
+    const row = await this.db
+      .prepare("SELECT * FROM commercial_records WHERE service_ref = ?")
+      .bind(serviceRef)
+      .first<CommercialRecord & { commercial_ready: number }>();
+    return row ? mapCommercial(row) : null;
+  }
+}
+
+function mapCommercial(
+  row: CommercialRecord & { commercial_ready: number | boolean },
+): CommercialRecord {
+  return {
+    ...row,
+    commercial_ready: Boolean(row.commercial_ready),
+  };
 }

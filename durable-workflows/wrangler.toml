@@ -8,6 +8,7 @@ compatibility_date = "2026-12-17"
 # - APPROVAL_HMAC_SECRET
 # - FORMALOO_API_KEY
 # - FORMALOO_API_TOKEN
+# - ADMIN_BEARER_TOKEN
 #
 # Replace database_id after `wrangler d1 create ldw-durable-workflows`.
 # This placeholder is not a live database identifier.
