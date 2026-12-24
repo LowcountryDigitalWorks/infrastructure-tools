@@ -1,0 +1,33 @@
+# LDW Chat Relay — GrokBot inbound webhook pusher systemd --user template
+# DISABLED BY DEFAULT. Do NOT enable, install, or run without explicit owner approval
+# from Eddie. User-safe hardening only (no root-only directives). Zero secrets in unit file.
+#
+# Contract reference: LowcountryDigitalWorks/infrastructure-tools#207 (issuecomment-8021493068)
+#
+# Manual setup (only after Eddie approves pilot push and populates env file):
+#   mkdir -p ~/.config/systemd/user ~/.config/ldw-relay ~/.local/state/ldw-relay
+#   install -m 0600 chat-relay/deploy/grokbot-webhook.env.example ~/.config/ldw-relay/grokbot-webhook.env
+#   cp chat-relay/deploy/ldw-relay-grokbot-webhook.service.template ~/.config/systemd/user/ldw-relay-grokbot-webhook.service
+#   systemctl --user daemon-reload
+#   # Inspect config safely without sending any HTTP POST:
+#   #   python3 ~/infrastructure-tools/chat-relay/grokbot_webhook.py \
+#   #     --env-file ~/.config/ldw-relay/grokbot-webhook.env --check-config
+
+[Unit]
+Description=LDW Chat Relay GrokBot Inbound Webhook Pusher (disabled by default)
+ConditionPathExists=%h/infrastructure-tools/chat-relay/grokbot_webhook.py
+ConditionPathExists=%h/.config/ldw-relay/grokbot-webhook.env
+ConditionPathExists=%h/.local/state/ldw-relay/grokbot-pending-wake.json
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/infrastructure-tools
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONPATH=%h/infrastructure-tools/chat-relay
+EnvironmentFile=%h/.config/ldw-relay/grokbot-webhook.env
+ExecStart=/usr/bin/python3 %h/infrastructure-tools/chat-relay/grokbot_webhook.py --env-file %h/.config/ldw-relay/grokbot-webhook.env --state-file %h/.local/state/ldw-relay/grokbot-cursor.json --opt-in LDW_GROKBOT_WEBHOOK_OPT_IN_V1 --send-once --payload-file %h/.local/state/ldw-relay/grokbot-pending-wake.json
+NoNewPrivileges=true
+UMask=0077
+MemoryMax=128M
+TasksMax=8
+LimitNOFILE=256
