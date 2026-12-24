@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import sys
+import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -14,6 +15,28 @@ _PLATFORM = sys.platform
 OUT = Path(__file__).resolve().parent / "wheelhouse-output" / _PLATFORM
 DIST = OUT / "dist"
 WHEELS = OUT / "wheels"
+
+REQUIRED_WHEEL_STATIC_MEMBERS = (
+    "deskpilot_hub/static/hub.css",
+    "deskpilot_hub/static/hub.js",
+    "deskpilot_hub/static/webauthn.js",
+)
+
+
+def find_deskpilot_hub_wheel(wheels_dir: Path) -> Path:
+    matches = sorted(wheels_dir.glob("deskpilot_hub-*.whl"), key=lambda p: p.name.lower())
+    if len(matches) != 1:
+        names = ", ".join(p.name for p in matches) or "(none)"
+        raise SystemExit(f"expected exactly one deskpilot_hub wheel in {wheels_dir}, found: {names}")
+    return matches[0]
+
+
+def assert_deskpilot_hub_wheel_includes_static(wheel_path: Path) -> None:
+    with zipfile.ZipFile(wheel_path) as archive:
+        names = set(archive.namelist())
+    missing = [member for member in REQUIRED_WHEEL_STATIC_MEMBERS if member not in names]
+    if missing:
+        raise SystemExit(f"wheel {wheel_path.name} missing packaged static files: {missing}")
 
 
 def run(cmd: list[str], **env: str) -> None:
@@ -85,6 +108,7 @@ def main() -> int:
     if not wheels:
         raise SystemExit("no wheel produced")
     wheel = wheels[-1]
+    assert_deskpilot_hub_wheel_includes_static(wheel)
     target = WHEELS / wheel.name
     target.write_bytes(wheel.read_bytes())
 

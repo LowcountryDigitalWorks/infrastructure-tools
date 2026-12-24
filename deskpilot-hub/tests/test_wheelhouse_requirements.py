@@ -2,7 +2,11 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import re
+import subprocess
+import sys
+import textwrap
 from pathlib import Path
 
 import pytest
@@ -23,6 +27,9 @@ _build = _load_build_wheelhouse()
 format_offline_requirements = _build.format_offline_requirements
 format_offline_requirements_bundle = _build.format_offline_requirements_bundle
 parse_wheel_filename = _build.parse_wheel_filename
+assert_deskpilot_hub_wheel_includes_static = _build.assert_deskpilot_hub_wheel_includes_static
+find_deskpilot_hub_wheel = _build.find_deskpilot_hub_wheel
+REQUIRED_WHEEL_STATIC_MEMBERS = _build.REQUIRED_WHEEL_STATIC_MEMBERS
 
 HASH_LINE = re.compile(r"^\s+--hash=sha256:[a-f0-9]{64}$")
 
@@ -98,3 +105,95 @@ def test_parse_wheel_filename_normalizes_distribution_name():
     dist, version = parse_wheel_filename(Path("deskpilot_hub-0.2.1.dev1-py3-none-any.whl"))
     assert dist == "deskpilot-hub"
     assert version == "0.2.1.dev1"
+
+
+def _ensure_wheelhouse_built() -> tuple[Path, Path]:
+    subprocess.run(
+        [sys.executable, str(_BUILD_WHEELHOUSE)],
+        cwd=_REPO,
+        check=True,
+        timeout=600,
+    )
+    out = _REPO / "packaging" / "wheelhouse-output" / sys.platform
+    wheels = out / "wheels"
+    req = out / "requirements-offline.txt"
+    assert wheels.is_dir() and req.is_file()
+    return wheels, req
+
+
+def test_deskpilot_hub_wheel_packages_static_css_and_js():
+    wheels, _req = _ensure_wheelhouse_built()
+    wheel = find_deskpilot_hub_wheel(wheels)
+    assert_deskpilot_hub_wheel_includes_static(wheel)
+    assert "deskpilot_hub/static/hub.css" in REQUIRED_WHEEL_STATIC_MEMBERS
+
+
+def test_offline_wheel_install_serves_hub_css(tmp_path: Path):
+    wheels, req = _ensure_wheelhouse_built()
+    site = tmp_path / "site-packages"
+    subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pip",
+            "install",
+            "--no-index",
+            "--find-links",
+            str(wheels),
+            "--require-hashes",
+            "-r",
+            str(req),
+            "--target",
+            str(site),
+        ],
+        check=True,
+        timeout=300,
+    )
+    py = sys.executable
+    checker = tmp_path / "serve_hub_css.py"
+    cfg_parent = tmp_path / "run"
+    cfg_parent.mkdir()
+    checker.write_text(
+        textwrap.dedent(
+            f"""
+            import os
+            import stat
+            import threading
+            from http.client import HTTPConnection
+            from pathlib import Path
+            from deskpilot_hub.cli import init_owner
+            from deskpilot_hub.config import load_config
+            from deskpilot_hub.http_server import HubHttpServer
+
+            root = Path({str(cfg_parent)!r})
+            root.mkdir(parents=True, exist_ok=True)
+            if os.name != "nt":
+                os.chmod(root, stat.S_IRWXU)
+            config_dir = root / "config"
+            passphrase_out = root / "owner.passphrase"
+            init_owner(config_dir, "https://wheel-packaging.test", passphrase_out)
+            cfg = load_config(config_dir, host="127.0.0.1", port=0)
+            srv = HubHttpServer(cfg)
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            host, port = srv.server_address[:2]
+            conn = HTTPConnection(host, port, timeout=15)
+            conn.request("GET", "/static/hub.css")
+            resp = conn.getresponse()
+            body = resp.read()
+            content_type = resp.getheader("Content-Type") or ""
+            conn.close()
+            srv.shutdown()
+            srv.server_close()
+            if resp.status != 200:
+                raise SystemExit(f"GET /static/hub.css status {{resp.status}}")
+            if not content_type.startswith("text/css"):
+                raise SystemExit(f"unexpected Content-Type: {{content_type}}")
+            if b":root" not in body:
+                raise SystemExit("hub.css body missing expected CSS")
+            """
+        ),
+        encoding="utf-8",
+    )
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(site)
+    subprocess.run([str(py), str(checker)], env=env, check=True, timeout=120)

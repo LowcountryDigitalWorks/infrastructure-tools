@@ -20,7 +20,7 @@ deskpilot-hub = "deskpilot_hub.cli:main"
 include = ["deskpilot_hub*"]
 
 [tool.setuptools.package-data]
-deskpilot_hub = ["static/*.js"]
+deskpilot_hub = ["static/*.js", "static/*.css"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
