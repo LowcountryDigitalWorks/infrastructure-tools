@@ -223,4 +223,4 @@ Expect "induced install failure preserves sibling and decoy resources" {
     }
 }
 
-Write-Output "TOTAL $completed/11"
+Write-Output "TOTAL $completed/12"

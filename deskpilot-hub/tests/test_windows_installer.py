@@ -206,4 +206,4 @@ def test_windows_installer_fictional_regression(tmp_path: Path):
         str(REPO_ROOT),
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "TOTAL 11/11" in result.stdout
+    assert "TOTAL 12/12" in result.stdout

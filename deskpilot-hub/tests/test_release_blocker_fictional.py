@@ -62,6 +62,6 @@ def test_uninstall_script_strict_binding_markers(needle: str) -> None:
 
 def test_fictional_regression_script_declares_matrix() -> None:
     body = FICTIONAL_PS1.read_text(encoding="utf-8")
-    assert "TOTAL $completed/11" in body
+    assert "TOTAL $completed/12" in body
     assert "cold-staged install" in body
     assert "incumbent scheduled task" in body
