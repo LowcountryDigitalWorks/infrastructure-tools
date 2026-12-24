@@ -25,6 +25,16 @@ def wheel_hashes(wheel_path: Path) -> tuple[str, str]:
     return f"sha256:{digest}", digest
 
 
+def format_offline_requirements(package: str, version: str, hash_algo: str) -> str:
+    """pip --require-hashes format: requirement line continued with backslash, then --hash."""
+    lines = [
+        "# Offline wheelhouse for deskpilot-hub (regenerate via packaging/build_wheelhouse.py)",
+        f"{package}=={version} \\",
+        f"    --hash={hash_algo}",
+    ]
+    return "\n".join(lines) + "\n"
+
+
 def main() -> int:
     DIST.mkdir(parents=True, exist_ok=True)
     WHEELS.mkdir(parents=True, exist_ok=True)
@@ -42,12 +52,10 @@ def main() -> int:
     algo, digest = wheel_hashes(target)
     name_part = wheel.name.split("-", 1)[0].replace("_", "-")
     version = wheel.name.split("-")[1] if "-" in wheel.name else "0"
-    req_lines = [
-        "# Offline wheelhouse for deskpilot-hub (regenerate via packaging/build_wheelhouse.py)",
-        f"{name_part}=={version}",
-        f"    --hash={algo}",
-    ]
-    (OUT / "requirements-offline.txt").write_text("\n".join(req_lines) + "\n", encoding="utf-8")
+    (OUT / "requirements-offline.txt").write_text(
+        format_offline_requirements(name_part, version, algo),
+        encoding="utf-8",
+    )
     (OUT / "wheel-meta.json").write_text(
         '{"wheel": "' + wheel.name + '", "sha256": "' + digest + '"}\n',
         encoding="utf-8",
