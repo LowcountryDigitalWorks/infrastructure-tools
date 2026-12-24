@@ -20,7 +20,7 @@ from threading import RLock
 
 from deskpilot_hub.crypto_util import chmod_private_dir, require_private_file, write_private_file
 from deskpilot_hub.errors import HubError
-from deskpilot_hub.targets import COMMANDER_OPERATIONS
+from deskpilot_hub.targets import COMMANDER_OPERATIONS, WRITE_OPERATIONS
 
 MAX_BODY = 65536
 MAX_FILE_BYTES = 65536
@@ -250,6 +250,7 @@ class TargetRuntime:
         token: str,
         sandbox_dir: Path,
         *,
+        allow_writes: bool = False,
         allowed_services: tuple[str, ...] = (),
         allowed_read_roots: tuple[str, ...] = (),
     ):
@@ -257,6 +258,7 @@ class TargetRuntime:
             raise HubError("SANDBOX_REQUIRED", status=500)
         self.token = token
         self.sandbox_dir = sandbox_dir.resolve()
+        self.allow_writes = allow_writes
         self.allowed_services = tuple(allowed_services)
         self.allowed_read_roots = tuple(Path(root).expanduser() for root in allowed_read_roots)
         self._lock = RLock()
@@ -289,6 +291,8 @@ class TargetRuntime:
             arguments = {}
         if not isinstance(arguments, dict):
             raise HubError("MALFORMED_ARGUMENTS")
+        if tool in WRITE_OPERATIONS and not self.allow_writes:
+            raise HubError("WRITE_NOT_AUTHORIZED", status=403)
         if tool == "hosts_list":
             return {
                 "state": "HOSTS_ENUMERATED",
@@ -558,6 +562,7 @@ def serve_target(
     sandbox_dir: Path,
     *,
     allow_wildcard_bind: bool = False,
+    allow_writes: bool = False,
     allowed_services: tuple[str, ...] = (),
     allowed_read_roots: tuple[str, ...] = (),
 ) -> None:
@@ -567,6 +572,7 @@ def serve_target(
     runtime = TargetRuntime(
         token,
         sandbox_dir,
+        allow_writes=allow_writes,
         allowed_services=allowed_services,
         allowed_read_roots=allowed_read_roots,
     )

@@ -43,29 +43,89 @@ def html_headers_for_oauth_redirect(redirect_uri: object) -> dict[str, str]:
     return headers
 
 STYLE = """
-:root { color-scheme: light; }
-body { font-family: ui-sans-serif, system-ui, sans-serif; margin: 0; background: #f4f7fb; color: #122; }
+:root {
+  color-scheme: light dark;
+  --bg: #f4f4f5;
+  --surface: #ffffff;
+  --text: #18181b;
+  --muted: #52525b;
+  --border: #d4d4d8;
+  --accent: #4f46e5;
+  --accent-text: #ffffff;
+  --secondary-bg: #e4e4e7;
+  --secondary-text: #18181b;
+  --danger: #b91c1c;
+  --ok: #15803d;
+  --shadow: 0 8px 24px rgba(24, 24, 27, .08);
+}
+html[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #09090b;
+  --surface: #18181b;
+  --text: #fafafa;
+  --muted: #a1a1aa;
+  --border: #3f3f46;
+  --accent: #818cf8;
+  --accent-text: #09090b;
+  --secondary-bg: #27272a;
+  --secondary-text: #fafafa;
+  --danger: #f87171;
+  --ok: #4ade80;
+  --shadow: 0 8px 28px rgba(0, 0, 0, .45);
+}
+@media (prefers-color-scheme: dark) {
+  html:not([data-theme="light"]) {
+    color-scheme: dark;
+    --bg: #09090b;
+    --surface: #18181b;
+    --text: #fafafa;
+    --muted: #a1a1aa;
+    --border: #3f3f46;
+    --accent: #818cf8;
+    --accent-text: #09090b;
+    --secondary-bg: #27272a;
+    --secondary-text: #fafafa;
+    --danger: #f87171;
+    --ok: #4ade80;
+    --shadow: 0 8px 28px rgba(0, 0, 0, .45);
+  }
+}
+body { font-family: ui-sans-serif, system-ui, sans-serif; margin: 0; background: var(--bg); color: var(--text); }
 main { max-width: 44rem; margin: 1.2rem auto; padding: 0 1rem 3rem; }
-.card { background: #fff; border-radius: 16px; padding: 1.2rem 1.1rem; box-shadow: 0 8px 24px rgba(18,34,51,.08); margin-bottom: 1rem; }
+.card { background: var(--surface); border: 1px solid var(--border); border-radius: 16px; padding: 1.2rem 1.1rem; box-shadow: var(--shadow); margin-bottom: 1rem; }
 h1 { font-size: 1.4rem; margin: 0 0 .6rem; }
 h2 { font-size: 1.1rem; margin: 0 0 .6rem; }
 p { line-height: 1.45; }
-.muted { color: #4b5b6b; }
+.muted { color: var(--muted); }
 label { display: block; margin: 1rem 0 .35rem; font-weight: 600; }
-input[type=password], input[type=text] { width: 100%; box-sizing: border-box; padding: .7rem; border: 1px solid #c9d4e0; border-radius: 10px; }
-button, .button { display: inline-block; margin-top: .7rem; padding: .7rem 1rem; border: 0; border-radius: 10px; background: #0f6cbd; color: #fff; font-weight: 700; text-decoration: none; }
-.secondary { background: #e8eef5; color: #122; }
-.danger { background: #a12622; }
+input[type=password], input[type=text], select { width: 100%; box-sizing: border-box; padding: .7rem; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); color: var(--text); }
+button, .button { display: inline-block; margin-top: .7rem; padding: .7rem 1rem; border: 0; border-radius: 10px; background: var(--accent); color: var(--accent-text); font-weight: 700; text-decoration: none; }
+.secondary { background: var(--secondary-bg); color: var(--secondary-text); }
+.danger { background: var(--danger); color: #fff; }
 .row { display: flex; gap: .6rem; flex-wrap: wrap; align-items: center; }
-nav.quick { display: flex; gap: .5rem; flex-wrap: wrap; margin-bottom: 1rem; }
-nav.quick a { background: #e8eef5; color: #122; padding: .45rem .7rem; border-radius: 999px; text-decoration: none; font-weight: 600; }
-code { background: #eef3f8; padding: .15rem .4rem; border-radius: 6px; word-break: break-all; }
+nav.quick { display: flex; gap: .5rem; flex-wrap: wrap; margin-bottom: 1rem; align-items: center; }
+nav.quick a { background: var(--secondary-bg); color: var(--secondary-text); padding: .45rem .7rem; border-radius: 999px; text-decoration: none; font-weight: 600; font-size: .92rem; }
+nav.quick .theme-picker { margin-left: auto; display: flex; gap: .35rem; align-items: center; }
+nav.quick .theme-picker label { margin: 0; font-size: .85rem; font-weight: 600; }
+nav.quick .theme-picker select { width: auto; min-width: 7rem; padding: .35rem .5rem; margin: 0; font-size: .85rem; }
+@media (max-width: 480px) {
+  nav.quick .theme-picker { margin-left: 0; width: 100%; justify-content: flex-start; }
+  main { padding: 0 .75rem 2.5rem; }
+  h1 { font-size: 1.25rem; }
+}
+code { background: var(--secondary-bg); padding: .15rem .4rem; border-radius: 6px; word-break: break-all; }
 ul { padding-left: 1.1rem; }
-.ok { color: #0b7a3b; font-weight: 700; }
-.bad { color: #a12622; font-weight: 700; }
+.ok { color: var(--ok); font-weight: 700; }
+.bad { color: var(--danger); font-weight: 700; }
 .choice { display: block; margin: .35rem 0; font-weight: 500; }
-.item { border-top: 1px solid #e6edf4; padding: .8rem 0; }
+.item { border-top: 1px solid var(--border); padding: .8rem 0; }
+.item:first-child { border-top: 0; }
 .kill { width: 100%; font-size: 1.05rem; }
+.target-card { padding: .65rem 0; border-top: 1px solid var(--border); }
+.target-card:first-child { border-top: 0; }
+.target-card summary { cursor: pointer; font-weight: 600; list-style: none; }
+.target-card summary::-webkit-details-marker { display: none; }
+details[open] summary { margin-bottom: .35rem; }
 """
 
 
@@ -105,6 +165,14 @@ def _quick_nav() -> str:
       <a href="/">Status</a>
       <a href="/approvals">Elevated Mode</a>
       <a href="/account">Control Panel</a>
+      <div class="theme-picker">
+        <label for="deskpilot-theme">Theme</label>
+        <select id="deskpilot-theme" data-theme-select aria-label="Color theme">
+          <option value="system">System</option>
+          <option value="light">Light</option>
+          <option value="dark">Dark</option>
+        </select>
+      </div>
     </nav>
     """
 
@@ -139,19 +207,24 @@ def error_page(title: str, message: str) -> str:
     return _page(title, f"<div class='card'><h1>{html.escape(title)}</h1><p class='bad'>{html.escape(message)}</p><p><a href='/'>Back to DeskPilot Hub</a></p></div>")
 
 
-def landing_page(*, status: str, version: str, mcp_url: str, targets: list[dict[str, str]]) -> str:
-    items = []
-    for target in targets:
-        state = target["status"]
-        css = "ok" if state == "online" else "bad"
-        items.append(f"<li><strong>{html.escape(target['name'])}</strong> — <span class='{css}'>{html.escape(state)}</span></li>")
-    listing = "<ul>" + "".join(items) + "</ul>" if items else "<p class='muted'>No enabled targets yet.</p>"
+def landing_page(*, status: str, version: str, mcp_url: str, targets: list[dict[str, str]] | None) -> str:
+    if targets is None:
+        listing = "<p class='muted'>Sign in to view target status.</p>"
+        enabled_count = "—"
+    else:
+        items = []
+        for target in targets:
+            state = target["status"]
+            css = "ok" if state == "online" else "bad"
+            items.append(f"<li><strong>{html.escape(target['name'])}</strong> — <span class='{css}'>{html.escape(state)}</span></li>")
+        listing = "<ul>" + "".join(items) + "</ul>" if items else "<p class='muted'>No enabled targets yet.</p>"
+        enabled_count = str(len(targets))
     body = f"""
       {_quick_nav()}
       <div class="card">
       <h1>DeskPilot Remote MCP Hub</h1>
       <p>Status: <span class="ok">{html.escape(status)}</span> · version {html.escape(version)}</p>
-      <p>Enabled targets: {len(targets)}</p>
+      <p>Enabled targets: {enabled_count}</p>
       {listing}
       <p>MCP URL</p>
       <p><code id="mcp-url">{html.escape(mcp_url)}</code></p>
@@ -270,7 +343,9 @@ def sign_in_card(*, action: str, error: str | None = None, notice: str | None = 
 
 def account_page(*, signed_in: bool, error: str | None = None, notice: str | None = None, passkeys: bool = False) -> str:
     if not signed_in:
-        scripts = ("/static/webauthn.js",) if passkeys else ()
+        scripts = ("/static/hub.js",)
+        if passkeys:
+            scripts = ("/static/webauthn.js", "/static/hub.js")
         return _page("Owner account", _quick_nav() + sign_in_card(action="/account", error=error, notice=notice, passkeys=passkeys), scripts=scripts)
     return account_dashboard_page(error=error, notice=notice)
 
@@ -321,7 +396,10 @@ def account_dashboard_page(
         latency_text = f"{int(latency)} ms" if isinstance(latency, int) else "n/a"
         css = "ok" if target.get("reachable") else "bad"
         target_rows.append(
-            f"<li><strong>{html.escape(str(target.get('name')))}</strong> — {html.escape(enabled)} · <span class='{css}'>{html.escape(online)}</span> · {html.escape(latency_text)}</li>"
+            f"""<details class="target-card">
+              <summary>{html.escape(str(target.get('name')))} · {html.escape(enabled)} · <span class="{css}">{html.escape(online)}</span> · {html.escape(latency_text)}</summary>
+              <p class="muted">Reachability probe for configured Tailscale target. Latency: {html.escape(latency_text)}.</p>
+            </details>"""
         )
     activity_rows = []
     for item in activity or []:
@@ -366,7 +444,7 @@ def account_dashboard_page(
       </div>
       <div class="card">
         <h2>Targets health and latency</h2>
-        {"<ul>" + "".join(target_rows) + "</ul>" if target_rows else "<p class='muted'>No targets configured.</p>"}
+        {''.join(target_rows) if target_rows else "<p class='muted'>No targets configured.</p>"}
       </div>
       <div class="card">
         <h2>Recent activity</h2>
@@ -407,7 +485,9 @@ def approvals_page(
     passkeys: bool = False,
 ) -> str:
     if not signed_in:
-        scripts = ("/static/webauthn.js",) if passkeys else ()
+        scripts = ("/static/hub.js",)
+        if passkeys:
+            scripts = ("/static/webauthn.js", "/static/hub.js")
         return _page(
             "Elevated approvals",
             _quick_nav() + sign_in_card(action="/account", error=error, notice=notice, passkeys=passkeys, next_path="/approvals"),

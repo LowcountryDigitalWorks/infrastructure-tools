@@ -236,15 +236,17 @@ class HubHandler(BaseHTTPRequestHandler):
                 self._send(200, data, {"Content-Type": content_type, "Cache-Control": "no-store"})
                 return
             if path == "/":
-                targets = []
-                for target in self._app().registry.list_targets():
-                    if not target.enabled:
-                        continue
-                    health = probe_health(target)
-                    targets.append({
-                        "name": target.name,
-                        "status": "online" if health.get("reachable") else "offline",
-                    })
+                targets = None
+                if self._session_ok():
+                    targets = []
+                    for target in self._app().registry.list_targets():
+                        if not target.enabled:
+                            continue
+                        health = probe_health(target)
+                        targets.append({
+                            "name": target.name,
+                            "status": "online" if health.get("reachable") else "offline",
+                        })
                 page = landing_page(
                     status="ok",
                     version=__version__,
@@ -387,17 +389,17 @@ class HubHandler(BaseHTTPRequestHandler):
             if path.startswith("/setup/"):
                 token = path[len("/setup/"):]
                 form = self._app().oauth.parse_form(raw)
-                if not self._app().owner.setup_token_valid(token):
-                    self._send_html(404, error_page("Setup link expired", "This one-time setup link is invalid or already used."))
-                    return
                 try:
-                    self._app().owner.set_passphrase(form.get("passphrase", ""), form.get("confirm"))
-                    self._app().owner.consume_setup_token(token)
+                    self._app().owner.complete_setup(token, form.get("passphrase", ""), form.get("confirm"))
+                    self._app().oauth.revoke_all_grants()
                 except HubError as exc:
-                    self._send_html(exc.status, setup_page(token, error=exc.message or exc.code))
+                    page = setup_page(token, error=exc.message or exc.code) if exc.status != 404 else error_page(
+                        "Setup link expired", "This one-time setup link is invalid or already used."
+                    )
+                    self._send_html(exc.status, page)
                     return
                 session = self._app().owner.create_session(user_agent=self._user_agent())
-                self._app().audit.write("owner.setup_completed")
+                self._app().audit.write("owner.setup_completed", grants="revoked")
                 self._send_html(200, setup_success_page(), {"Set-Cookie": self._app().owner.cookie_header(session)})
                 return
             if path == "/account":
@@ -428,11 +430,19 @@ class HubHandler(BaseHTTPRequestHandler):
                     return
                 try:
                     self._app().owner.set_passphrase(form.get("passphrase", ""), form.get("confirm"))
+                    self._app().oauth.revoke_all_grants()
                 except HubError as exc:
                     self._send_html(exc.status, self._dashboard(error=exc.message or exc.code))
                     return
-                self._app().audit.write("owner.passphrase_changed")
-                self._send_html(200, self._dashboard(notice="Passphrase updated."))
+                session = self._app().owner.create_session(user_agent=self._user_agent())
+                self._app().audit.write("owner.passphrase_changed", grants="revoked")
+                self._send_html(
+                    200,
+                    self._dashboard(
+                        notice="Passphrase updated. Previous browser sessions and refresh grants were revoked."
+                    ),
+                    {"Set-Cookie": self._app().owner.cookie_header(session)},
+                )
                 return
             if path == "/account/signout-all":
                 if not self._session_ok():

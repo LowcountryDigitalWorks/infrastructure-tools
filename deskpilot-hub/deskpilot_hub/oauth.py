@@ -290,6 +290,7 @@ class OAuthServer:
         refresh = secrets.token_urlsafe(32)
         refresh_hash = sha256_hex(refresh)
         with self._lock:
+            self._refresh = self._load_json(REFRESH_FILE, {"tokens": {}})
             tokens = self._refresh.setdefault("tokens", {})
             tokens[refresh_hash] = {
                 "client_id": client_id,
@@ -367,6 +368,7 @@ class OAuthServer:
         refresh = form.get("refresh_token", "")
         refresh_hash = sha256_hex(refresh)
         with self._lock:
+            self._refresh = self._load_json(REFRESH_FILE, {"tokens": {}})
             tokens = self._refresh.setdefault("tokens", {})
             record = tokens.get(refresh_hash)
             if not isinstance(record, dict) or record.get("client_id") != client["client_id"]:
@@ -383,6 +385,12 @@ class OAuthServer:
             resource=str(record.get("resource") or self.config.resource),
             scope=str(record.get("scope") or "mcp"),
         )
+
+    def revoke_all_grants(self) -> None:
+        with self._lock:
+            self._refresh = {"tokens": {}}
+            self._codes.clear()
+            self._save_json(REFRESH_FILE, self._refresh)
 
     def verify_access_token(self, token: str) -> dict:
         payload = verify_signed_payload(token, self.config.signing_key)

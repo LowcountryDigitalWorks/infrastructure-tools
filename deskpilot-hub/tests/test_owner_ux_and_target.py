@@ -170,6 +170,8 @@ def test_landing_page_and_account_passphrase_change(hub):
     assert (ISSUER + "/mcp").encode() in page
     assert b"Copy MCP URL" in page
     assert b"100." not in page
+    assert b"pc-office-2023" not in page
+    assert b"Sign in to view target status" in page
     assert headers["x-frame-options"] == "DENY"
 
     status, headers, _ = hub["client"].form("/account", {
@@ -179,13 +181,20 @@ def test_landing_page_and_account_passphrase_change(hub):
     })
     assert status == 200
     cookie = _cookie_from(headers)
-    status, _, page = hub["client"].form("/account/passphrase", {
+    status, changed_headers, page = hub["client"].form("/account/passphrase", {
         "current": hub["passphrase"],
         "passphrase": "replacement-pass-99",
         "confirm": "replacement-pass-99",
     }, headers={"Cookie": cookie})
     assert status == 200
     assert b"Passphrase updated" in page
+    assert b"revoked" in page
+    status, _, signed_out = hub["client"].request("GET", "/account", headers={"Cookie": cookie})
+    assert status == 200
+    assert b"Owner passphrase" in signed_out
+    fresh = _cookie_from(changed_headers)
+    status, _, still_in = hub["client"].request("GET", "/account", headers={"Cookie": fresh})
+    assert b"Change passphrase" in still_in
 
 
 def test_mcp_unknown_session_404_annotations_and_cors(hub):
@@ -249,7 +258,7 @@ def test_init_target_and_hub_round_trip(hub, tmp_path, capsys):
     assert_private_permissions(target_dir, 0o700)
     assert_private_permissions(sandbox, 0o700)
 
-    runtime = TargetRuntime(load_token(token_file), sandbox)
+    runtime = TargetRuntime(load_token(token_file), sandbox, allow_writes=False)
     server = TargetHttpServer("127.0.0.1", 0, runtime)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -292,6 +301,22 @@ def test_init_target_and_hub_round_trip(hub, tmp_path, capsys):
         assert canary["structuredContent"]["result"]["state"] == "CANARY_OK"
         procs = call("deskpilot_process_read", {"target": "local-linux", "arguments": {}})
         assert procs["structuredContent"]["result"]["state"] == "PROCESS_READ"
+        denied = call("deskpilot_fs_write", {"target": "local-linux", "arguments": {"rel_path": "note.txt", "value": "hello"}})
+        assert denied["isError"] is True
+        assert denied["structuredContent"]["error"] == "WRITE_NOT_AUTHORIZED"
+        write_targets(hub["config_dir"], [{
+            "name": "local-linux",
+            "tailscale_host": "127.0.0.1",
+            "base_url": f"http://127.0.0.1:{port}",
+            "enabled": True,
+            "auth_token_file": str(token_file),
+            "capabilities": ["health", "typed_tools", "write"],
+        }])
+        hub["server"].app.registry.reload()
+        still_denied = call("deskpilot_fs_write", {"target": "local-linux", "arguments": {"rel_path": "note.txt", "value": "hello"}})
+        assert still_denied["isError"] is True
+        assert still_denied["structuredContent"]["error"] == "WRITE_NOT_AUTHORIZED"
+        runtime.allow_writes = True
         written = call("deskpilot_fs_write", {"target": "local-linux", "arguments": {"rel_path": "note.txt", "value": "hello"}})
         assert written["isError"] is False
         read = call("deskpilot_fs_read", {"target": "local-linux", "arguments": {"rel_path": "note.txt"}})

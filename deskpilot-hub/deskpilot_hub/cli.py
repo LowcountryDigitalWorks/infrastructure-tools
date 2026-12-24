@@ -127,6 +127,7 @@ def build_parser() -> argparse.ArgumentParser:
     target_serve.add_argument("--token-file", required=True)
     target_serve.add_argument("--sandbox-dir", required=True)
     target_serve.add_argument("--allow-wildcard-bind", action="store_true")
+    target_serve.add_argument("--allow-writes", action="store_true", help="allow sandbox fs_write and session changes")
     target_serve.add_argument("--allowed-services", default="")
     target_serve.add_argument("--allowed-read-roots", default="")
     return parser
@@ -179,6 +180,7 @@ def main(argv: list[str] | None = None) -> int:
                 Path(args.token_file).expanduser(),
                 Path(args.sandbox_dir).expanduser(),
                 allow_wildcard_bind=bool(args.allow_wildcard_bind),
+                allow_writes=bool(args.allow_writes),
                 allowed_services=parse_csv_list(args.allowed_services),
                 allowed_read_roots=parse_csv_list(args.allowed_read_roots),
             )
