@@ -1,0 +1,30 @@
+name: Chat Relay ldw-beats-01 Proof
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - 'chat-relay/**'
+      - '.github/workflows/chat-relay-beats01-proof.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  proof:
+    runs-on: [self-hosted, Linux, X64, ldw-beats-01]
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Run chat-relay Stage 1 proof
+        run: env -u PYTHONPATH bash chat-relay/run_stage1_proof.sh
+      - name: Run read-only relay_doctor check
+        run: env -u PYTHONPATH python3 chat-relay/relay_doctor.py --format table --strict
+      - name: Run read-only health_report check
+        run: env -u PYTHONPATH python3 chat-relay/health_report.py --format table --strict
+      - name: Run read-only pilot_check (synthetic)
+        run: env -u PYTHONPATH python3 chat-relay/pilot_check.py --format table --surface all

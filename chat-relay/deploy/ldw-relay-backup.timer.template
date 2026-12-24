@@ -1,0 +1,20 @@
+# LDW Chat Relay — ldw-beats-01 non-root systemd --user backup/audit timer template
+# DISABLED BY DEFAULT. Do NOT enable or install without explicit owner approval
+# from Eddie. Pairs with ldw-relay-backup.service.template.
+#
+# Enable manually (only after Eddie approves):
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now ldw-relay-backup.timer
+#   systemctl --user list-timers ldw-relay-backup.timer
+
+[Unit]
+Description=Daily LDW Chat Relay Backup Rotation Timer (disabled by default)
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+RandomizedDelaySec=15m
+Unit=ldw-relay-backup.service
+
+[Install]
+WantedBy=timers.target

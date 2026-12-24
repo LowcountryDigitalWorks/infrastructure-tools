@@ -1,0 +1,31 @@
+# LDW Chat Relay — ldw-beats-01 non-root systemd --user unit template
+# DISABLED BY DEFAULT. Do NOT enable or start without explicit owner approval
+# from Eddie. Loopback-only / synthetic data only. Zero secrets in unit file.
+#
+# Install manually (only after Eddie approves live loopback testing):
+#   mkdir -p ~/.config/systemd/user
+#   cp chat-relay/deploy/ldw-relay-beats01.service.template ~/.config/systemd/user/ldw-relay-beats01.service
+#   systemctl --user daemon-reload
+#   systemctl --user status ldw-relay-beats01.service   # inspect before starting
+
+[Unit]
+Description=LDW Chat Relay Local Loopback Web Inbox (synthetic, disabled by default)
+After=network.target
+ConditionPathExists=%h/infrastructure-tools/chat-relay/web_inbox_v0.py
+
+[Service]
+Type=simple
+WorkingDirectory=%h/infrastructure-tools
+Environment=PYTHONDONTWRITEBYTECODE=1
+# Supply RELAY_MASTER_SECRET via LoadCredential/EnvironmentFile outside git if ever enabled.
+ExecStart=/usr/bin/python3 %h/infrastructure-tools/chat-relay/web_inbox_v0.py --host 127.0.0.1 --port 8765 --journal-dir %h/.local/share/ldw-relay-synthetic
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+UMask=0077
+MemoryMax=256M
+TasksMax=32
+LimitNOFILE=1024
+
+[Install]
+WantedBy=default.target
