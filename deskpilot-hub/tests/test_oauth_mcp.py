@@ -44,7 +44,8 @@ def test_unauthenticated_mcp_returns_www_authenticate(hub):
     challenge = headers["www-authenticate"]
     assert 'resource_metadata="' + ISSUER + '/.well-known/oauth-protected-resource/mcp"' in challenge
     assert 'scope="mcp"' in challenge
-    assert headers["access-control-allow-origin"] == "*"
+    assert "access-control-allow-origin" not in headers
+    assert "mcp-session-id" in headers.get("access-control-expose-headers", "").lower()
 
 
 def test_dynamic_client_registration_rejects_invalid_redirect(hub):

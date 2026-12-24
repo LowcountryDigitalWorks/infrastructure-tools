@@ -26,7 +26,7 @@ jobs:
         run: python -m pip install pytest 'cryptography>=42'
       - name: Run DeskPilot hub tests
         working-directory: deskpilot-hub
-        run: python -m pytest -q
+        run: python -m pytest -W error -q
 
   test-windows:
     runs-on: windows-latest
@@ -40,7 +40,12 @@ jobs:
         with:
           python-version: '3.14'
       - name: Install test dependency
-        run: python -m pip install pytest 'cryptography>=42'
+        run: python -m pip install pytest build 'cryptography>=42'
+      - name: Build and verify offline Windows wheelhouse
+        working-directory: deskpilot-hub
+        run: |
+          python packaging/build_wheelhouse.py
+          powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File packaging/verify_wheelhouse.ps1
       - name: Run DeskPilot hub tests with native NTFS assertions
         working-directory: deskpilot-hub
-        run: python -m pytest -q
+        run: python -m pytest -W error -q

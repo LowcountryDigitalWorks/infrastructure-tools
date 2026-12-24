@@ -37,7 +37,11 @@ SUPPORTED_GRANT_TYPES = frozenset({"authorization_code", "refresh_token"})
 SUPPORTED_RESPONSE_TYPES = frozenset({"code"})
 
 
-def validate_redirect_uri(uri: object) -> str:
+def validate_redirect_uri(
+    uri: object,
+    *,
+    allowed_custom_schemes: frozenset[str] | None = None,
+) -> str:
     if not isinstance(uri, str) or not uri or len(uri) > 2048:
         raise HubError("INVALID_REDIRECT_URI")
     parsed = urlsplit(uri)
@@ -55,9 +59,12 @@ def validate_redirect_uri(uri: object) -> str:
         if host not in LOOPBACK_HOSTS:
             raise HubError("INVALID_REDIRECT_URI")
         return uri
-    if re.fullmatch(r"[a-z][a-z0-9+.-]*", scheme):
-        return uri
-    raise HubError("INVALID_REDIRECT_URI")
+    custom_allow = allowed_custom_schemes or frozenset()
+    if scheme not in custom_allow:
+        raise HubError("INVALID_REDIRECT_URI")
+    if not re.fullmatch(r"[a-z][a-z0-9+.-]*", scheme):
+        raise HubError("INVALID_REDIRECT_URI")
+    return uri
 
 
 def _now() -> int:
@@ -135,7 +142,10 @@ class OAuthServer:
         redirect_uris = body.get("redirect_uris")
         if not isinstance(redirect_uris, list) or not redirect_uris or len(redirect_uris) > 8:
             raise HubError("INVALID_REDIRECT_URI")
-        validated = [validate_redirect_uri(uri) for uri in redirect_uris]
+        validated = [
+            validate_redirect_uri(uri, allowed_custom_schemes=self.config.allowed_custom_redirect_schemes)
+            for uri in redirect_uris
+        ]
         auth_method = body.get("token_endpoint_auth_method", "none")
         if auth_method not in TOKEN_AUTH_METHODS:
             raise HubError("INVALID_CLIENT_METADATA")
@@ -207,7 +217,10 @@ class OAuthServer:
         if params.get("response_type") != "code":
             raise HubError("UNSUPPORTED_RESPONSE_TYPE")
         client = self._client(params.get("client_id"))
-        redirect_uri = validate_redirect_uri(params.get("redirect_uri"))
+        redirect_uri = validate_redirect_uri(
+            params.get("redirect_uri"),
+            allowed_custom_schemes=self.config.allowed_custom_redirect_schemes,
+        )
         if redirect_uri not in client["redirect_uris"]:
             raise HubError("INVALID_REDIRECT_URI")
         if params.get("code_challenge_method") != "S256":

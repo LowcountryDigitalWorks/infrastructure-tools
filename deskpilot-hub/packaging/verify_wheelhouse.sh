@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
-OUT="${ROOT}/wheelhouse-output"
+OUT="${ROOT}/wheelhouse-output/$(python -c 'import sys; print(sys.platform)')"
 REQ="${OUT}/requirements-offline.txt"
 WHEELS="${OUT}/wheels"
 

@@ -30,6 +30,34 @@ DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8787
 
 
+def _parse_origin_list(raw: object, *, env_key: str) -> frozenset[str]:
+    items: list[str] = []
+    if isinstance(raw, list):
+        items.extend(str(entry).strip() for entry in raw if isinstance(entry, str) and entry.strip())
+    env_val = os.environ.get(env_key, "").strip()
+    if env_val:
+        items.extend(part.strip() for part in env_val.split(",") if part.strip())
+    return frozenset(dict.fromkeys(items))
+
+
+def _parse_scheme_list(raw: object, *, env_key: str) -> frozenset[str]:
+    schemes: list[str] = []
+    if isinstance(raw, list):
+        for entry in raw:
+            if not isinstance(entry, str):
+                continue
+            token = entry.strip().lower().rstrip(":")
+            if token:
+                schemes.append(token)
+    env_val = os.environ.get(env_key, "").strip()
+    if env_val:
+        for part in env_val.split(","):
+            token = part.strip().lower().rstrip(":")
+            if token:
+                schemes.append(token)
+    return frozenset(dict.fromkeys(schemes))
+
+
 @dataclass(frozen=True)
 class HubConfig:
     config_dir: Path
@@ -38,6 +66,8 @@ class HubConfig:
     owner: dict
     host: str
     port: int
+    allowed_cors_origins: frozenset[str]
+    allowed_custom_redirect_schemes: frozenset[str]
 
     @property
     def resource(self) -> str:
@@ -121,4 +151,12 @@ def load_config(config_dir: str | Path, *, host: str | None = None, port: int | 
         owner=owner,
         host=bind_host,
         port=bind_port,
+        allowed_cors_origins=_parse_origin_list(
+            hub.get("allowed_cors_origins"),
+            env_key="DESKPILOT_HUB_ALLOWED_CORS_ORIGINS",
+        ),
+        allowed_custom_redirect_schemes=_parse_scheme_list(
+            hub.get("allowed_custom_redirect_schemes"),
+            env_key="DESKPILOT_HUB_ALLOWED_CUSTOM_REDIRECT_SCHEMES",
+        ),
     )

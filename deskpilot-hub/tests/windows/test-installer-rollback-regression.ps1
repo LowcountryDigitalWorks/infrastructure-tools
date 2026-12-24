@@ -1,0 +1,77 @@
+#Requires -Version 5.1
+param(
+    [Parameter(Mandatory = $true)][string]$Installer,
+    [Parameter(Mandatory = $true)][string]$WheelhouseDir,
+    [Parameter(Mandatory = $true)][string]$RequirementsPath,
+    [Parameter(Mandatory = $true)][string]$ScratchRoot
+)
+
+$ErrorActionPreference = "Stop"
+$completed = 0
+function Expect {
+    param([string]$Label, [scriptblock]$Body)
+    try { & $Body } catch {
+        throw "$Label failed: $($_.Exception.Message)"
+    }
+    $script:completed++
+    Write-Output "PASS $Label"
+}
+
+function New-FixtureRoot {
+    param([string]$Name)
+    $root = Join-Path $ScratchRoot $Name
+    New-Item -ItemType Directory -Path $root -Force | Out-Null
+    return $root
+}
+
+Expect "missing wheelhouse fails before venv" {
+    $root = New-FixtureRoot "bad-missing-wh"
+    $bad = Join-Path $root "nope"
+    & $Installer -WheelhouseDir $bad -RequirementsPath $RequirementsPath `
+        -InstallRoot $root -FixtureInstall -SkipFirewall -SkipTaskStart 2>&1 | Out-Null
+    if ($LASTEXITCODE -eq 0) { throw "expected failure" }
+    if (Test-Path (Join-Path $root ".venv")) { throw "venv created despite bad wheelhouse" }
+}
+
+Expect "tampered wheel hash fails closed" {
+    $root = New-FixtureRoot "bad-hash"
+    $localWheels = Join-Path $root "wheels"
+    Copy-Item -LiteralPath $WheelhouseDir -Destination $localWheels -Recurse
+    $localReq = Join-Path $root "requirements-offline.txt"
+    Copy-Item -LiteralPath $RequirementsPath -Destination $localReq
+    $wheel = Get-ChildItem -LiteralPath $localWheels -Filter "*.whl" -File | Select-Object -First 1
+    Add-Content -LiteralPath $wheel.FullName -Value " " -NoNewline -Encoding Ascii
+    & $Installer -WheelhouseDir $localWheels -RequirementsPath $localReq `
+        -InstallRoot $root -FixtureInstall -SkipFirewall -SkipTaskStart 2>&1 | Out-Null
+    if ($LASTEXITCODE -eq 0) { throw "expected failure" }
+    if (Test-Path (Join-Path $root ".venv")) { throw "venv left after tampered manifest" }
+}
+
+Expect "rollback after mid-install removes artifacts" {
+    $root = New-FixtureRoot "rollback-mid"
+    $sibling = Join-Path $root "pilot-keep.txt"
+    Set-Content -LiteralPath $sibling -Value "keep" -Encoding UTF8
+    & $Installer -WheelhouseDir $WheelhouseDir -RequirementsPath $RequirementsPath `
+        -InstallRoot $root -FixtureInstall -SkipFirewall -SkipTaskStart `
+        -SimulateFailureStage AfterInitTarget 2>&1 | Out-Null
+    if ($LASTEXITCODE -eq 0) { throw "expected simulated failure" }
+    if (-not (Test-Path -LiteralPath $sibling)) { throw "pre-existing sibling removed" }
+    if (Test-Path (Join-Path $root ".venv")) { throw "venv not rolled back" }
+    if (Test-Path (Join-Path $root "target")) { throw "target dir not rolled back" }
+    $report = Join-Path $root "install-rollback-report.json"
+    if (-not (Test-Path -LiteralPath $report)) { throw "rollback report missing" }
+}
+
+Expect "immediate re-run after rollback succeeds" {
+    $root = New-FixtureRoot "rerun-clean"
+    & $Installer -WheelhouseDir $WheelhouseDir -RequirementsPath $RequirementsPath `
+        -InstallRoot $root -FixtureInstall -SkipFirewall -SkipTaskStart `
+        -SimulateFailureStage AfterInitTarget 2>&1 | Out-Null
+    if ($LASTEXITCODE -eq 0) { throw "expected first-run failure" }
+    & $Installer -WheelhouseDir $WheelhouseDir -RequirementsPath $RequirementsPath `
+        -InstallRoot $root -FixtureInstall -SkipFirewall -SkipTaskStart 2>&1 | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "second run failed" }
+    if (-not (Test-Path (Join-Path $root ".venv\Scripts\deskpilot-hub.exe"))) { throw "hub exe missing" }
+}
+
+Write-Output "TOTAL $completed/4"

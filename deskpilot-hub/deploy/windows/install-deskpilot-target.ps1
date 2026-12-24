@@ -1,14 +1,16 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-  Install the DeskPilot target agent into a private Windows install root.
+  Install the DeskPilot target agent into a private Windows install root (offline wheelhouse).
 
 .DESCRIPTION
-  Review candidate: fresh-bundle init-target only, read-before-write task/firewall
-  preflight, manifest-scoped rollback. Use -FixtureInstall for isolated CI fixtures.
+  Hash-pinned offline pip install only. Scoped ownership tracking and fail-closed rollback.
 #>
 [CmdletBinding()]
 param(
+    [Parameter(Mandatory = $true)]
+    [string]$WheelhouseDir,
+    [string]$RequirementsPath = "",
     [string]$InstallRoot = "C:\LDW\Apps\DeskPilot",
     [string]$SourceRoot = "",
     [int]$Port = 8741,
@@ -18,7 +20,9 @@ param(
     [switch]$FixtureInstall,
     [string]$TaskName = "",
     [string]$FirewallRuleName = "",
-    [string]$FirewallRuleDisplayName = ""
+    [string]$FirewallRuleDisplayName = "",
+    [ValidateSet("", "AfterVenv", "AfterWheelhouseInstall", "AfterInitTarget", "AfterFirewall", "AfterTask")]
+    [string]$SimulateFailureStage = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -43,6 +47,237 @@ function Invoke-DeskPilotNative {
         throw "$Stage returned a nonzero or unknown exit. Inspect the staged installation; do not retry automatically."
     }
     return $lines
+}
+
+function Get-WheelPrefixFromDist {
+    param([string]$Distribution)
+    return ($Distribution -replace '-', '_')
+}
+
+function Find-WheelForRequirement {
+    param([string]$WheelhouseDir, [string]$Distribution, [string]$Version)
+    $prefix = Get-WheelPrefixFromDist -Distribution $Distribution
+    $pattern = "$prefix-$Version-*.whl"
+    $matches = @(Get-ChildItem -LiteralPath $WheelhouseDir -Filter $pattern -File -ErrorAction SilentlyContinue)
+    if ($matches.Count -ne 1) {
+        throw "Wheelhouse missing or ambiguous wheel for ${Distribution}==${Version} (expected $pattern)."
+    }
+    return $matches[0].FullName
+}
+
+function Test-OfflineWheelhouseManifest {
+    param([string]$WheelhouseDir, [string]$RequirementsPath)
+    if (-not (Test-Path -LiteralPath $WheelhouseDir -PathType Container)) {
+        throw "Wheelhouse directory missing: $WheelhouseDir"
+    }
+    if (-not (Test-Path -LiteralPath $RequirementsPath -PathType Leaf)) {
+        throw "Requirements manifest missing: $RequirementsPath"
+    }
+    $raw = Get-Content -LiteralPath $RequirementsPath -Raw -Encoding UTF8
+    if ([string]::IsNullOrWhiteSpace($raw)) {
+        throw "Requirements manifest is empty."
+    }
+    $requirements = @()
+    $currentName = $null
+    $currentVersion = $null
+    $currentHashes = [System.Collections.Generic.List[string]]::new()
+    $continued = $false
+    foreach ($line in ($raw -split "`r?`n")) {
+        $trim = $line.TrimEnd()
+        if (-not $trim -or $trim.StartsWith("#")) { continue }
+        if ($trim -match '^\s+--hash=sha256:([a-f0-9]{64})$') {
+            if (-not $continued -and $null -eq $currentName) {
+                throw "Malformed manifest: orphaned --hash line."
+            }
+            $currentHashes.Add($matches[1].ToLowerInvariant())
+            $continued = $false
+            continue
+        }
+        if ($trim -match '(?i)^[a-z0-9][a-z0-9._-]*==[0-9][a-z0-9._+-]*\s+--hash=') {
+            throw "Malformed manifest: inline --hash without line continuation."
+        }
+        if ($trim -match '(?i)^(http|https|git\+|file:|ftp:)') {
+            throw "Malformed manifest: URL requirement refused."
+        }
+        if ($trim.StartsWith("-e ") -or $trim.StartsWith("--editable")) {
+            throw "Malformed manifest: editable install refused."
+        }
+        if ($trim.EndsWith("\")) {
+            $body = $trim.Substring(0, $trim.Length - 1).TrimEnd()
+            if ($body -notmatch '^([A-Za-z0-9][A-Za-z0-9._-]*)==([0-9][A-Za-z0-9._+-]*)$') {
+                throw "Malformed manifest: unpinned requirement line."
+            }
+            if ($null -ne $currentName) {
+                $requirements += [pscustomobject]@{ Name = $currentName; Version = $currentVersion; Hashes = @($currentHashes.ToArray()) }
+                $currentHashes.Clear()
+            }
+            $currentName = $matches[1]
+            $currentVersion = $matches[2]
+            $continued = $true
+            continue
+        }
+        if ($trim -notmatch '^([A-Za-z0-9][A-Za-z0-9._-]*)==([0-9][A-Za-z0-9._+-]*)$') {
+            throw "Malformed manifest: unpinned or invalid requirement."
+        }
+        if ($null -ne $currentName) {
+            $requirements += [pscustomobject]@{ Name = $currentName; Version = $currentVersion; Hashes = @($currentHashes.ToArray()) }
+            $currentHashes.Clear()
+        }
+        $currentName = $matches[1]
+        $currentVersion = $matches[2]
+        $continued = $false
+    }
+    if ($null -ne $currentName) {
+        if ($currentHashes.Count -eq 0) {
+            throw "Malformed manifest: requirement $($currentName)==$currentVersion missing --hash entries."
+        }
+        $requirements += [pscustomobject]@{ Name = $currentName; Version = $currentVersion; Hashes = @($currentHashes.ToArray()) }
+    }
+    if ($requirements.Count -eq 0) {
+        throw "Requirements manifest contains no pinned packages."
+    }
+    foreach ($req in $requirements) {
+        if ($req.Hashes.Count -eq 0) {
+            throw "Requirement $($req.Name)==$($req.Version) has no hashes."
+        }
+        $wheelPath = Find-WheelForRequirement -WheelhouseDir $WheelhouseDir -Distribution $req.Name -Version $req.Version
+        $digest = (Get-FileHash -LiteralPath $wheelPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($req.Hashes -notcontains $digest) {
+            throw "Wheel hash mismatch for $($req.Name)==$($req.Version) in $wheelPath"
+        }
+    }
+    $manifestWheels = @($requirements | ForEach-Object { $_.Name.ToLowerInvariant() + "==" + $_.Version })
+    $onDisk = @(Get-ChildItem -LiteralPath $WheelhouseDir -Filter "*.whl" -File | ForEach-Object { $_.Name })
+    foreach ($file in $onDisk) {
+        if ($file -notmatch '^(.+?)-([0-9][^-]*)-') { continue }
+        $dist = ($matches[1] -replace '_', '-').ToLowerInvariant()
+        $ver = $matches[2].ToLowerInvariant()
+        if ($manifestWheels -notcontains "$dist==$ver") {
+            throw "Wheelhouse contains unlisted wheel: $file"
+        }
+    }
+}
+
+function New-InstallOwnership {
+    return [ordered]@{
+        CreatedPaths      = New-Object System.Collections.Generic.List[string]
+        CreatedFiles      = New-Object System.Collections.Generic.List[string]
+        CreatedResources  = New-Object System.Collections.Generic.List[object]
+        PreExistingPaths  = New-Object System.Collections.Generic.List[string]
+    }
+}
+
+function Register-CreatedPath {
+    param($Ownership, [string]$Path, [switch]$WasPreExisting)
+    if ($WasPreExisting) {
+        $Ownership.PreExistingPaths.Add($Path) | Out-Null
+        return
+    }
+    $Ownership.CreatedPaths.Add($Path) | Out-Null
+}
+
+function Register-CreatedFile {
+    param($Ownership, [string]$Path, [switch]$WasPreExisting)
+    if ($WasPreExisting) {
+        $Ownership.PreExistingPaths.Add($Path) | Out-Null
+        return
+    }
+    $Ownership.CreatedFiles.Add($Path) | Out-Null
+}
+
+function Remove-InstallPathSafely {
+    param([string]$Path, [ref]$Report)
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path)) {
+        return $true
+    }
+    try {
+        if (Test-Path -LiteralPath $Path -PathType Container) {
+            Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction Stop
+        } else {
+            Remove-Item -LiteralPath $Path -Force -ErrorAction Stop
+        }
+        return $true
+    } catch {
+        $stamp = (Get-Date).ToUniversalTime().ToString("yyyyMMddTHHmmssZ")
+        $quarantine = "$Path.rollback-quarantine-$stamp"
+        try {
+            Rename-Item -LiteralPath $Path -NewName (Split-Path -Leaf $quarantine) -ErrorAction Stop
+            $Report.Value.Remaining += @([ordered]@{ path = $Path; quarantinedTo = $quarantine; error = $_.Exception.Message })
+            return $false
+        } catch {
+            $Report.Value.Remaining += @([ordered]@{ path = $Path; quarantinedTo = $null; error = $_.Exception.Message })
+            return $false
+        }
+    }
+}
+
+function Write-RollbackReport {
+    param([string]$ReportPath, [hashtable]$Report)
+    $utf8NoBom = New-Object System.Text.UTF8Encoding $false
+    $json = ($Report | ConvertTo-Json -Depth 6)
+    [System.IO.File]::WriteAllText($ReportPath, $json, $utf8NoBom)
+}
+
+function Invoke-Rollback {
+    param(
+        $Ownership,
+        [string]$InstallRoot,
+        [string]$TaskName,
+        [string]$RuleInternal,
+        [string]$RuleDisplay,
+        [string]$Reason
+    )
+    $reportPath = Join-Path $InstallRoot "install-rollback-report.json"
+    $report = [ordered]@{
+        reason = $Reason
+        atUtc = (Get-Date).ToUniversalTime().ToString("o")
+        ambiguous = $false
+        removed = @()
+        remaining = @()
+    }
+    $remainingRef = [ref]@{ Remaining = $report.remaining }
+
+    foreach ($res in $Ownership.CreatedResources) {
+        if ($res.type -eq "scheduled_task" -and $res.name) {
+            try {
+                $existing = Get-ScheduledTask -TaskName $res.name -ErrorAction SilentlyContinue
+                if ($existing) {
+                    Unregister-ScheduledTask -TaskName $res.name -Confirm:$false
+                    $report.removed += "task:$($res.name)"
+                }
+            } catch {
+                $report.remaining += @([ordered]@{ resource = "task"; name = $res.name; error = $_.Exception.Message })
+            }
+        }
+        if ($res.type -eq "firewall" -and $res.name) {
+            try {
+                Get-NetFirewallRule -Name $res.name -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
+                $report.removed += "firewall:$($res.name)"
+            } catch {
+                $report.remaining += @([ordered]@{ resource = "firewall"; name = $res.name; error = $_.Exception.Message })
+            }
+        }
+        if ($res.type -eq "firewall_display" -and $res.name) {
+            try {
+                Get-NetFirewallRule -DisplayName $res.name -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
+                $report.removed += "firewall_display:$($res.name)"
+            } catch {
+                $report.remaining += @([ordered]@{ resource = "firewall_display"; name = $res.name; error = $_.Exception.Message })
+            }
+        }
+    }
+
+    $paths = @($Ownership.CreatedFiles) + @($Ownership.CreatedPaths) | Sort-Object -Descending -Unique
+    foreach ($path in $paths) {
+        if ($Ownership.PreExistingPaths -contains $path) { continue }
+        $ok = Remove-InstallPathSafely -Path $path -Report $remainingRef
+        if ($ok) { $report.removed += "path:$path" }
+    }
+
+    if ($report.remaining.Count -gt 0) { $report.ambiguous = $true }
+    if ($Reason) {
+        Write-RollbackReport -ReportPath $reportPath -Report $report
+    }
 }
 
 function Initialize-DeskPilotFreshTarget {
@@ -151,29 +386,6 @@ chmod_private_dir(Path(r'$Root'))
     }
 }
 
-function Invoke-Rollback {
-    param(
-        [string]$Task,
-        [string]$RuleInternal,
-        [string]$RuleDisplay,
-        [bool]$FirewallRegistered
-    )
-    if ($Task) {
-        $existing = Get-ScheduledTask -TaskName $Task -ErrorAction SilentlyContinue
-        if ($existing) {
-            Unregister-ScheduledTask -TaskName $Task -Confirm:$false
-        }
-    }
-    if ($FirewallRegistered) {
-        if ($RuleInternal) {
-            Get-NetFirewallRule -Name $RuleInternal -ErrorAction SilentlyContinue | Remove-NetFirewallRule
-        }
-        if ($RuleDisplay) {
-            Get-NetFirewallRule -DisplayName $RuleDisplay -ErrorAction SilentlyContinue | Remove-NetFirewallRule
-        }
-    }
-}
-
 function Get-Python {
     foreach ($candidate in @("py -3.14", "py -3", "python")) {
         $exe = $candidate.Split(" ")[0]
@@ -198,8 +410,22 @@ function Get-TailscaleIPv4 {
     throw "No Tailscale 100.64.0.0/10 IPv4 address was found. Connect Tailscale and retry."
 }
 
+function Invoke-SimulatedFailure {
+    param([string]$Stage)
+    if ($SimulateFailureStage -and $SimulateFailureStage -ceq $Stage) {
+        throw "Simulated failure at stage $Stage."
+    }
+}
+
 if (-not $SourceRoot) {
     $SourceRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
+}
+
+$WheelhouseDir = [IO.Path]::GetFullPath($WheelhouseDir)
+if (-not $RequirementsPath) {
+    $RequirementsPath = Join-Path $WheelhouseDir "requirements-offline.txt"
+} else {
+    $RequirementsPath = [IO.Path]::GetFullPath($RequirementsPath)
 }
 
 $InstallRoot = [IO.Path]::GetFullPath($InstallRoot)
@@ -232,18 +458,26 @@ if (-not $SkipFirewall) {
     Assert-DeskPilotFirewallAbsent -RuleName $FirewallRuleName -RuleDisplayName $FirewallRuleDisplayName
 }
 
+Test-OfflineWheelhouseManifest -WheelhouseDir $WheelhouseDir -RequirementsPath $RequirementsPath
+
 $venv = Join-Path $InstallRoot ".venv"
 $configDir = Join-Path $InstallRoot "target"
 $sandboxDir = Join-Path $configDir "sandbox"
 $tokenFile = Join-Path $configDir "token"
 $hubExe = Join-Path $venv "Scripts\deskpilot-hub.exe"
 $manifestPath = Join-Path $InstallRoot "install-manifest.json"
-$firewallRegistered = $false
-$taskRegistered = $false
+$ownership = New-InstallOwnership
+
+foreach ($probe in @($InstallRoot, $venv, $configDir, $manifestPath)) {
+    if (Test-Path -LiteralPath $probe) {
+        Register-CreatedPath -Ownership $ownership -Path $probe -WasPreExisting
+    }
+}
 
 if ($FixtureInstall) {
     if (-not (Test-Path -LiteralPath $InstallRoot -PathType Container)) {
         New-Item -ItemType Directory -Path $InstallRoot | Out-Null
+        Register-CreatedPath -Ownership $ownership -Path $InstallRoot
     }
     $env:PYTHONPATH = $SourceRoot
     Set-DeskPilotPrivateInstallRoot -Root $InstallRoot -PackageRoot $SourceRoot -PythonLauncher $python
@@ -257,12 +491,13 @@ if ($FixtureInstall) {
 if (Test-Path -LiteralPath $configDir) {
     throw "Existing target root refused. Use a separately reviewed migration or rollback."
 }
+if (Test-Path -LiteralPath $venv) {
+    throw "Existing virtual environment refused. Use a separately reviewed migration or rollback."
+}
 
+$installFailed = $false
+$failureReason = ""
 try {
-    if (Test-Path -LiteralPath $venv) {
-        throw "Existing virtual environment refused. Use a separately reviewed migration or rollback."
-    }
-
     if ($python -eq "py -3.14") {
         Invoke-DeskPilotNative -Executable "py" -Arguments @("-3.14", "-m", "venv", $venv) -Stage "Create venv" | Out-Null
     } elseif ($python -eq "py -3") {
@@ -270,16 +505,34 @@ try {
     } else {
         Invoke-DeskPilotNative -Executable "python" -Arguments @("-m", "venv", $venv) -Stage "Create venv" | Out-Null
     }
+    Register-CreatedPath -Ownership $ownership -Path $venv
+
+    Invoke-SimulatedFailure -Stage "AfterVenv"
 
     $venvPython = Join-Path $venv "Scripts\python.exe"
-    Invoke-DeskPilotNative -Executable $venvPython -Arguments @("-m", "pip", "install", "--upgrade", "pip") -Stage "Upgrade pip" | Out-Null
-    Invoke-DeskPilotNative -Executable $venvPython -Arguments @("-m", "pip", "install", $SourceRoot) -Stage "Install DeskPilot package" | Out-Null
+    $pipArgs = @(
+        "-m", "pip", "install",
+        "--no-index",
+        "--find-links", $WheelhouseDir,
+        "--only-binary=:all:",
+        "--require-hashes",
+        "-r", $RequirementsPath
+    )
+    Invoke-DeskPilotNative -Executable $venvPython -Arguments $pipArgs -Stage "Offline wheelhouse install" | Out-Null
+
+    Invoke-SimulatedFailure -Stage "AfterWheelhouseInstall"
 
     if (-not (Test-Path -LiteralPath $hubExe)) {
         throw "deskpilot-hub.exe was not installed under $venv"
     }
 
     Initialize-DeskPilotFreshTarget -HubExe $hubExe -ConfigDir $configDir -SandboxDir $sandboxDir -TokenFile $tokenFile
+    Register-CreatedPath -Ownership $ownership -Path $configDir
+    Register-CreatedPath -Ownership $ownership -Path $sandboxDir
+    Register-CreatedFile -Ownership $ownership -Path $tokenFile
+    Register-CreatedFile -Ownership $ownership -Path (Join-Path $configDir "target.json")
+
+    Invoke-SimulatedFailure -Stage "AfterInitTarget"
 
     if ($BindHost) {
         $tailscaleIp = $BindHost
@@ -293,7 +546,9 @@ try {
         New-NetFirewallRule -Name $FirewallRuleName -DisplayName $FirewallRuleDisplayName `
             -Direction Inbound -Action Allow -Protocol TCP -LocalPort $Port -RemoteAddress "100.64.0.0/10" | Out-Null
         Assert-LastExitCode "firewall rule"
-        $firewallRegistered = $true
+        $ownership.CreatedResources.Add([ordered]@{ type = "firewall"; name = $FirewallRuleName }) | Out-Null
+        $ownership.CreatedResources.Add([ordered]@{ type = "firewall_display"; name = $FirewallRuleDisplayName }) | Out-Null
+        Invoke-SimulatedFailure -Stage "AfterFirewall"
     }
 
     Assert-DeskPilotTaskAbsent -TaskName $TaskName
@@ -308,7 +563,9 @@ try {
         -ExecutionTimeLimit (New-TimeSpan -Seconds 0)
     Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger @($logon) -Principal $principal -Settings $settings | Out-Null
     Assert-LastExitCode "scheduled task registration"
-    $taskRegistered = $true
+    $ownership.CreatedResources.Add([ordered]@{ type = "scheduled_task"; name = $TaskName }) | Out-Null
+
+    Invoke-SimulatedFailure -Stage "AfterTask"
 
     $manifest = @{
         installRoot = $InstallRoot
@@ -320,18 +577,22 @@ try {
         port = $Port
         installedAt = (Get-Date).ToUniversalTime().ToString("o")
         fixtureInstall = [bool]$FixtureInstall
+        wheelhouseDir = $WheelhouseDir
+        requirementsPath = $RequirementsPath
     } | ConvertTo-Json -Depth 4
     $utf8NoBom = New-Object System.Text.UTF8Encoding $false
     [System.IO.File]::WriteAllText($manifestPath, $manifest, $utf8NoBom)
+    Register-CreatedFile -Ownership $ownership -Path $manifestPath
 
     if (-not $SkipTaskStart) {
         Start-ScheduledTask -TaskName $TaskName
         Assert-LastExitCode "scheduled task start"
     }
 } catch {
-    if ($taskRegistered -or $firewallRegistered) {
-        Invoke-Rollback -Task $TaskName -RuleInternal $FirewallRuleName -RuleDisplay $FirewallRuleDisplayName -FirewallRegistered $firewallRegistered
-    }
+    $installFailed = $true
+    $failureReason = $_.Exception.Message
+    Invoke-Rollback -Ownership $ownership -InstallRoot $InstallRoot -TaskName $TaskName `
+        -RuleInternal $FirewallRuleName -RuleDisplay $FirewallRuleDisplayName -Reason $failureReason
     throw
 }
 

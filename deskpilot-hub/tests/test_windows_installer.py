@@ -11,6 +11,24 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[1]
 INSTALL_PS1 = REPO_ROOT / "deploy" / "windows" / "install-deskpilot-target.ps1"
 UNINSTALL_PS1 = REPO_ROOT / "deploy" / "windows" / "uninstall-deskpilot-target.ps1"
+ROLLBACK_PS1 = REPO_ROOT / "tests" / "windows" / "test-installer-rollback-regression.ps1"
+
+
+def _wheelhouse_paths() -> tuple[Path, Path]:
+    import subprocess
+    import sys
+
+    subprocess.run(
+        [sys.executable, str(REPO_ROOT / "packaging" / "build_wheelhouse.py")],
+        check=True,
+        cwd=REPO_ROOT,
+        timeout=600,
+    )
+    out = REPO_ROOT / "packaging" / "wheelhouse-output" / sys.platform
+    wheels = out / "wheels"
+    req = out / "requirements-offline.txt"
+    assert wheels.is_dir() and req.is_file()
+    return wheels, req
 
 
 def _run_ps(script: Path, *args: str) -> subprocess.CompletedProcess[str]:
@@ -29,10 +47,15 @@ def _run_ps(script: Path, *args: str) -> subprocess.CompletedProcess[str]:
 
 @pytest.mark.skipif(os.name != "nt", reason="native Windows installer fixture")
 def test_windows_install_uninstall_rollback_fixture(tmp_path: Path):
+    wheels, req = _wheelhouse_paths()
     install_root = tmp_path / "DeskPilotFixture"
     bind_host = "100.64.0.42"
     result = _run_ps(
         INSTALL_PS1,
+        "-WheelhouseDir",
+        str(wheels),
+        "-RequirementsPath",
+        str(req),
         "-InstallRoot",
         str(install_root),
         "-SourceRoot",
@@ -99,3 +122,23 @@ def test_windows_install_uninstall_rollback_fixture(tmp_path: Path):
     final = _run_ps(UNINSTALL_PS1, "-InstallRoot", str(install_root))
     assert final.returncode == 0, final.stdout + final.stderr
     assert not install_root.exists()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="native Windows installer regression")
+def test_windows_installer_rollback_regression(tmp_path: Path):
+    wheels, req = _wheelhouse_paths()
+    scratch = tmp_path / "rollback-scratch"
+    scratch.mkdir()
+    result = _run_ps(
+        ROLLBACK_PS1,
+        "-Installer",
+        str(INSTALL_PS1),
+        "-WheelhouseDir",
+        str(wheels),
+        "-RequirementsPath",
+        str(req),
+        "-ScratchRoot",
+        str(scratch),
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "TOTAL 4/4" in result.stdout

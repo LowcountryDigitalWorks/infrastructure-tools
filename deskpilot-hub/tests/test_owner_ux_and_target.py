@@ -206,7 +206,7 @@ def test_mcp_unknown_session_404_annotations_and_cors(hub):
         headers=auth,
     )
     assert status == 200
-    assert headers["access-control-allow-origin"] == "*"
+    assert "access-control-allow-origin" not in headers
     assert "mcp-session-id" in headers["access-control-expose-headers"].lower()
     session = headers["mcp-session-id"]
     status, _, missing = hub["client"].json(

@@ -53,6 +53,20 @@ def test_fresh_target_caller_fixture_script(tmp_path: Path):
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows PowerShell installer fixtures")
+def test_native_windows_wheelhouse_verify_script():
+    verify = REPO_ROOT / "packaging" / "verify_wheelhouse.ps1"
+    subprocess.run(
+        [sys.executable, str(REPO_ROOT / "packaging" / "build_wheelhouse.py")],
+        check=True,
+        cwd=REPO_ROOT,
+        timeout=600,
+    )
+    result = _run_ps(str(verify))
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "verified" in result.stdout.lower()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows PowerShell installer fixtures")
 def test_fresh_target_caller_real_cli_script(tmp_path: Path):
     hub_cmd = tmp_path / "hub-cli.cmd"
     hub_cmd.write_text(

@@ -105,8 +105,7 @@ def test_protected_resource_parity_www_authenticate_and_cors_preflight(hub):
     ):
         status, headers, _ = hub["client"].request("OPTIONS", path)
         assert status == 204
-        assert headers["access-control-allow-origin"] == "*"
-        assert "POST" in headers["access-control-allow-methods"]
+        assert "access-control-allow-origin" not in headers
 
 
 def test_legacy_remember_checkbox_removed(hub):

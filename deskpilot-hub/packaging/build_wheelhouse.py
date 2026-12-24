@@ -10,7 +10,8 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-OUT = Path(__file__).resolve().parent / "wheelhouse-output"
+_PLATFORM = sys.platform
+OUT = Path(__file__).resolve().parent / "wheelhouse-output" / _PLATFORM
 DIST = OUT / "dist"
 WHEELS = OUT / "wheels"
 

@@ -37,12 +37,10 @@ from deskpilot_hub.targets import TargetRegistry, probe_health
 from deskpilot_hub.webauthn import PasskeyStore
 
 MAX_BODY = 65536
-MCP_CORS = {
-    "Access-Control-Allow-Origin": "*",
-    "Access-Control-Expose-Headers": "Mcp-Session-Id, WWW-Authenticate",
-}
+MCP_EXPOSE_HEADERS = "Mcp-Session-Id, WWW-Authenticate"
 STATIC_FILES = {
     "/static/hub.js": ("hub.js", "application/javascript; charset=utf-8"),
+    "/static/hub.css": ("hub.css", "text/css; charset=utf-8"),
     "/static/webauthn.js": ("webauthn.js", "application/javascript; charset=utf-8"),
 }
 
@@ -117,6 +115,23 @@ class HubHandler(BaseHTTPRequestHandler):
             raise HubError("REQUEST_TOO_LARGE", status=413)
         return self.rfile.read(length) if length else b""
 
+    def _cors_headers(self, *, mcp: bool = False) -> dict[str, str]:
+        headers: dict[str, str] = {}
+        if mcp:
+            headers["Access-Control-Expose-Headers"] = MCP_EXPOSE_HEADERS
+        origin = self.headers.get("Origin")
+        if not origin:
+            return headers
+        if origin in self._app().config.allowed_cors_origins:
+            headers["Access-Control-Allow-Origin"] = origin
+            headers["Vary"] = "Origin"
+            if mcp:
+                headers["Access-Control-Allow-Headers"] = (
+                    "Authorization, Content-Type, Accept, MCP-Protocol-Version, Mcp-Session-Id"
+                )
+                headers["Access-Control-Allow-Methods"] = "GET, POST, DELETE, OPTIONS"
+        return headers
+
     def _session_token(self) -> str | None:
         return self._app().owner.parse_cookie(self.headers.get("Cookie"))
 
@@ -173,7 +188,7 @@ class HubHandler(BaseHTTPRequestHandler):
 
     def _unauthorized(self) -> None:
         self._app().audit.write("mcp.unauthorized", path=urlsplit(self.path).path)
-        headers = {"WWW-Authenticate": self._app().oauth.www_authenticate(), **MCP_CORS}
+        headers = {"WWW-Authenticate": self._app().oauth.www_authenticate(), **self._cors_headers(mcp=True)}
         self._send_json(401, {"error": "unauthorized"}, headers, error="unauthorized")
 
     def _bearer_token(self) -> str | None:
@@ -219,12 +234,7 @@ class HubHandler(BaseHTTPRequestHandler):
         return body
 
     def do_OPTIONS(self) -> None:  # noqa: N802
-        self._send(204, b"", {
-            "Access-Control-Allow-Origin": "*",
-            "Access-Control-Allow-Headers": "Authorization, Content-Type, Accept, MCP-Protocol-Version, Mcp-Session-Id",
-            "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
-            "Access-Control-Expose-Headers": "Mcp-Session-Id, WWW-Authenticate",
-        })
+        self._send(204, b"", self._cors_headers(mcp=True))
 
     def do_GET(self) -> None:  # noqa: N802
         parsed = urlsplit(self.path)
@@ -259,19 +269,13 @@ class HubHandler(BaseHTTPRequestHandler):
                 self._send_json(200, {"status": "ok", "service": SERVICE_NAME, "version": __version__})
                 return
             if path == "/.well-known/oauth-protected-resource":
-                self._send_json(200, self._app().oauth.protected_resource_metadata(), {
-                    "Access-Control-Allow-Origin": "*",
-                })
+                self._send_json(200, self._app().oauth.protected_resource_metadata(), self._cors_headers())
                 return
             if path == "/.well-known/oauth-protected-resource/mcp":
-                self._send_json(200, self._app().oauth.protected_resource_metadata(mcp_resource=True), {
-                    "Access-Control-Allow-Origin": "*",
-                })
+                self._send_json(200, self._app().oauth.protected_resource_metadata(mcp_resource=True), self._cors_headers())
                 return
             if path == "/.well-known/oauth-authorization-server":
-                self._send_json(200, self._app().oauth.authorization_server_metadata(), {
-                    "Access-Control-Allow-Origin": "*",
-                })
+                self._send_json(200, self._app().oauth.authorization_server_metadata(), self._cors_headers())
                 return
             if path == "/oauth/authorize":
                 query = parse_qs(parsed.query)
@@ -318,13 +322,13 @@ class HubHandler(BaseHTTPRequestHandler):
                     return
                 session_id = self.headers.get("Mcp-Session-Id")
                 if self._app().mcp.sessions.get(session_id) is None:
-                    self._send_json(404, {"error": "SESSION_REQUIRED"}, MCP_CORS, error="SESSION_REQUIRED")
+                    self._send_json(404, {"error": "SESSION_REQUIRED"}, self._cors_headers(mcp=True), error="SESSION_REQUIRED")
                     return
                 self._send(200, b": deskpilot-hub\n\n", {
                     "Content-Type": "text/event-stream",
                     "Cache-Control": "no-store",
                     "Mcp-Session-Id": session_id or "",
-                    **MCP_CORS,
+                    **self._cors_headers(mcp=True),
                 })
                 return
             self._send_json(404, {"error": "not_found"}, error="not_found")
@@ -350,14 +354,10 @@ class HubHandler(BaseHTTPRequestHandler):
             if path == "/oauth/register":
                 try:
                     body = self._parse_json(raw)
-                    self._send_json(201, self._app().oauth.register_client(body), {
-                        "Access-Control-Allow-Origin": "*",
-                    })
+                    self._send_json(201, self._app().oauth.register_client(body), self._cors_headers())
                 except HubError as exc:
                     self._app().audit.write("oauth.register_rejected", error=exc.code)
-                    self._send_json(exc.status, exc.as_dict(), {
-                        "Access-Control-Allow-Origin": "*",
-                    }, error=exc.code)
+                    self._send_json(exc.status, exc.as_dict(), self._cors_headers(), error=exc.code)
                 return
             if path == "/oauth/authorize":
                 form = self._app().oauth.parse_form(raw)
@@ -377,14 +377,10 @@ class HubHandler(BaseHTTPRequestHandler):
             if path == "/oauth/token":
                 try:
                     form = self._app().oauth.parse_form(raw)
-                    self._send_json(200, self._app().oauth.token(form, authorization=self.headers.get("Authorization")), {
-                        "Access-Control-Allow-Origin": "*",
-                    })
+                    self._send_json(200, self._app().oauth.token(form, authorization=self.headers.get("Authorization")), self._cors_headers())
                 except HubError as exc:
                     self._app().audit.write("oauth.token_rejected", error=exc.code)
-                    self._send_json(exc.status, exc.as_dict(), {
-                        "Access-Control-Allow-Origin": "*",
-                    }, error=exc.code)
+                    self._send_json(exc.status, exc.as_dict(), self._cors_headers(), error=exc.code)
                 return
             if path.startswith("/setup/"):
                 token = path[len("/setup/"):]
@@ -567,11 +563,11 @@ class HubHandler(BaseHTTPRequestHandler):
                 try:
                     message = json.loads(raw.decode("utf-8"))
                 except (UnicodeDecodeError, json.JSONDecodeError):
-                    self._send_json(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "PARSE_ERROR"}}, MCP_CORS)
+                    self._send_json(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "PARSE_ERROR"}}, self._cors_headers(mcp=True))
                     return
                 session_id = self.headers.get("Mcp-Session-Id")
                 result, new_session, status = self._app().mcp.handle_rpc(message, session_id)
-                headers = {"Content-Type": "application/json", **MCP_CORS}
+                headers = {"Content-Type": "application/json", **self._cors_headers(mcp=True)}
                 if new_session:
                     headers["Mcp-Session-Id"] = new_session
                 elif session_id:
@@ -611,10 +607,10 @@ class HubHandler(BaseHTTPRequestHandler):
             return
         session_id = self.headers.get("Mcp-Session-Id")
         if not self._app().mcp.sessions.delete(session_id):
-            self._send_json(404, {"error": "SESSION_NOT_FOUND"}, MCP_CORS, error="SESSION_NOT_FOUND")
+            self._send_json(404, {"error": "SESSION_NOT_FOUND"}, self._cors_headers(mcp=True), error="SESSION_NOT_FOUND")
             return
         self._app().audit.write("mcp.session_deleted")
-        self._send(204, b"", MCP_CORS)
+        self._send(204, b"", self._cors_headers(mcp=True))
 
 
 class HubHttpServer(ThreadingHTTPServer):
