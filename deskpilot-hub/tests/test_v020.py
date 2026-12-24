@@ -497,3 +497,22 @@ def test_target_bind_allowlists_and_extended_read(tmp_path):
         raise AssertionError("traversal should be refused")
     except HubError as exc:
         assert exc.code == "PATH_TRAVERSAL_REFUSED"
+
+
+def test_owner_pages_csp_and_theme_selector(hub):
+    for path in ("/", "/account", "/approvals"):
+        status, headers, page = hub["client"].request("GET", path)
+        assert status == 200
+        csp = headers["content-security-policy"]
+        assert "form-action 'self'" in csp
+        assert "script-src 'self'" in csp
+        assert b"data-theme-select" in page
+        assert b"/static/hub.js" in page
+        assert b"deskpilot_theme" not in page.lower()
+
+    cookie, _ = _sign_in(hub)
+    status, headers, page = hub["client"].request("GET", "/account", headers={"Cookie": cookie})
+    assert status == 200
+    assert b"Owner control panel" in page
+    assert b"target-card" in page or b"Targets health" in page
+    assert "content-security-policy" in headers
