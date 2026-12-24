@@ -12,6 +12,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 INSTALL_PS1 = REPO_ROOT / "deploy" / "windows" / "install-deskpilot-target.ps1"
 UNINSTALL_PS1 = REPO_ROOT / "deploy" / "windows" / "uninstall-deskpilot-target.ps1"
 ROLLBACK_PS1 = REPO_ROOT / "tests" / "windows" / "test-installer-rollback-regression.ps1"
+OWNERSHIP_PS1 = REPO_ROOT / "tests" / "windows" / "test-installer-ownership-regression.ps1"
 
 
 def _wheelhouse_paths() -> tuple[Path, Path]:
@@ -142,3 +143,25 @@ def test_windows_installer_rollback_regression(tmp_path: Path):
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert "TOTAL 5/5" in result.stdout
+
+
+@pytest.mark.skipif(os.name != "nt", reason="native Windows installer ownership regression")
+def test_windows_installer_ownership_regression(tmp_path: Path):
+    wheels, req = _wheelhouse_paths()
+    scratch = tmp_path / "ownership-scratch"
+    scratch.mkdir()
+    result = _run_ps(
+        OWNERSHIP_PS1,
+        "-Installer",
+        str(INSTALL_PS1),
+        "-WheelhouseDir",
+        str(wheels),
+        "-RequirementsPath",
+        str(req),
+        "-ScratchRoot",
+        str(scratch),
+        "-SourceRoot",
+        str(REPO_ROOT),
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "TOTAL 3/3" in result.stdout

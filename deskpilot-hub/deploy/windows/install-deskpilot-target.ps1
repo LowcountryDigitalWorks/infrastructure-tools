@@ -21,7 +21,7 @@ param(
     [string]$TaskName = "",
     [string]$FirewallRuleName = "",
     [string]$FirewallRuleDisplayName = "",
-    [ValidateSet("", "AfterVenv", "AfterWheelhouseInstall", "AfterInitTarget", "AfterFirewall", "AfterTask")]
+    [ValidateSet("", "DuringVenv", "AfterVenv", "AfterWheelhouseInstall", "DuringTokenBundle", "AfterInitTarget", "AfterFirewall", "AfterTask", "BeforeManifest")]
     [string]$SimulateFailureStage = "",
     [switch]$FixtureSimulateRollbackQuarantine
 )
@@ -181,6 +181,8 @@ function New-InstallOwnership {
         CreatedFiles      = New-Object System.Collections.Generic.List[string]
         CreatedResources  = New-Object System.Collections.Generic.List[object]
         PreExistingPaths  = New-Object System.Collections.Generic.List[string]
+        IntendedPaths     = New-Object System.Collections.Generic.List[string]
+        IntendedFiles     = New-Object System.Collections.Generic.List[string]
     }
 }
 
@@ -200,6 +202,84 @@ function Register-CreatedFile {
         return
     }
     $Ownership.CreatedFiles.Add($Path) | Out-Null
+}
+
+function Register-IntendedPath {
+    param($Ownership, [string]$Path)
+    if (-not $Ownership.IntendedPaths.Contains($Path)) {
+        $Ownership.IntendedPaths.Add($Path) | Out-Null
+    }
+}
+
+function Register-IntendedFile {
+    param($Ownership, [string]$Path)
+    if (-not $Ownership.IntendedFiles.Contains($Path)) {
+        $Ownership.IntendedFiles.Add($Path) | Out-Null
+    }
+}
+
+function Mark-ProvenCreatedPath {
+    param($Ownership, [string]$Path)
+    if ($Ownership.PreExistingPaths.Contains($Path)) {
+        throw "Cannot mark pre-existing path as installer-created: $Path"
+    }
+    if (-not $Ownership.CreatedPaths.Contains($Path)) {
+        $Ownership.CreatedPaths.Add($Path) | Out-Null
+    }
+}
+
+function Mark-ProvenCreatedFile {
+    param($Ownership, [string]$Path)
+    if ($Ownership.PreExistingPaths.Contains($Path)) {
+        throw "Cannot mark pre-existing file as installer-created: $Path"
+    }
+    if (-not $Ownership.CreatedFiles.Contains($Path)) {
+        $Ownership.CreatedFiles.Add($Path) | Out-Null
+    }
+}
+
+function Remove-UnprovenIntendedArtifacts {
+    param($Ownership, [ref]$Report)
+    foreach ($path in @($Ownership.IntendedPaths)) {
+        if ($Ownership.PreExistingPaths.Contains($path)) { continue }
+        if ($Ownership.CreatedPaths.Contains($path)) { continue }
+        if (-not (Test-Path -LiteralPath $path)) { continue }
+        $ok = Remove-InstallPathSafely -Path $path -Report $Report
+        if ($ok) {
+            $Report.Value.removed += "unproven-intended-path:$path"
+        } else {
+            $Report.Value.remaining += @([ordered]@{
+                path = $path
+                state = "unproven-partial"
+                note = "Intended by this run but not proven-created before failure"
+            })
+        }
+    }
+    foreach ($file in @($Ownership.IntendedFiles)) {
+        if ($Ownership.PreExistingPaths.Contains($file)) { continue }
+        if ($Ownership.CreatedFiles.Contains($file)) { continue }
+        if (-not (Test-Path -LiteralPath $file)) { continue }
+        $ok = Remove-InstallPathSafely -Path $file -Report $Report
+        if ($ok) {
+            $Report.Value.removed += "unproven-intended-file:$file"
+        } else {
+            $Report.Value.remaining += @([ordered]@{
+                path = $file
+                state = "unproven-partial"
+                note = "Intended by this run but not proven-created before failure"
+            })
+        }
+    }
+}
+
+function Assert-InstallManifestWritable {
+    param($Ownership, [string]$ManifestPath)
+    if ($Ownership.PreExistingPaths.Contains($ManifestPath)) {
+        throw "EXISTING_INSTALL_MANIFEST: Pre-existing install-manifest.json at $ManifestPath will not be overwritten. Remove or migrate explicitly."
+    }
+    if (Test-Path -LiteralPath $ManifestPath) {
+        throw "AMBIGUOUS_INSTALL_MANIFEST: install-manifest.json appeared at $ManifestPath during installation without installer ownership. Refusing overwrite."
+    }
 }
 
 function Remove-InstallPathSafely {
@@ -288,9 +368,11 @@ function Invoke-Rollback {
         }
     }
 
+    Remove-UnprovenIntendedArtifacts -Ownership $Ownership -Report $reportRef
+
     $paths = @($Ownership.CreatedFiles) + @($Ownership.CreatedPaths) | Sort-Object -Descending -Unique
     foreach ($path in $paths) {
-        if ($Ownership.PreExistingPaths -contains $path) { continue }
+        if ($Ownership.PreExistingPaths.Contains($path)) { continue }
         $ok = Remove-InstallPathSafely -Path $path -Report $reportRef
         if ($ok) { $report.removed += "path:$path" }
     }
@@ -524,10 +606,14 @@ if (Test-Path -LiteralPath $configDir) {
 if (Test-Path -LiteralPath $venv) {
     throw "Existing virtual environment refused. Use a separately reviewed migration or rollback."
 }
+if ($ownership.PreExistingPaths.Contains($manifestPath)) {
+    throw "EXISTING_INSTALL_MANIFEST: Pre-existing install-manifest.json at $manifestPath will not be overwritten. Remove or migrate explicitly."
+}
 
 $installFailed = $false
 $failureReason = ""
 try {
+    Register-IntendedPath -Ownership $ownership -Path $venv
     if ($python -eq "py -3.14") {
         Invoke-DeskPilotNative -Executable "py" -Arguments @("-3.14", "-m", "venv", $venv) -Stage "Create venv" | Out-Null
     } elseif ($python -eq "py -3") {
@@ -535,7 +621,8 @@ try {
     } else {
         Invoke-DeskPilotNative -Executable "python" -Arguments @("-m", "venv", $venv) -Stage "Create venv" | Out-Null
     }
-    Register-CreatedPath -Ownership $ownership -Path $venv
+    Invoke-SimulatedFailure -Stage "DuringVenv"
+    Mark-ProvenCreatedPath -Ownership $ownership -Path $venv
 
     Invoke-SimulatedFailure -Stage "AfterVenv"
 
@@ -556,11 +643,17 @@ try {
         throw "deskpilot-hub.exe was not installed under $venv"
     }
 
+    $targetJson = Join-Path $configDir "target.json"
+    Register-IntendedPath -Ownership $ownership -Path $configDir
+    Register-IntendedPath -Ownership $ownership -Path $sandboxDir
+    Register-IntendedFile -Ownership $ownership -Path $tokenFile
+    Register-IntendedFile -Ownership $ownership -Path $targetJson
     Initialize-DeskPilotFreshTarget -HubExe $hubExe -ConfigDir $configDir -SandboxDir $sandboxDir -TokenFile $tokenFile
-    Register-CreatedPath -Ownership $ownership -Path $configDir
-    Register-CreatedPath -Ownership $ownership -Path $sandboxDir
-    Register-CreatedFile -Ownership $ownership -Path $tokenFile
-    Register-CreatedFile -Ownership $ownership -Path (Join-Path $configDir "target.json")
+    Invoke-SimulatedFailure -Stage "DuringTokenBundle"
+    Mark-ProvenCreatedPath -Ownership $ownership -Path $configDir
+    Mark-ProvenCreatedPath -Ownership $ownership -Path $sandboxDir
+    Mark-ProvenCreatedFile -Ownership $ownership -Path $tokenFile
+    Mark-ProvenCreatedFile -Ownership $ownership -Path $targetJson
 
     Invoke-SimulatedFailure -Stage "AfterInitTarget"
 
@@ -597,6 +690,10 @@ try {
 
     Invoke-SimulatedFailure -Stage "AfterTask"
 
+    Invoke-SimulatedFailure -Stage "BeforeManifest"
+    Assert-InstallManifestWritable -Ownership $ownership -ManifestPath $manifestPath
+    Register-IntendedFile -Ownership $ownership -Path $manifestPath
+
     $manifest = @{
         installRoot = $InstallRoot
         taskName = $TaskName
@@ -612,7 +709,7 @@ try {
     } | ConvertTo-Json -Depth 4
     $utf8NoBom = New-Object System.Text.UTF8Encoding $false
     [System.IO.File]::WriteAllText($manifestPath, $manifest, $utf8NoBom)
-    Register-CreatedFile -Ownership $ownership -Path $manifestPath
+    Mark-ProvenCreatedFile -Ownership $ownership -Path $manifestPath
 
     if (-not $SkipTaskStart) {
         Start-ScheduledTask -TaskName $TaskName
