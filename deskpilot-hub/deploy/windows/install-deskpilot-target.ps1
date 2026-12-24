@@ -22,7 +22,8 @@ param(
     [string]$FirewallRuleName = "",
     [string]$FirewallRuleDisplayName = "",
     [ValidateSet("", "AfterVenv", "AfterWheelhouseInstall", "AfterInitTarget", "AfterFirewall", "AfterTask")]
-    [string]$SimulateFailureStage = ""
+    [string]$SimulateFailureStage = "",
+    [switch]$FixtureSimulateRollbackQuarantine
 )
 
 $ErrorActionPreference = "Stop"
@@ -591,8 +592,21 @@ try {
 } catch {
     $installFailed = $true
     $failureReason = $_.Exception.Message
+    $fixtureRollbackLock = $null
+    if ($FixtureSimulateRollbackQuarantine -and $FixtureInstall) {
+        if (-not (Test-Path -LiteralPath $InstallRoot -PathType Container)) {
+            New-Item -ItemType Directory -Path $InstallRoot -Force | Out-Null
+        }
+        $probe = Join-Path $InstallRoot ".rollback-quarantine-probe"
+        $fixtureRollbackLock = [System.IO.File]::Open($probe, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+        Register-CreatedFile -Ownership $ownership -Path $probe
+    }
     Invoke-Rollback -Ownership $ownership -InstallRoot $InstallRoot -TaskName $TaskName `
         -RuleInternal $FirewallRuleName -RuleDisplay $FirewallRuleDisplayName -Reason $failureReason
+    if ($fixtureRollbackLock) {
+        $fixtureRollbackLock.Dispose()
+        $fixtureRollbackLock = $null
+    }
     throw
 }
 

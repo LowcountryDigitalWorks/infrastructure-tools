@@ -62,6 +62,19 @@ Expect "rollback after mid-install removes artifacts" {
     if (-not (Test-Path -LiteralPath $report)) { throw "rollback report missing" }
 }
 
+Expect "locked path rollback records ambiguous quarantine state" {
+    $root = New-FixtureRoot "rollback-locked"
+    & $Installer -WheelhouseDir $WheelhouseDir -RequirementsPath $RequirementsPath `
+        -InstallRoot $root -FixtureInstall -SkipFirewall -SkipTaskStart `
+        -SimulateFailureStage AfterInitTarget -FixtureSimulateRollbackQuarantine 2>&1 | Out-Null
+    if ($LASTEXITCODE -eq 0) { throw "expected simulated failure" }
+    $reportPath = Join-Path $root "install-rollback-report.json"
+    if (-not (Test-Path -LiteralPath $reportPath)) { throw "rollback report missing" }
+    $report = Get-Content -LiteralPath $reportPath -Raw | ConvertFrom-Json
+    if (-not $report.ambiguous) { throw "expected ambiguous rollback state" }
+    if (-not $report.remaining -or $report.remaining.Count -lt 1) { throw "expected remaining entries" }
+}
+
 Expect "immediate re-run after rollback succeeds" {
     $root = New-FixtureRoot "rerun-clean"
     & $Installer -WheelhouseDir $WheelhouseDir -RequirementsPath $RequirementsPath `
@@ -74,4 +87,4 @@ Expect "immediate re-run after rollback succeeds" {
     if (-not (Test-Path (Join-Path $root ".venv\Scripts\deskpilot-hub.exe"))) { throw "hub exe missing" }
 }
 
-Write-Output "TOTAL $completed/4"
+Write-Output "TOTAL $completed/5"
