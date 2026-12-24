@@ -204,6 +204,96 @@ Expect "approved cold activation enables and starts fixture task" {
     Invoke-Uninstall -InstallRoot $root | Out-Null
 }
 
+function Assert-OwnedTaskRolledBack {
+    param(
+        [string]$InstallRoot,
+        [string]$OwnedTaskName,
+        [string]$IncumbentTaskName
+    )
+    if (Get-ScheduledTask -TaskName $OwnedTaskName -ErrorAction SilentlyContinue) {
+        throw "owned scheduled task still registered after rollback"
+    }
+    if (-not (Get-ScheduledTask -TaskName $IncumbentTaskName -ErrorAction SilentlyContinue)) {
+        throw "incumbent scheduled task removed during owned-task rollback"
+    }
+    $reportPath = Join-Path $InstallRoot "install-rollback-report.json"
+    if (-not (Test-Path -LiteralPath $reportPath)) { throw "install-rollback-report.json missing" }
+    $report = Get-Content -LiteralPath $reportPath -Raw | ConvertFrom-Json
+  $removed = (@($report.removed) | ForEach-Object { "$_" }) -join "`n"
+    if ($removed -notmatch [regex]::Escape("task:$OwnedTaskName")) {
+        throw "rollback report did not record owned task removal"
+    }
+    if (@($report.remaining).Count -gt 0) {
+        if (-not $report.ambiguous) { throw "remaining resources require ambiguous=true on rollback report" }
+    }
+}
+
+Expect "cold readback throw rolls back owned task and preserves incumbent" {
+    $root = New-FixtureRoot "fic-cold-readback-throw"
+    $incumbent = "LDW-DeskPilot-Fictional-ReadbackInc-$([guid]::NewGuid().ToString('N').Substring(0, 6))"
+    $owned = "LDW-DeskPilot-Fictional-Owned-$([guid]::NewGuid().ToString('N').Substring(0, 6))"
+    $action = New-ScheduledTaskAction -Execute "cmd.exe" -Argument "/c exit 0"
+    $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddDays(1)
+    Register-ScheduledTask -TaskName $incumbent -Action $action -Trigger $trigger -Force | Out-Null
+    try {
+        $failed = $false
+        try {
+            $params = @{
+                WheelhouseDir                 = $WheelhouseDir
+                RequirementsPath              = $RequirementsPath
+                InstallRoot                   = $root
+                FixtureInstall                = $true
+                SkipFirewall                  = $true
+                SkipTaskStart                 = $true
+                BindHost                      = $FixtureBindHost
+                TaskName                      = $owned
+                FixtureColdTaskReadbackThrow  = $true
+            }
+            if ($SourceRoot) { $params.SourceRoot = $SourceRoot }
+            & $Installer @params 2>&1 | Out-Null
+        } catch {
+            $failed = $true
+        }
+        if (-not $failed -and $LASTEXITCODE -eq 0) { throw "expected installer failure on readback throw" }
+        Assert-OwnedTaskRolledBack -InstallRoot $root -OwnedTaskName $owned -IncumbentTaskName $incumbent
+    } finally {
+        Unregister-ScheduledTask -TaskName $incumbent -Confirm:$false -ErrorAction SilentlyContinue
+    }
+}
+
+Expect "cold non-Disabled readback rolls back owned task and preserves incumbent" {
+    $root = New-FixtureRoot "fic-cold-readback-state"
+    $incumbent = "LDW-DeskPilot-Fictional-ReadbackInc2-$([guid]::NewGuid().ToString('N').Substring(0, 6))"
+    $owned = "LDW-DeskPilot-Fictional-Owned2-$([guid]::NewGuid().ToString('N').Substring(0, 6))"
+    $action = New-ScheduledTaskAction -Execute "cmd.exe" -Argument "/c exit 0"
+    $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddDays(1)
+    Register-ScheduledTask -TaskName $incumbent -Action $action -Trigger $trigger -Force | Out-Null
+    try {
+        $failed = $false
+        try {
+            $params = @{
+                WheelhouseDir                  = $WheelhouseDir
+                RequirementsPath               = $RequirementsPath
+                InstallRoot                    = $root
+                FixtureInstall                 = $true
+                SkipFirewall                   = $true
+                SkipTaskStart                  = $true
+                BindHost                       = $FixtureBindHost
+                TaskName                       = $owned
+                FixtureColdTaskReadbackState   = "Ready"
+            }
+            if ($SourceRoot) { $params.SourceRoot = $SourceRoot }
+            & $Installer @params 2>&1 | Out-Null
+        } catch {
+            $failed = $true
+        }
+        if (-not $failed -and $LASTEXITCODE -eq 0) { throw "expected installer failure on non-Disabled readback" }
+        Assert-OwnedTaskRolledBack -InstallRoot $root -OwnedTaskName $owned -IncumbentTaskName $incumbent
+    } finally {
+        Unregister-ScheduledTask -TaskName $incumbent -Confirm:$false -ErrorAction SilentlyContinue
+    }
+}
+
 Expect "induced install failure preserves sibling and decoy resources" {
     $root = New-FixtureRoot "fic-induced-fail"
     $sibling = Join-Path $root "pilot-keep.dat"
@@ -223,4 +313,4 @@ Expect "induced install failure preserves sibling and decoy resources" {
     }
 }
 
-Write-Output "TOTAL $completed/12"
+Write-Output "TOTAL $completed/14"

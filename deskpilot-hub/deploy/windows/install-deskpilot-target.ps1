@@ -23,7 +23,9 @@ param(
     [string]$FirewallRuleDisplayName = "",
     [ValidateSet("", "DuringVenv", "AfterVenv", "AfterWheelhouseInstall", "DuringTokenBundle", "AfterInitTarget", "AfterFirewall", "AfterTask", "BeforeManifest")]
     [string]$SimulateFailureStage = "",
-    [switch]$FixtureSimulateRollbackQuarantine
+    [switch]$FixtureSimulateRollbackQuarantine,
+    [switch]$FixtureColdTaskReadbackThrow,
+    [string]$FixtureColdTaskReadbackState = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -348,6 +350,7 @@ function Invoke-Rollback {
                 }
             } catch {
                 $report.remaining += @([ordered]@{ resource = "task"; name = $res.name; error = $_.Exception.Message })
+                $report.ambiguous = $true
             }
         }
         if ($res.type -eq "firewall" -and $res.name) {
@@ -520,6 +523,21 @@ function Invoke-SimulatedFailure {
     }
 }
 
+function Assert-ColdStageTaskReadback {
+    param([string]$TaskName)
+    if ($FixtureInstall -and $FixtureColdTaskReadbackThrow) {
+        throw "FIXTURE_COLD_READBACK: simulated Get-ScheduledTask failure."
+    }
+    if ($FixtureInstall -and -not [string]::IsNullOrWhiteSpace($FixtureColdTaskReadbackState)) {
+        $registeredState = $FixtureColdTaskReadbackState
+    } else {
+        $registeredState = (Get-ScheduledTask -TaskName $TaskName -ErrorAction Stop).State
+    }
+    if ($registeredState -ne "Disabled") {
+        throw "COLD_STAGE_STATE: scheduled task must be Disabled immediately after registration, got $registeredState."
+    }
+}
+
 if (-not $SourceRoot) {
     $SourceRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 }
@@ -578,6 +596,15 @@ foreach ($probe in @($InstallRoot, $venv, $configDir, $manifestPath)) {
 }
 
 if ($FixtureInstall) {
+    if ($FixtureColdTaskReadbackThrow -and -not [string]::IsNullOrWhiteSpace($FixtureColdTaskReadbackState)) {
+        throw "FixtureColdTaskReadbackThrow and FixtureColdTaskReadbackState are mutually exclusive."
+    }
+    if ($FixtureColdTaskReadbackThrow -and -not $SkipTaskStart) {
+        throw "FixtureColdTaskReadbackThrow requires cold stage (-SkipTaskStart)."
+    }
+    if (-not [string]::IsNullOrWhiteSpace($FixtureColdTaskReadbackState) -and -not $SkipTaskStart) {
+        throw "FixtureColdTaskReadbackState requires cold stage (-SkipTaskStart)."
+    }
     if (-not (Test-Path -LiteralPath $InstallRoot -PathType Container)) {
         New-Item -ItemType Directory -Path $InstallRoot | Out-Null
         Register-CreatedPath -Ownership $ownership -Path $InstallRoot
@@ -690,21 +717,19 @@ try {
         $settingsParams.Disable = $true
     }
     $settings = New-ScheduledTaskSettingsSet @settingsParams
-    if ($coldStage -and -not $settingsParams.Disable) {
-        throw "COLD_STAGE_SETTINGS: scheduled task settings must include Disable before registration."
-    }
-    if (-not $coldStage -and $settingsParams.ContainsKey("Disable") -and $settingsParams.Disable) {
-        throw "WARM_PATH_SETTINGS: scheduled task settings must not include Disable when immediate start is requested."
+    if ($coldStage) {
+        if ($settings.Enabled -ne $false) {
+            throw "COLD_STAGE_SETTINGS: scheduled task settings.Enabled must be false before registration."
+        }
+    } elseif ($settings.Enabled -ne $true) {
+        throw "WARM_PATH_SETTINGS: scheduled task settings.Enabled must be true when immediate start is requested."
     }
     Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger @($logon) -Principal $principal -Settings $settings | Out-Null
+    $ownership.CreatedResources.Add([ordered]@{ type = "scheduled_task"; name = $TaskName }) | Out-Null
     Assert-LastExitCode "scheduled task registration"
     if ($coldStage) {
-        $registeredState = (Get-ScheduledTask -TaskName $TaskName -ErrorAction Stop).State
-        if ($registeredState -ne "Disabled") {
-            throw "COLD_STAGE_STATE: scheduled task must be Disabled immediately after registration, got $registeredState."
-        }
+        Assert-ColdStageTaskReadback -TaskName $TaskName
     }
-    $ownership.CreatedResources.Add([ordered]@{ type = "scheduled_task"; name = $TaskName }) | Out-Null
 
     Invoke-SimulatedFailure -Stage "AfterTask"
 
