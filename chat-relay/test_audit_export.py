@@ -197,3 +197,15 @@ class TestAuditBundleFileReleaseP(unittest.TestCase):
         tampered["payload"]["metadata"]["release_manifest"]["manifest_sha256"] = "b" * 64
         with self.assertRaises(DurableRefused):
             verify_audit_bundle(tampered)
+
+    def test_non_finite_metadata_rejected(self):
+        dlq = DeadLetterQueue(master_secret=b"synthetic-audit-nan-01")
+        snap = dlq.snapshot()
+        mac = dlq.seal_snapshot(snap)
+        with self.assertRaises(ValueError):
+            export_audit_bundle(
+                bundle_id="audit-nan-01",
+                repo_commit="7403e56fcef60512e2dd3460eda3d57ef952edf0",
+                sections=[AuditSection(name="dead_letter", snapshot=snap, mac=mac, verifier=dlq.verify_snapshot)],
+                extra_metadata={"metric": float("nan")},
+            )

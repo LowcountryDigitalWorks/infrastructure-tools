@@ -185,8 +185,8 @@ class FileBackedSnapshotWitness(MonotonicSnapshotWitness):
             raise WitnessHoldError("WITNESS_PATH_REFUSED")
         try:
             raw = self._path.read_text(encoding="ascii")
-            data = json.loads(raw)
-        except (OSError, UnicodeError, json.JSONDecodeError):
+            data = json.loads(raw, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
+        except (OSError, UnicodeError, ValueError, json.JSONDecodeError):
             raise WitnessHoldError("WITNESS_INVALID_CHECKPOINT") from None
         if not isinstance(data, dict) or data.get("schema") != WITNESS_SCHEMA:
             raise WitnessHoldError("WITNESS_INVALID_CHECKPOINT")
@@ -198,6 +198,7 @@ class FileBackedSnapshotWitness(MonotonicSnapshotWitness):
             sort_keys=True,
             separators=(",", ":"),
             ensure_ascii=True,
+            allow_nan=False,
         )
         atomic_write_bytes(
             self._path,

@@ -201,5 +201,13 @@ class WebhookDedupeTests(unittest.TestCase):
             self.assertEqual(ctx_nan.exception.code, "WEBHOOK_DEDUPE_TIMESTAMP_INVALID")
 
 
+    def test_save_rejects_non_finite_clock(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "dedupe.json"
+            store = WebhookDedupeStore(path, clock=lambda: float("nan"))
+            with self.assertRaises(ValueError):
+                store.check_and_record("evt-nan-clock")
+
+
 if __name__ == "__main__":
     unittest.main()

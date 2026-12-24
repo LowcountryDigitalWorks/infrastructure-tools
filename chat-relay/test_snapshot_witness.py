@@ -153,5 +153,20 @@ class SnapshotWitnessTests(unittest.TestCase):
             with self.assertRaises(WitnessHoldError):
                 FileBackedSnapshotWitness(link)
 
+    def test_file_backed_witness_rejects_non_finite_json_constants(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "witness_nan.json"
+            for bad_raw in (
+                '{"schema":1,"head":{"epoch":1,"seq":1,"state_mac_digest":"' + "a" * 64 + '","wall_high_ms":NaN}}',
+                '{"schema":1,"head":{"epoch":1,"seq":1,"state_mac_digest":"' + "a" * 64 + '","wall_high_ms":Infinity}}',
+            ):
+                path.write_text(bad_raw, encoding="ascii")
+                if os.name == "posix":
+                    os.chmod(path, 0o600)
+                with self.assertRaises(WitnessHoldError) as ctx:
+                    FileBackedSnapshotWitness(path)
+                self.assertEqual(str(ctx.exception), "WITNESS_INVALID_CHECKPOINT")
+
+
 if __name__ == "__main__":
     unittest.main()

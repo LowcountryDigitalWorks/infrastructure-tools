@@ -193,7 +193,7 @@ class WebhookDedupeStore:
             "max_entries": self._max_entries,
             "entries": dict(sorted(entries.items())),
         }
-        data = (json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+        data = (json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
         atomic_write_bytes(self._path, data, mode=0o600, refuse_symlink=True, fsync_dir_after=True)
 
     def check_and_record(self, event_id: str) -> bool:
