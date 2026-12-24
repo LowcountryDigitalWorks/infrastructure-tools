@@ -1,0 +1,32 @@
+# LDW Chat Relay — ldw-beats-01 non-root systemd --user backup/audit service template
+# DISABLED BY DEFAULT. Do NOT enable, install, or run without explicit owner approval
+# from Eddie. User-safe hardening only (no root-only directives). Zero secrets in unit file.
+#
+# Install manually (only after Eddie approves scheduled backup rotation):
+#   mkdir -p ~/.config/systemd/user ~/.config/ldw-relay
+#   cp chat-relay/deploy/ldw-relay-backup.service.template ~/.config/systemd/user/ldw-relay-backup.service
+#   cp chat-relay/deploy/ldw-relay-backup.timer.template ~/.config/systemd/user/ldw-relay-backup.timer
+#   # Create ~/.config/ldw-relay/backup.env (mode 0600, outside git) with:
+#   #   RELAY_MASTER_SECRET=<secret>
+#   #   LDW_RELAY_UNIFIED_DIR=%h/.local/share/ldw-relay-unified
+#   #   LDW_RELAY_BACKUP_DIR=%h/.local/share/ldw-relay-backups
+#   systemctl --user daemon-reload
+#   systemctl --user status ldw-relay-backup.timer   # inspect before enabling
+
+[Unit]
+Description=LDW Chat Relay Opt-In Backup Rotation & Audit Check (disabled by default)
+ConditionPathExists=%h/infrastructure-tools/chat-relay/unified_store_cli.py
+ConditionPathExists=%h/.config/ldw-relay/backup.env
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/infrastructure-tools
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONPATH=%h/infrastructure-tools/chat-relay
+EnvironmentFile=%h/.config/ldw-relay/backup.env
+ExecStart=/usr/bin/python3 %h/infrastructure-tools/chat-relay/unified_store_cli.py --opt-in LDW_UNIFIED_STORE_OPT_IN_V1 --unified-dir ${LDW_RELAY_UNIFIED_DIR} --format table backup-rotate --backup-dir ${LDW_RELAY_BACKUP_DIR} --keep 7
+NoNewPrivileges=true
+UMask=0077
+MemoryMax=256M
+TasksMax=16
+LimitNOFILE=512

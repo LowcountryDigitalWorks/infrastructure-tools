@@ -1,0 +1,20 @@
+# LDW Chat Relay — Cloudflare Worker Signal Relay (example config)
+# Copy to `wrangler.toml` locally before running `npx wrangler deploy`.
+# Keep real KV namespace IDs and secrets out of Git.
+#
+# Free-tier target ($0/mo, resets 00:00 UTC):
+# - Workers Free: 100,000 requests/day, 10 ms CPU/invocation
+# - KV Free: 100,000 reads/day, 1,000 writes/day, 1 write/sec per key, 1 GB storage
+# - Set SIGNAL_WRITE_TOKEN via `npx wrangler secret put SIGNAL_WRITE_TOKEN` (never in this file).
+
+name = "ldw-relay-signal"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+workers_dev = true
+
+[[kv_namespaces]]
+binding = "SIGNAL_KV"
+id = "REPLACE_WITH_KV_NAMESPACE_ID"
+
+[observability]
+enabled = false
