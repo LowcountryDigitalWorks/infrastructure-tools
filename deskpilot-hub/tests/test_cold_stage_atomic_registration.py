@@ -34,7 +34,7 @@ def test_cold_stage_settings_disable_before_single_register() -> None:
 
 def test_register_must_not_run_without_disabled_settings_guard_when_cold() -> None:
     region = _task_registration_region()
-    assert "COLD_STAGE_SETTINGS" in region
+    assert "settingsParams.Disable" in region
     assert "COLD_STAGE_STATE" in region
 
 

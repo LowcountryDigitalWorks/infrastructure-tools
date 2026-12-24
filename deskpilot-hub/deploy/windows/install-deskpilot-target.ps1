@@ -690,11 +690,11 @@ try {
         $settingsParams.Disable = $true
     }
     $settings = New-ScheduledTaskSettingsSet @settingsParams
-    if ($coldStage -and -not $settings.Disabled) {
-        throw "COLD_STAGE_SETTINGS: scheduled task settings must be disabled before registration."
+    if ($coldStage -and -not $settingsParams.Disable) {
+        throw "COLD_STAGE_SETTINGS: scheduled task settings must include Disable before registration."
     }
-    if (-not $coldStage -and $settings.Disabled) {
-        throw "WARM_PATH_SETTINGS: scheduled task settings must not be disabled when immediate start is requested."
+    if (-not $coldStage -and $settingsParams.ContainsKey("Disable") -and $settingsParams.Disable) {
+        throw "WARM_PATH_SETTINGS: scheduled task settings must not include Disable when immediate start is requested."
     }
     Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger @($logon) -Principal $principal -Settings $settings | Out-Null
     Assert-LastExitCode "scheduled task registration"
