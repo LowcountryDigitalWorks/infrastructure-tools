@@ -101,10 +101,10 @@ try {
         Assert-LastExitCode "venv creation"
     }
 
-    $pip = Join-Path $venv "Scripts\pip.exe"
-    & $pip install --upgrade pip
+    $venvPython = Join-Path $venv "Scripts\python.exe"
+    & $venvPython -m pip install --upgrade pip
     Assert-LastExitCode "pip upgrade"
-    & $pip install $SourceRoot
+    & $venvPython -m pip install $SourceRoot
     Assert-LastExitCode "pip install deskpilot-hub"
 
     if (-not (Test-Path $hubExe)) {
