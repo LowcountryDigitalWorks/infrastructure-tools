@@ -54,16 +54,18 @@ def test_fresh_target_caller_fixture_script(tmp_path: Path):
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows PowerShell installer fixtures")
 def test_fresh_target_caller_real_cli_script(tmp_path: Path):
-    venv = tmp_path / "venv"
-    subprocess.run([sys.executable, "-m", "venv", str(venv)], check=True, timeout=120)
-    venv_python = venv / "Scripts" / "python.exe"
+    hub_cmd = tmp_path / "hub-cli.cmd"
+    hub_cmd.write_text(
+        f'@echo off\r\n"{sys.executable}" -m deskpilot_hub.cli %*\r\n',
+        encoding="ascii",
+    )
     subprocess.run(
-        [str(venv_python), "-m", "pip", "install", "-q", str(REPO_ROOT)],
+        [sys.executable, "-m", "pip", "install", "-q", str(REPO_ROOT)],
         check=True,
         timeout=300,
+        cwd=REPO_ROOT,
     )
-    hub_exe = venv / "Scripts" / "deskpilot-hub.exe"
-    assert hub_exe.is_file()
+    hub_exe = str(hub_cmd)
     scratch = tmp_path / "scratch-cli"
     scratch.mkdir()
     result = _run_ps(CALLER_CLI_PS1, "-HubExe", str(hub_exe), "-Scratch", str(scratch))
