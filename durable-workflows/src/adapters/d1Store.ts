@@ -1,0 +1,376 @@
+import {
+  REQUIRED_TABLES,
+  type ApprovalDecision,
+  type ApprovalRequestRecord,
+  type FormalooDispatchRecord,
+  type ProcessedEventRecord,
+  type ReconciliationRunRecord,
+  type SchemaStatus,
+  type StoredReceipt,
+  type WorkflowStore,
+} from "../core/types.js";
+
+export interface D1PreparedStatementLike {
+  bind(...values: unknown[]): D1PreparedStatementLike;
+  first<T = Record<string, unknown>>(): Promise<T | null>;
+  run(): Promise<{ success: boolean; meta?: { changes?: number } }>;
+  all<T = Record<string, unknown>>(): Promise<{ results: T[] }>;
+}
+
+export interface D1DatabaseLike {
+  prepare(query: string): D1PreparedStatementLike;
+}
+
+interface ReceiptRow {
+  receipt_id: string;
+  workflow_id: string;
+  event_id: string;
+  status: StoredReceipt["status"];
+  formaloo_record_id: string | null;
+  readback_verified: number;
+  ambiguous_hold_reason: string | null;
+  completed_at: string | null;
+  normalized_payload_json: string | null;
+  expected_fields_json: string | null;
+  created_at: string;
+}
+
+function mapReceipt(row: ReceiptRow): StoredReceipt {
+  return {
+    receipt_id: row.receipt_id,
+    workflow_id: row.workflow_id,
+    event_id: row.event_id,
+    status: row.status,
+    formaloo_record_id: row.formaloo_record_id,
+    readback_verified: row.readback_verified === 1,
+    ambiguous_hold_reason: row.ambiguous_hold_reason,
+    completed_at: row.completed_at,
+    normalized_payload_json: row.normalized_payload_json,
+    expected_fields_json: row.expected_fields_json,
+    created_at: row.created_at,
+  };
+}
+
+export class D1WorkflowStore implements WorkflowStore {
+  constructor(private readonly db: D1DatabaseLike) {}
+
+  async getSchemaStatus(): Promise<SchemaStatus> {
+    const result = await this.db
+      .prepare(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%' AND name != 'd1_migrations'",
+      )
+      .all<{ name: string }>();
+    const tables = result.results.map((row) => row.name);
+    const missing = REQUIRED_TABLES.filter((name) => !tables.includes(name));
+    return {
+      ok: missing.length === 0,
+      tables,
+      missing_tables: [...missing],
+    };
+  }
+
+  async insertProcessedEvent(
+    record: ProcessedEventRecord,
+  ): Promise<"inserted" | "duplicate"> {
+    try {
+      await this.db
+        .prepare(
+          `INSERT INTO processed_events (
+            dedupe_key, event_id, idempotency_key, payload_sha256, source,
+            workspace_id, form_id, row_slug, event_type, source_updated_at,
+            revision, payload_json, received_at, workflow_id, status
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .bind(
+          record.dedupe_key,
+          record.event_id,
+          record.idempotency_key,
+          record.payload_sha256,
+          record.source,
+          record.workspace_id,
+          record.form_id,
+          record.row_slug,
+          record.event_type,
+          record.source_updated_at,
+          record.revision,
+          record.payload_json,
+          record.received_at,
+          record.workflow_id,
+          record.status,
+        )
+        .run();
+      return "inserted";
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (/UNIQUE|constraint/i.test(message)) {
+        return "duplicate";
+      }
+      throw error;
+    }
+  }
+
+  async getProcessedEvent(
+    eventId: string,
+  ): Promise<ProcessedEventRecord | null> {
+    return (
+      (await this.db
+        .prepare("SELECT * FROM processed_events WHERE event_id = ?")
+        .bind(eventId)
+        .first<ProcessedEventRecord>()) ?? null
+    );
+  }
+
+  async getProcessedEventByDedupeKey(
+    dedupeKey: string,
+  ): Promise<ProcessedEventRecord | null> {
+    return (
+      (await this.db
+        .prepare("SELECT * FROM processed_events WHERE dedupe_key = ?")
+        .bind(dedupeKey)
+        .first<ProcessedEventRecord>()) ?? null
+    );
+  }
+
+  async getProcessedEventByPayloadSha256(
+    payloadSha256: string,
+  ): Promise<ProcessedEventRecord | null> {
+    return (
+      (await this.db
+        .prepare("SELECT * FROM processed_events WHERE payload_sha256 = ?")
+        .bind(payloadSha256)
+        .first<ProcessedEventRecord>()) ?? null
+    );
+  }
+
+  async getProcessedEventByIdempotencyKey(
+    idempotencyKey: string,
+  ): Promise<ProcessedEventRecord | null> {
+    return (
+      (await this.db
+        .prepare("SELECT * FROM processed_events WHERE idempotency_key = ?")
+        .bind(idempotencyKey)
+        .first<ProcessedEventRecord>()) ?? null
+    );
+  }
+
+  async upsertReceipt(receipt: StoredReceipt): Promise<void> {
+    await this.db
+      .prepare(
+        `INSERT INTO workflow_receipts (
+          receipt_id, workflow_id, event_id, status, formaloo_record_id,
+          readback_verified, ambiguous_hold_reason, completed_at,
+          normalized_payload_json, expected_fields_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(receipt_id) DO UPDATE SET
+          status = excluded.status,
+          formaloo_record_id = excluded.formaloo_record_id,
+          readback_verified = excluded.readback_verified,
+          ambiguous_hold_reason = excluded.ambiguous_hold_reason,
+          completed_at = excluded.completed_at,
+          normalized_payload_json = excluded.normalized_payload_json,
+          expected_fields_json = excluded.expected_fields_json`,
+      )
+      .bind(
+        receipt.receipt_id,
+        receipt.workflow_id,
+        receipt.event_id,
+        receipt.status,
+        receipt.formaloo_record_id,
+        receipt.readback_verified ? 1 : 0,
+        receipt.ambiguous_hold_reason,
+        receipt.completed_at,
+        receipt.normalized_payload_json,
+        receipt.expected_fields_json,
+        receipt.created_at,
+      )
+      .run();
+  }
+
+  async getReceipt(receiptId: string): Promise<StoredReceipt | null> {
+    const row = await this.db
+      .prepare("SELECT * FROM workflow_receipts WHERE receipt_id = ?")
+      .bind(receiptId)
+      .first<ReceiptRow>();
+    return row ? mapReceipt(row) : null;
+  }
+
+  async getReceiptByWorkflowId(
+    workflowId: string,
+  ): Promise<StoredReceipt | null> {
+    const row = await this.db
+      .prepare("SELECT * FROM workflow_receipts WHERE workflow_id = ?")
+      .bind(workflowId)
+      .first<ReceiptRow>();
+    return row ? mapReceipt(row) : null;
+  }
+
+  async listReceipts(): Promise<StoredReceipt[]> {
+    const result = await this.db
+      .prepare("SELECT * FROM workflow_receipts")
+      .all<ReceiptRow>();
+    return result.results.map(mapReceipt);
+  }
+
+  async insertApprovalRequest(record: ApprovalRequestRecord): Promise<void> {
+    await this.db
+      .prepare(
+        `INSERT INTO approval_requests (
+          approval_id, workflow_id, event_id, approve_token_hash, reject_token_hash,
+          status, expires_at, consumed_at, decision, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .bind(
+        record.approval_id,
+        record.workflow_id,
+        record.event_id,
+        record.approve_token_hash,
+        record.reject_token_hash,
+        record.status,
+        record.expires_at,
+        record.consumed_at,
+        record.decision,
+        record.created_at,
+      )
+      .run();
+  }
+
+  async getApprovalRequest(
+    approvalId: string,
+  ): Promise<ApprovalRequestRecord | null> {
+    return (
+      (await this.db
+        .prepare("SELECT * FROM approval_requests WHERE approval_id = ?")
+        .bind(approvalId)
+        .first<ApprovalRequestRecord>()) ?? null
+    );
+  }
+
+  async getApprovalRequestByWorkflowId(
+    workflowId: string,
+  ): Promise<ApprovalRequestRecord | null> {
+    return (
+      (await this.db
+        .prepare("SELECT * FROM approval_requests WHERE workflow_id = ?")
+        .bind(workflowId)
+        .first<ApprovalRequestRecord>()) ?? null
+    );
+  }
+
+  async consumeApprovalRequest(
+    approvalId: string,
+    decision: ApprovalDecision,
+    consumedAt: string,
+  ): Promise<"consumed" | "already_consumed" | "missing" | "expired"> {
+    const current = await this.getApprovalRequest(approvalId);
+    if (!current) {
+      return "missing";
+    }
+    if (current.status === "consumed") {
+      return "already_consumed";
+    }
+    if (
+      current.status === "expired" ||
+      Date.parse(current.expires_at) <= Date.parse(consumedAt)
+    ) {
+      await this.db
+        .prepare(
+          "UPDATE approval_requests SET status = 'expired' WHERE approval_id = ?",
+        )
+        .bind(approvalId)
+        .run();
+      return "expired";
+    }
+
+    const result = await this.db
+      .prepare(
+        `UPDATE approval_requests
+         SET status = 'consumed', consumed_at = ?, decision = ?
+         WHERE approval_id = ? AND status = 'pending'`,
+      )
+      .bind(consumedAt, decision, approvalId)
+      .run();
+    if ((result.meta?.changes ?? 0) === 0) {
+      return "already_consumed";
+    }
+    return "consumed";
+  }
+
+  async reserveDispatch(
+    record: FormalooDispatchRecord,
+  ): Promise<"reserved" | "exists"> {
+    try {
+      await this.db
+        .prepare(
+          `INSERT INTO formaloo_dispatches (
+            operation_key, workspace_id, form_id, operation_kind, logical_identity,
+            status, formaloo_record_id, hold_reason, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .bind(
+          record.operation_key,
+          record.workspace_id,
+          record.form_id,
+          record.operation_kind,
+          record.logical_identity,
+          record.status,
+          record.formaloo_record_id,
+          record.hold_reason,
+          record.created_at,
+          record.updated_at,
+        )
+        .run();
+      return "reserved";
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (/UNIQUE|constraint/i.test(message)) {
+        return "exists";
+      }
+      throw error;
+    }
+  }
+
+  async getDispatch(
+    operationKey: string,
+  ): Promise<FormalooDispatchRecord | null> {
+    return (
+      (await this.db
+        .prepare("SELECT * FROM formaloo_dispatches WHERE operation_key = ?")
+        .bind(operationKey)
+        .first<FormalooDispatchRecord>()) ?? null
+    );
+  }
+
+  async updateDispatch(record: FormalooDispatchRecord): Promise<void> {
+    await this.db
+      .prepare(
+        `UPDATE formaloo_dispatches
+         SET status = ?, formaloo_record_id = ?, hold_reason = ?, updated_at = ?
+         WHERE operation_key = ?`,
+      )
+      .bind(
+        record.status,
+        record.formaloo_record_id,
+        record.hold_reason,
+        record.updated_at,
+        record.operation_key,
+      )
+      .run();
+  }
+
+  async insertReconciliationRun(record: ReconciliationRunRecord): Promise<void> {
+    await this.db
+      .prepare(
+        `INSERT INTO reconciliation_runs (
+          run_id, started_at, completed_at, status, report_json
+        ) VALUES (?, ?, ?, ?, ?)`,
+      )
+      .bind(
+        record.run_id,
+        record.started_at,
+        record.completed_at,
+        record.status,
+        record.report_json,
+      )
+      .run();
+  }
+}
