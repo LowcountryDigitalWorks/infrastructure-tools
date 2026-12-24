@@ -679,17 +679,30 @@ try {
     $action = New-ScheduledTaskAction -Execute $hubExe -Argument $argList -WorkingDirectory $InstallRoot
     $logon = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
     $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
-    $settings = New-ScheduledTaskSettingsSet `
-        -AllowStartIfOnBatteries `
-        -DontStopIfGoingOnBatteries `
-        -StartWhenAvailable `
-        -ExecutionTimeLimit (New-TimeSpan -Seconds 0)
     $coldStage = [bool]$SkipTaskStart
+    $settingsParams = @{
+        AllowStartIfOnBatteries  = $true
+        DontStopIfGoingOnBatteries = $true
+        StartWhenAvailable       = $true
+        ExecutionTimeLimit       = (New-TimeSpan -Seconds 0)
+    }
+    if ($coldStage) {
+        $settingsParams.Disable = $true
+    }
+    $settings = New-ScheduledTaskSettingsSet @settingsParams
+    if ($coldStage -and -not $settings.Disabled) {
+        throw "COLD_STAGE_SETTINGS: scheduled task settings must be disabled before registration."
+    }
+    if (-not $coldStage -and $settings.Disabled) {
+        throw "WARM_PATH_SETTINGS: scheduled task settings must not be disabled when immediate start is requested."
+    }
     Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger @($logon) -Principal $principal -Settings $settings | Out-Null
     Assert-LastExitCode "scheduled task registration"
     if ($coldStage) {
-        Disable-ScheduledTask -TaskName $TaskName | Out-Null
-        Assert-LastExitCode "scheduled task cold-stage disable"
+        $registeredState = (Get-ScheduledTask -TaskName $TaskName -ErrorAction Stop).State
+        if ($registeredState -ne "Disabled") {
+            throw "COLD_STAGE_STATE: scheduled task must be Disabled immediately after registration, got $registeredState."
+        }
     }
     $ownership.CreatedResources.Add([ordered]@{ type = "scheduled_task"; name = $TaskName }) | Out-Null
 
