@@ -6,12 +6,14 @@ import {
   type WorkflowStepConfig,
 } from "cloudflare:workers";
 import {
-  APPROVAL_EVENT_TYPE,
-  APPROVAL_WAIT_TIMEOUT,
   runIntakeWorkflow,
   type ApprovalEventPayload,
   type WorkflowRuntime,
 } from "./core/intakeWorkflow.js";
+import {
+  APPROVAL_EVENT_TYPE,
+  APPROVAL_WAIT_TIMEOUT,
+} from "./core/workflowContract.js";
 import {
   createFormalooClient,
   createStore,

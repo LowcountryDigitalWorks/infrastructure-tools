@@ -10,6 +10,10 @@ import {
   validateAndNormalizeIntake,
 } from "./intake.js";
 import { deriveOperationKey } from "./operationKey.js";
+import {
+  APPROVAL_EVENT_TYPE,
+  APPROVAL_WAIT_TIMEOUT,
+} from "./workflowContract.js";
 import type {
   ApprovalDecision,
   FormalooClient,
@@ -19,9 +23,6 @@ import type {
   WorkflowEventContract,
   WorkflowStore,
 } from "./types.js";
-
-export const APPROVAL_EVENT_TYPE = "eddie-approval";
-export const APPROVAL_WAIT_TIMEOUT = "30 days";
 
 export interface ApprovalEventPayload {
   decision: ApprovalDecision;

@@ -11,9 +11,12 @@ This package is designed for the **Cloudflare Workers Free** plan (`$0`). It has
 ```
 durable-workflows/
   src/core/                 Portable business logic
+  src/core/workflowContract.ts  Canonical wait-event and LAB form IDs
   src/adapters/             D1, in-memory, and Formaloo HTTP adapters
   src/worker.ts             Thin Cloudflare Worker + IntakeWorkflow
   migrations/0001_init.sql  Permanent D1 audit schema
+  migrations/0002_commercial.sql
+  scripts/verify-offline.mjs  Offline wrangler dry-run + migration checks
   test/                     Vitest suite (npm test)
 ```
 
@@ -26,9 +29,13 @@ cd durable-workflows
 npm ci
 npm run typecheck
 npm test
+npm run build
+npm run verify:offline
 npm run start:local
 npm run reconcile:local
 ```
+
+`npm run build` is `wrangler deploy --dry-run` only. It compiles the Worker and checks `wrangler.toml` without uploading. `npm run verify:offline` repeats that dry-run, then applies `0001_init.sql` and `0002_commercial.sql` to a fresh SQLite database and to local Wrangler D1, and asserts schema integrity plus re-apply idempotency. Neither command needs Cloudflare credentials or live Formaloo access.
 
 See [docs/DEPLOY_CLOUDFLARE.md](docs/DEPLOY_CLOUDFLARE.md) and [docs/DEPLOY_LOCAL_AND_DBOS.md](docs/DEPLOY_LOCAL_AND_DBOS.md).
 
@@ -73,14 +80,14 @@ npx wrangler secret put FORMALOO_API_TOKEN
 | Route | Behavior |
 | --- | --- |
 | `POST /webhooks/formaloo` | Verify `X-Formaloo-Token` (Formaloo events) or LDW HMAC (signed envelopes), confirm the row with `GET /v3.0/rows/{rowSlug}/`, permanent D1 dedupe, start `IntakeWorkflow`. Success and replay return HTTP 200 with an empty body. |
-| `POST /approvals/:token` | Verify a single-use HMAC approval/rejection token and `sendEvent('eddie-approval')` to the waiting instance. |
+| `POST /approvals/:token` | Verify a single-use HMAC approval/rejection token and `sendEvent('eddie-approval')` to the waiting instance. Canonical wait-event name: `eddie-approval`. |
 | `GET /healthz` | Non-secret health and schema status. |
 | Cron `0 6 * * *` | Daily D1-vs-Formaloo drift reconciliation. |
 
 ### IntakeWorkflow steps
 
 1. Validate and normalize the intake payload.
-2. `waitForEvent('eddie-approval', { timeout: '30 days' })`.
+2. `waitForEvent('eddie-approval', { timeout: '30 days' })`. The canonical event type is `eddie-approval` (`APPROVAL_EVENT_TYPE` in `src/core/workflowContract.ts`).
 3. Reserve `DISPATCHING` in D1, Formaloo gatekeeper write + mandatory read-back. The step sets `retries.limit = 0`. Uncertain writes become `HELD` and are never blindly retried.
 4. Persist a permanent D1 receipt.
 
@@ -88,7 +95,7 @@ npx wrangler secret put FORMALOO_API_TOKEN
 
 Workspace: **LDW LAB** (`rznrlPYZ`).
 
-Recommended lab form for webhook qualification: **LDW LAB — Webhook Update Qualification v0.1** (`piAiLYG1`). That form already has unique field `Shq0yQ48` (`operation_ref`) for duplicate/replay drills.
+Recommended lab form for webhook qualification: **LDW LAB — Webhook Update Qualification v0.1** (`piAiLYG1`). That form already has unique admin-only field `Shq0yQ48` (`operation_ref`) for duplicate/replay drills. Formaloo disallows admin-only + required, so the write gatekeeper enforces `operation_ref` itself. The pinned offline contract lives in `test/fixtures/piAiLYG1Schema.ts` and `test/piAiLYG1.schemaContract.test.ts`.
 
 Formaloo native webhooks:
 
@@ -158,6 +165,20 @@ const signed = await signWebhookBody(process.env.WEBHOOK_HMAC_SECRET!, rawBody, 
 ```
 
 Approval URLs are `POST /approvals/<token>`. Tokens expire (default 30 days, matching `waitForEvent`) and are single-use in D1.
+
+## Workflow wait-event contract
+
+Canonical approval wait-event name: **`eddie-approval`**.
+
+| Item | Value |
+| --- | --- |
+| Constant | `APPROVAL_EVENT_TYPE` in `src/core/workflowContract.ts` |
+| Cloudflare | `step.waitForEvent('eddie-approval', { type: 'eddie-approval', timeout: '30 days' })` |
+| Local runner | `LocalWorkflowEngine.sendEvent({ type: 'eddie-approval', ... })` |
+| DBOS exit path | `DBOS.recv('eddie-approval', ...)` |
+| Timeout | `30 days` (`APPROVAL_WAIT_TIMEOUT`) |
+
+`business-operations#798` drafted this wait as `qualification-decision`. That name is **not** accepted at runtime. Sync `#798` to `eddie-approval` so the registry and this package stay unambiguous.
 
 ## Formaloo write gatekeeper
 

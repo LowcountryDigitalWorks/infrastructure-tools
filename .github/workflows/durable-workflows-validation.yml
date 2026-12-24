@@ -32,3 +32,7 @@ jobs:
         run: npm run typecheck
       - name: Test
         run: npm test
+      - name: Build (offline wrangler dry-run)
+        run: npm run build
+      - name: Offline D1/SQLite verification
+        run: npm run verify:offline

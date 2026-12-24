@@ -55,7 +55,7 @@ Keep `/etc/ldw/durable-workflows.env` mode `0600`. Do not put secret values in t
 
 1. Implement `WorkflowStore` against Postgres.
 2. Keep `FormalooClient`.
-3. Replace Cloudflare `waitForEvent` / local `LocalWorkflowEngine` with a DBOS workflow that calls `runIntakeWorkflow()` and waits on `DBOS.recv('eddie-approval')`.
+3. Replace Cloudflare `waitForEvent` / local `LocalWorkflowEngine` with a DBOS workflow that calls `runIntakeWorkflow()` and waits on `DBOS.recv('eddie-approval')`. The canonical event name is `eddie-approval`, not the `#798` draft alias `qualification-decision`.
 4. Keep gatekeeper reservation (`DISPATCHING` before create), `HELD` on ambiguous writes, and commercial transitions unchanged.
 
 `@dbos-inc/dbos-sdk` is MIT and Postgres-backed in TypeScript. Do not add it to this `$0` Cloudflare/local package until an explicit exit is approved.

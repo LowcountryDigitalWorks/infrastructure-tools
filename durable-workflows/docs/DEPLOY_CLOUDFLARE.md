@@ -37,6 +37,15 @@ npx wrangler secret put ADMIN_BEARER_TOKEN
 
 `ADMIN_BEARER_TOKEN` protects `GET /admin/held` and `GET /admin/reconcile/latest`. If it is unset, those routes fail closed with HTTP 401.
 
+## Offline verification (no credentials)
+
+```bash
+npm run build
+npm run verify:offline
+```
+
+`npm run build` runs `wrangler deploy --dry-run` and does not upload. `npm run verify:offline` also applies both D1 migrations locally and checks schema integrity. Do not pass `--remote`.
+
 ## Deploy
 
 ```bash

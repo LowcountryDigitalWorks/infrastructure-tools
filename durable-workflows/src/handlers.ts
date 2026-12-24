@@ -5,10 +5,10 @@ import {
   verifyApprovalToken,
 } from "./core/approvals.js";
 import {
-  APPROVAL_EVENT_TYPE,
   recordInboundEvent,
   type ApprovalEventPayload,
 } from "./core/intakeWorkflow.js";
+import { APPROVAL_EVENT_TYPE } from "./core/workflowContract.js";
 import {
   FORMALOO_TOKEN_HEADER,
   parseFormalooWebhookPayload,

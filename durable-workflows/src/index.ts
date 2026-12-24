@@ -8,6 +8,7 @@ export * from "./core/formalooGatekeeper.js";
 export * from "./core/approvals.js";
 export * from "./core/reconcile.js";
 export * from "./core/intakeWorkflow.js";
+export * from "./core/workflowContract.js";
 export * from "./core/commercialWorkflow.js";
 export * from "./core/approvalUi.js";
 export { openSqliteStore } from "./adapters/sqliteStore.js";

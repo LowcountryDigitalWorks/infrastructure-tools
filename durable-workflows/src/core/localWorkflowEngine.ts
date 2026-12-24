@@ -1,10 +1,10 @@
 import {
-  APPROVAL_EVENT_TYPE,
   runIntakeWorkflow,
   type ApprovalEventPayload,
   type IntakeWorkflowParams,
   type WorkflowRuntime,
 } from "./intakeWorkflow.js";
+import { APPROVAL_EVENT_TYPE } from "./workflowContract.js";
 import type { FormalooClient, WorkflowStore } from "./types.js";
 
 interface Waiter {
