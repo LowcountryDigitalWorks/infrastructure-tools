@@ -219,10 +219,10 @@ function Remove-InstallPathSafely {
         $quarantine = "$Path.rollback-quarantine-$stamp"
         try {
             Rename-Item -LiteralPath $Path -NewName (Split-Path -Leaf $quarantine) -ErrorAction Stop
-            $Report.Value.Remaining += @([ordered]@{ path = $Path; quarantinedTo = $quarantine; error = $_.Exception.Message })
+            $Report.Value.remaining += @([ordered]@{ path = $Path; quarantinedTo = $quarantine; error = $_.Exception.Message })
             return $false
         } catch {
-            $Report.Value.Remaining += @([ordered]@{ path = $Path; quarantinedTo = $null; error = $_.Exception.Message })
+            $Report.Value.remaining += @([ordered]@{ path = $Path; quarantinedTo = $null; error = $_.Exception.Message })
             return $false
         }
     }
@@ -256,7 +256,7 @@ function Invoke-Rollback {
         removed = @()
         remaining = @()
     }
-    $remainingRef = [ref]@{ Remaining = $report.remaining }
+    $reportRef = [ref]$report
 
     foreach ($res in $Ownership.CreatedResources) {
         if ($res.type -eq "scheduled_task" -and $res.name) {
@@ -291,11 +291,11 @@ function Invoke-Rollback {
     $paths = @($Ownership.CreatedFiles) + @($Ownership.CreatedPaths) | Sort-Object -Descending -Unique
     foreach ($path in $paths) {
         if ($Ownership.PreExistingPaths -contains $path) { continue }
-        $ok = Remove-InstallPathSafely -Path $path -Report $remainingRef
+        $ok = Remove-InstallPathSafely -Path $path -Report $reportRef
         if ($ok) { $report.removed += "path:$path" }
     }
 
-    if ($report.remaining.Count -gt 0) { $report.ambiguous = $true }
+    if (@($report.remaining).Count -gt 0) { $report.ambiguous = $true }
     if ($Reason) {
         Write-RollbackReport -ReportPath $reportPath -Report $report
     }
@@ -500,9 +500,18 @@ if ($FixtureInstall) {
         New-Item -ItemType Directory -Path $InstallRoot | Out-Null
         Register-CreatedPath -Ownership $ownership -Path $InstallRoot
     }
-    $env:PYTHONPATH = $SourceRoot
-    Set-DeskPilotPrivateInstallRoot -Root $InstallRoot -PackageRoot $SourceRoot -PythonLauncher $python
-    Assert-LastExitCode "private install root (fixture)"
+    $savedPythonPath = $env:PYTHONPATH
+    try {
+        $env:PYTHONPATH = $SourceRoot
+        Set-DeskPilotPrivateInstallRoot -Root $InstallRoot -PackageRoot $SourceRoot -PythonLauncher $python
+        Assert-LastExitCode "private install root (fixture)"
+    } finally {
+        if ([string]::IsNullOrEmpty($savedPythonPath)) {
+            Remove-Item -Path Env:PYTHONPATH -ErrorAction SilentlyContinue
+        } else {
+            $env:PYTHONPATH = $savedPythonPath
+        }
+    }
 } else {
     if (-not (Test-Path -LiteralPath $InstallRoot -PathType Container)) {
         throw "Fresh setup requires a pre-provisioned private install root."
