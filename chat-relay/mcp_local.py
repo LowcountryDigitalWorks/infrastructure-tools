@@ -108,7 +108,7 @@ class GroupTransportClient:
             body = {"group_id": args["group_id"], "message_id": args["message_id"]}
         conn = http.client.HTTPConnection("127.0.0.1", self._port, timeout=3)
         try:
-            payload = json.dumps(body, separators=(",", ":")).encode() if body else None
+            payload = json.dumps(body, separators=(",", ":"), allow_nan=False).encode() if body else None
             conn.request(
                 method, path, body=payload,
                 headers={"X-LDW-Role": self.role,
@@ -119,7 +119,7 @@ class GroupTransportClient:
             raw = response.read(MAX_RESPONSE + 1)
             if len(raw) > MAX_RESPONSE:
                 raise BridgeError("RESPONSE_TOO_LARGE")
-            obj = json.loads(raw)
+            obj = json.loads(raw, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
             if not isinstance(obj, dict):
                 raise BridgeError("INVALID_RELAY_RESULT")
             if response.status != 200:
@@ -129,7 +129,7 @@ class GroupTransportClient:
                     code = "RELAY_REFUSED"
                 raise BridgeError(code)
             return obj
-        except (OSError, TimeoutError, json.JSONDecodeError, http.client.HTTPException):
+        except (OSError, TimeoutError, ValueError, json.JSONDecodeError, http.client.HTTPException):
             raise BridgeError("RELAY_UNAVAILABLE_OR_AMBIGUOUS") from None
         finally:
             conn.close()
@@ -191,11 +191,11 @@ class StdioMcpBridge:
             try:
                 result = self._client.invoke(name, params.get("arguments", {}))
                 return self._response(rid, {"content": [
-                    {"type": "text", "text": json.dumps(result, separators=(",", ":"))}
+                    {"type": "text", "text": json.dumps(result, separators=(",", ":"), allow_nan=False)}
                 ], "isError": False})
             except BridgeError as ex:
                 return self._response(rid, {"content": [
-                    {"type": "text", "text": json.dumps({"error": ex.code})}
+                    {"type": "text", "text": json.dumps({"error": ex.code}, allow_nan=False)}
                 ], "isError": True})
         return self._response(rid, error={"code": -32601, "message": "METHOD_NOT_FOUND"})
 
@@ -210,13 +210,13 @@ class StdioMcpBridge:
             if not line.endswith("\n") or len(line.encode("utf-8")) > MAX_FRAME:
                 break
             try:
-                message = json.loads(line)
-            except json.JSONDecodeError:
+                message = json.loads(line, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
+            except (ValueError, json.JSONDecodeError):
                 result = self._response(None, error={"code": -32700, "message": "PARSE_ERROR"})
             else:
                 result = self.handle(message)
             if result is not None:
-                sink.write(json.dumps(result, separators=(",", ":")) + "\n")
+                sink.write(json.dumps(result, separators=(",", ":"), allow_nan=False) + "\n")
                 sink.flush()
 
 

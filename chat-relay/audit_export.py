@@ -209,8 +209,8 @@ def verify_audit_bundle_file(bundle_path: str | Any) -> dict[str, Any]:
     finally:
         os.close(fd)
     try:
-        bundle = json.loads(raw_text)
-    except json.JSONDecodeError as exc:
+        bundle = json.loads(raw_text, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
+    except (ValueError, json.JSONDecodeError) as exc:
         raise DurableRefused("DURABLE_TAMPER") from exc
     verify_audit_bundle(bundle)
     return {

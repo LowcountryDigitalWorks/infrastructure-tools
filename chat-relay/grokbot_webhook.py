@@ -463,8 +463,8 @@ class CursorStateStore:
         if not self.path.exists():
             return -1
         try:
-            raw = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+            raw = json.loads(self.path.read_text(encoding="utf-8"), parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
             raise RelayError(500, "CORRUPT_CURSOR_STATE") from exc
         if not isinstance(raw, dict):
             raise RelayError(500, "CORRUPT_CURSOR_STATE")
@@ -690,7 +690,7 @@ def main(argv: list[str] | None = None) -> int:
 
         if not args.payload_file:
             raise RelayError(400, "MISSING_PAYLOAD_FILE")
-        envelope = json.loads(Path(args.payload_file).read_text(encoding="utf-8"))
+        envelope = json.loads(Path(args.payload_file).read_text(encoding="utf-8"), parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
         store = CursorStateStore(args.state_file) if args.state_file else None
         pusher = GrokbotWebhookPusher(config, state_store=store)
 
@@ -711,7 +711,7 @@ def main(argv: list[str] | None = None) -> int:
     except RelayError as exc:
         print(json.dumps({"status": "ERROR", "code": exc.code}, sort_keys=True), file=sys.stderr)
         return 2
-    except json.JSONDecodeError:
+    except (ValueError, json.JSONDecodeError):
         print(json.dumps({"status": "ERROR", "code": "INVALID_JSON"}, sort_keys=True), file=sys.stderr)
         return 2
 

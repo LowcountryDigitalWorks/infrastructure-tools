@@ -219,7 +219,7 @@ class CfSignalClient:
                         etag=etag,
                         error_code="RESPONSE_TOO_LARGE",
                     )
-                parsed = json.loads(raw.decode("utf-8")) if raw else {}
+                parsed = json.loads(raw.decode("utf-8"), parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c))) if raw else {}
                 decision = str(parsed.get("decision") or ("OK" if 200 <= status < 300 else "ERROR"))
                 return SignalClientResult(
                     ok=200 <= status < 300,
@@ -244,7 +244,7 @@ class CfSignalClient:
             try:
                 body = exc.read(MAX_RESPONSE_BYTES)
                 if body:
-                    parsed_err = json.loads(body.decode("utf-8"))
+                    parsed_err = json.loads(body.decode("utf-8"), parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
                     if isinstance(parsed_err, dict) and isinstance(parsed_err.get("error"), str):
                         err_code = parsed_err["error"]
             except Exception:
@@ -313,7 +313,7 @@ class CfSignalClient:
             },
             room_id,
         )
-        body = json.dumps(poke, separators=(",", ":"), sort_keys=True).encode("utf-8")
+        body = json.dumps(poke, separators=(",", ":"), sort_keys=True, allow_nan=False).encode("utf-8")
         headers = {
             "Authorization": f"Bearer {self._write_token}",
             "Content-Type": "application/json; charset=utf-8",
@@ -404,7 +404,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.seq is None:
                 current = client.get_signal(args.room_id)
                 if not current.ok:
-                    print(json.dumps(current.to_safe_dict(), sort_keys=True) if fmt == "json" else _format_table(current))
+                    print(json.dumps(current.to_safe_dict(), sort_keys=True, allow_nan=False) if fmt == "json" else _format_table(current))
                     return 1
                 next_seq = extract_room_seq(current.data, args.room_id) + 1
             else:
@@ -423,9 +423,9 @@ def main(argv: list[str] | None = None) -> int:
             decision="ERROR",
             error_code=exc.code,
         )
-        print(json.dumps(err_res.to_safe_dict(), sort_keys=True) if fmt == "json" else _format_table(err_res))
+        print(json.dumps(err_res.to_safe_dict(), sort_keys=True, allow_nan=False) if fmt == "json" else _format_table(err_res))
         return 2
-    print(json.dumps(res.to_safe_dict(), sort_keys=True) if fmt == "json" else _format_table(res))
+    print(json.dumps(res.to_safe_dict(), sort_keys=True, allow_nan=False) if fmt == "json" else _format_table(res))
     return 0 if res.ok else 1
 
 
