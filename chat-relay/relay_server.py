@@ -503,10 +503,17 @@ def _make_handler(app: RelayServerApp) -> type[BaseHTTPRequestHandler]:
             rooms = [r for r in raw_rooms if r.get("room_id") in allowed_rooms]
             presence = app.messenger.get_presence(role, role)
             rows: list[dict[str, Any]] | None = None
+            has_more = False
+            next_after_seq = None
             if selected is not None:
                 try:
                     room_page = proj.read_room_rows(selected)
-                    rows = room_page.get("rows", []) if isinstance(room_page, dict) else room_page
+                    if isinstance(room_page, dict):
+                        rows = room_page.get("rows", [])
+                        has_more = bool(room_page.get("has_more"))
+                        next_after_seq = room_page.get("next_after_seq")
+                    else:
+                        rows = room_page
                 except RelayError:
                     rows = []
             can_compose = (
@@ -532,6 +539,8 @@ def _make_handler(app: RelayServerApp) -> type[BaseHTTPRequestHandler]:
                     room_rows=rows,
                     presence=presence,
                     search_query=search_query,
+                    has_more=has_more,
+                    next_after_seq=next_after_seq,
                     density=density,
                     sort=sort,
                     limit=limit,
@@ -661,6 +670,8 @@ def _make_handler(app: RelayServerApp) -> type[BaseHTTPRequestHandler]:
                 presence = app.messenger.get_presence(role, role)
                 selected = qs.get("room_id", [None])[0]
                 rows: list[dict[str, Any]] | None = None
+                has_more = False
+                next_after_seq = None
                 if selected is not None:
                     if not _ROOM_ID_RE.match(selected):
                         self._handle_error(RelayError(400, "INVALID_ROOM_ID"), want_html=True, correlation_id=cid)
@@ -689,8 +700,14 @@ def _make_handler(app: RelayServerApp) -> type[BaseHTTPRequestHandler]:
                             correlation_id=cid,
                         )
                         return
-                    rows = room_page.get("rows", []) if isinstance(room_page, dict) else room_page
+                    if isinstance(room_page, dict):
+                        rows = room_page.get("rows", [])
+                        has_more = bool(room_page.get("has_more"))
+                        next_after_seq = room_page.get("next_after_seq")
+                    else:
+                        rows = room_page
                 raw_q = qs.get("q", [None])[0]
+                raw_sender = qs.get("sender", [None])[0]
                 raw_density = qs.get("density", [None])[0]
                 raw_sort = qs.get("sort", [None])[0]
                 raw_limit = qs.get("limit", [None])[0]
@@ -720,6 +737,9 @@ def _make_handler(app: RelayServerApp) -> type[BaseHTTPRequestHandler]:
                         room_rows=rows,
                         presence=presence,
                         search_query=raw_q,
+                        sender_filter=raw_sender,
+                        has_more=has_more,
+                        next_after_seq=next_after_seq,
                         density=raw_density,
                         sort=raw_sort,
                         limit=raw_limit,

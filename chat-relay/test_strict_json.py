@@ -1,14 +1,21 @@
 import io
 import json
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
 
 import audit_export
 import grokbot_webhook
+import group_relay
 import mcp_local
+import relay
+import relay_observability
 import relay_server
 import relay_tokens
+import release_manifest
+import stage4_triggers
+import unified_store
 from relay_common import RelayError
 
 
@@ -70,6 +77,93 @@ class StrictJsonTests(unittest.TestCase):
                     path.write_text(f'{{"payload": {literal}}}', encoding="utf-8")
                     with self.assertRaises(audit_export.DurableRefused):
                         audit_export.verify_audit_bundle_file(path)
+
+    def test_relay_json_wire_rejects_nonfinite(self) -> None:
+        for val in (float("nan"), float("inf"), float("-inf")):
+            with self.subTest(val=val):
+                with self.assertRaises(ValueError):
+                    relay._json_wire({"x": val})
+
+    def test_relay_reject_json_constant_helper(self) -> None:
+        for literal in ("NaN", "Infinity", "-Infinity"):
+            with self.subTest(literal=literal):
+                with self.assertRaises(ValueError):
+                    json.loads(f'[{literal}]', parse_constant=relay.reject_json_constant)
+
+    def test_group_relay_parse_room_config_rejects_nonfinite(self) -> None:
+        for literal in ("NaN", "Infinity", "-Infinity"):
+            with self.subTest(literal=literal):
+                with self.assertRaises(ValueError):
+                    group_relay.parse_room_config(f'{{"room1": {{"cap": {literal}}}}}')
+
+    def test_release_manifest_rejects_nonfinite(self) -> None:
+        with self.assertRaises(ValueError):
+            release_manifest.compute_manifest_digest({"a.py": {"size": float("nan")}})
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "manifest.json"
+            for literal in ("NaN", "Infinity", "-Infinity"):
+                with self.subTest(literal=literal):
+                    path.write_text(f'{{"version": {literal}}}', encoding="utf-8")
+                    with self.assertRaises(ValueError):
+                        release_manifest.load_manifest_file(path)
+
+    def test_stage4_triggers_rejects_nonfinite(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            reg = stage4_triggers.Stage4TriggerCoordinator(
+                master_secret=b"k" * 32,
+                clock=lambda: 1700000000.0,
+            )
+            with self.assertRaises(ValueError):
+                reg.seal_snapshot({"bad": float("nan")})
+            path = Path(tmp) / "dedupe.json"
+            for literal in ("NaN", "Infinity", "-Infinity"):
+                with self.subTest(literal=literal):
+                    path.write_text(
+                        f'{{"schema":"stage4-dedupe-v1","entries":{{"e1":{{"ingested_at":{literal}}}}}}}',
+                        encoding="ascii",
+                    )
+                    with self.assertRaises(ValueError):
+                        reg.load_dedupe_state(path)
+
+    def test_unified_store_rejects_nonfinite_rows(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "unified.sqlite3"
+            store = unified_store.UnifiedRelayStore(
+                db_path,
+                master_secret=b"m" * 32,
+                opt_in=unified_store.UNIFIED_STORE_OPT_IN,
+                clock=lambda: 1700000000.0,
+            )
+            try:
+                store.apply_batch([("s2_messages", "m1", {"message_id": "m1", "body": "ok"})])
+                for literal in ("NaN", "Infinity", "-Infinity"):
+                    store._conn.execute(
+                        "UPDATE s2_messages SET payload_json=? WHERE record_id='m1'",
+                        (f'{{"x": {literal}}}',),
+                    )
+                    store._conn.commit()
+                    with self.subTest(literal=literal):
+                        with self.assertRaises(ValueError):
+                            store.get_record("s2_messages", "m1")
+                        with self.assertRaises(ValueError):
+                            store.snapshot()
+            finally:
+                store.close()
+
+    def test_relay_observability_snapshot_rejects_nonfinite(self) -> None:
+        sink = relay_observability.JsonlEventSink()
+        for literal in ("NaN", "Infinity", "-Infinity"):
+            with self.subTest(literal=literal):
+                sink.clear()
+                sink._buf.append(f'{{"event":"test","val":{literal}}}')
+                with self.assertRaises(ValueError):
+                    sink.snapshot()
+
+    def test_grokbot_webhook_cursor_write_rejects_nonfinite(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = grokbot_webhook.CursorStateStore(Path(tmp) / "cursor.json")
+            with self.assertRaises(ValueError):
+                store.write_last_seq(seq=float("nan"), event_id="e1", pushed_at="2026-01-01T00:00:00Z")  # type: ignore[arg-type]
 
 
 if __name__ == "__main__":

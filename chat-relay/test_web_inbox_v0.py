@@ -663,7 +663,8 @@ class TestWebInboxRoadmapV3(unittest.TestCase):
         self.assertIn("id='msg-m-child-1'", html_out)
         self.assertIn("href='#msg-m-parent'", html_out)
         self.assertIn("vesper: Parent &lt;b&gt;hello&lt;/b&gt; world message text", html_out)
-        self.assertIn("Reply to m-missing&lt;script&gt;", html_out)
+        self.assertIn("Parent not shown in this view", html_out)
+        self.assertNotIn("href='#msg-m-missing", html_out)
         self.assertNotIn("<script>", html_out)
 
     def test_density_compact_toggle_preserves_role_room_and_query(self) -> None:
@@ -1151,7 +1152,7 @@ class TestWebInboxSearchPaginationSummary(unittest.TestCase):
             room_rows=[{"message_id": "m-1", "sender": "muse", "preview": "hello", "created_at": 1766400000}],
             search_query="nonexistent-term",
         )
-        self.assertIn("No messages matched that filter", filt_empty)
+        self.assertIn("No messages matched", filt_empty)
         self.assertIn("clear <code>?q=</code>", filt_empty)
 
         # Status table-wrap is keyboard-scrollable region

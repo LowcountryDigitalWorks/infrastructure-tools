@@ -23,7 +23,7 @@ from threading import RLock
 from zoneinfo import ZoneInfo
 
 from durable_mailbox import STATUS_NOTICE, DurableRefused
-from relay import RelayError, role_name
+from relay import RelayError, reject_json_constant, role_name
 from stage3_adapters import (
     EXCLUDED_PRINCIPALS,
     PrincipalBinding,
@@ -440,7 +440,7 @@ class Stage4TriggerCoordinator:
         with self._lock:
             now_ts = float(self._clock())
             fp_digest = hashlib.sha256(
-                json.dumps(fingerprint, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+                json.dumps(fingerprint, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("ascii")
             ).hexdigest()
             existing = self._events.get(event_id)
             if existing is not None:
@@ -537,6 +537,7 @@ class Stage4TriggerCoordinator:
                 sort_keys=True,
                 separators=(",", ":"),
                 ensure_ascii=True,
+                allow_nan=False,
             ) + "\n"
         lock_path = target.with_name(f"{target.name}.lock")
         with advisory_file_lock(lock_path):
@@ -561,7 +562,7 @@ class Stage4TriggerCoordinator:
         info = os.lstat(target)
         if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
             raise RelayError(400, "DEDUPE_PATH_REFUSED")
-        data = json.loads(target.read_text(encoding="ascii"))
+        data = json.loads(target.read_text(encoding="ascii"), parse_constant=reject_json_constant)
         if not isinstance(data, dict) or data.get("schema") != "stage4-dedupe-v1":
             raise RelayError(400, "INVALID_DEDUPE_STATE")
         entries = data.get("entries")
@@ -605,6 +606,7 @@ class Stage4TriggerCoordinator:
             sort_keys=True,
             separators=(",", ":"),
             ensure_ascii=True,
+            allow_nan=False,
         )
         return hmac.new(
             self._mac_key, payload.encode("ascii"), hashlib.sha256

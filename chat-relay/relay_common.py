@@ -14,7 +14,7 @@ import hmac
 import json
 
 from durable_mailbox import DurableRefused
-from relay import RelayError
+from relay import RelayError, reject_json_constant
 
 _FORBIDDEN_SECRET_MARKERS = (
     "bearer ",
