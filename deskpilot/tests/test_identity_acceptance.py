@@ -236,6 +236,27 @@ def test_azp_and_claim_types_are_enforced():
         )
     assert typed.value.code == "ID_TOKEN_INVALID"
 
+    missing_iat = sign_id_token(
+        private_key,
+        {
+            "iss": "https://accounts.google.com",
+            "aud": "google-client-id",
+            "sub": "google-subject",
+            "nonce": "abc",
+            "exp": now + 300,
+        },
+    )
+    with pytest.raises(DeskPilotError) as iat:
+        verify_id_token(
+            missing_iat,
+            jwks={"keys": [jwk]},
+            issuer="https://accounts.google.com",
+            audience="google-client-id",
+            nonce="abc",
+            now=now,
+        )
+    assert iat.value.code == "ID_TOKEN_INVALID"
+
     scheme_less_issuer = sign_id_token(
         private_key,
         {

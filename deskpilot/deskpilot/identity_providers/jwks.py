@@ -206,8 +206,8 @@ def verify_id_token(
     exp = _require_unix_time(payload, "exp", required=True)
     if exp is None or current > exp + leeway_seconds:
         raise DeskPilotError("ID_TOKEN_EXPIRED", status=401)
-    issued = _require_unix_time(payload, "iat", required=False)
-    if issued is not None and issued > current + leeway_seconds:
+    issued = _require_unix_time(payload, "iat", required=True)
+    if issued is None or issued > current + leeway_seconds:
         raise DeskPilotError("ID_TOKEN_INVALID", status=401)
     if nonce is not None:
         token_nonce = payload.get("nonce")
