@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import json
 import time
-from typing import Any, Mapping, Protocol
+from threading import RLock
+from typing import Any, Callable, Mapping, Protocol
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes
@@ -132,12 +133,47 @@ def _verify_signature(alg: str, jwk: Mapping[str, Any], signing_input: bytes, si
     raise DeskPilotError("ID_TOKEN_ALG_UNSUPPORTED", status=401)
 
 
-def _audience_matches(claim: object, audience: str) -> bool:
-    if isinstance(claim, str):
-        return claim == audience
-    if isinstance(claim, list):
-        return audience in claim
-    return False
+JWKS_CACHE_TTL_SECONDS = 300
+JWKS_MAX_CACHED_URIS = 16
+JWKS_MAX_KEYS = 32
+
+
+def _require_string_claim(payload: Mapping[str, Any], name: str, *, code: str = "ID_TOKEN_INVALID") -> str:
+    value = payload.get(name)
+    if not isinstance(value, str) or not value:
+        raise DeskPilotError(code, status=401)
+    return value
+
+
+def _require_unix_time(payload: Mapping[str, Any], name: str, *, required: bool) -> int | None:
+    if name not in payload:
+        if required:
+            raise DeskPilotError("ID_TOKEN_INVALID", status=401)
+        return None
+    value = payload.get(name)
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise DeskPilotError("ID_TOKEN_INVALID", status=401)
+    return value
+
+
+def _audience_values(claim: object) -> list[str]:
+    if isinstance(claim, str) and claim:
+        return [claim]
+    if isinstance(claim, list) and claim and all(isinstance(item, str) and item for item in claim):
+        return list(claim)
+    raise DeskPilotError("ID_TOKEN_AUDIENCE_MISMATCH", status=401)
+
+
+def _validate_authorized_party(payload: Mapping[str, Any], audiences: list[str], audience: str) -> None:
+    azp = payload.get("azp")
+    if len(audiences) > 1:
+        if not isinstance(azp, str) or azp != audience:
+            raise DeskPilotError("ID_TOKEN_AZP_INVALID", status=401)
+        return
+    if azp is None:
+        return
+    if not isinstance(azp, str) or azp != audience:
+        raise DeskPilotError("ID_TOKEN_AZP_INVALID", status=401)
 
 
 def verify_id_token(
@@ -159,25 +195,20 @@ def verify_id_token(
     _verify_signature(str(alg), jwk, signing_input, signature)
 
     current = int(time.time() if now is None else now)
-    iss = payload.get("iss")
+    iss = _require_string_claim(payload, "iss", code="ID_TOKEN_ISSUER_MISMATCH")
     if iss != issuer:
         raise DeskPilotError("ID_TOKEN_ISSUER_MISMATCH", status=401)
-    if not _audience_matches(payload.get("aud"), audience):
+    _require_string_claim(payload, "sub", code="IDENTITY_SUBJECT_REQUIRED")
+    audiences = _audience_values(payload.get("aud"))
+    if audience not in audiences:
         raise DeskPilotError("ID_TOKEN_AUDIENCE_MISMATCH", status=401)
-    try:
-        exp = int(payload["exp"])
-    except (KeyError, TypeError, ValueError) as exc:
-        raise DeskPilotError("ID_TOKEN_INVALID", status=401) from exc
-    if current > exp + leeway_seconds:
+    _validate_authorized_party(payload, audiences, audience)
+    exp = _require_unix_time(payload, "exp", required=True)
+    if exp is None or current > exp + leeway_seconds:
         raise DeskPilotError("ID_TOKEN_EXPIRED", status=401)
-    iat = payload.get("iat")
-    if iat is not None:
-        try:
-            issued = int(iat)
-        except (TypeError, ValueError) as exc:
-            raise DeskPilotError("ID_TOKEN_INVALID", status=401) from exc
-        if issued > current + leeway_seconds:
-            raise DeskPilotError("ID_TOKEN_INVALID", status=401)
+    issued = _require_unix_time(payload, "iat", required=False)
+    if issued is not None and issued > current + leeway_seconds:
+        raise DeskPilotError("ID_TOKEN_INVALID", status=401)
     if nonce is not None:
         token_nonce = payload.get("nonce")
         if not isinstance(token_nonce, str) or token_nonce != nonce:
@@ -204,3 +235,40 @@ class RemoteJwksProvider:
         if self._cached is None:
             self._cached = fetch_jwks(self.transport, self.jwks_uri, timeout=self.timeout)
         return self._cached
+
+
+class CachingJwksStore:
+    """Bounded in-memory JWKS cache with TTL and one rotation refresh."""
+
+    def __init__(
+        self,
+        transport: HttpTransport,
+        *,
+        timeout: float = 10.0,
+        ttl_seconds: int = JWKS_CACHE_TTL_SECONDS,
+        clock: Callable[[], int] | None = None,
+    ):
+        self.transport = transport
+        self.timeout = timeout
+        self.ttl_seconds = ttl_seconds
+        self._clock = clock or (lambda: int(time.time()))
+        self._lock = RLock()
+        self._entries: dict[str, tuple[int, dict]] = {}
+
+    def get_jwks(self, jwks_uri: str, *, force_refresh: bool = False) -> dict:
+        now = int(self._clock())
+        with self._lock:
+            cached = self._entries.get(jwks_uri)
+            if cached is not None and not force_refresh and now < cached[0]:
+                return cached[1]
+        payload = fetch_jwks(self.transport, jwks_uri, timeout=self.timeout)
+        keys = payload.get("keys")
+        if not isinstance(keys, list):
+            raise DeskPilotError("JWKS_INVALID", status=502)
+        bounded = {"keys": keys[:JWKS_MAX_KEYS]}
+        with self._lock:
+            if jwks_uri not in self._entries and len(self._entries) >= JWKS_MAX_CACHED_URIS:
+                oldest = min(self._entries.items(), key=lambda item: item[1][0])[0]
+                self._entries.pop(oldest, None)
+            self._entries[jwks_uri] = (now + self.ttl_seconds, bounded)
+        return bounded

@@ -26,8 +26,9 @@ Supported kinds:
 - `github_oauth` — GitHub OAuth plus verified email userinfo
 - `generic_oidc` — issuer discovery (`/.well-known/openid-configuration`)
 
-Authorization fails closed unless the verified email is on `allowed_emails` or
-its domain is on `allowed_domains`.
+Authorization fails closed unless the provider returns a verified, well-typed
+email on `allowed_emails` or `allowed_domains`. Signed-in accounts bind to
+issuer + subject. OIDC login requires a verified ID token.
 
 ```bash
 python3 -m venv .venv

@@ -23,13 +23,17 @@ GITHUB_USER_ENDPOINT = "https://api.github.com/user"
 GITHUB_EMAILS_ENDPOINT = "https://api.github.com/user/emails"
 
 
-def _require_https_url(value: object, *, code: str) -> str:
+def require_https_url(value: object, *, code: str, status: int = 500) -> str:
     if not isinstance(value, str) or not value:
-        raise DeskPilotError(code, status=500)
+        raise DeskPilotError(code, status=status)
     parsed = urlsplit(value)
     if parsed.scheme != "https" or not parsed.netloc or parsed.username or parsed.password or parsed.fragment:
-        raise DeskPilotError(code, status=500)
+        raise DeskPilotError(code, status=status)
     return value
+
+
+def _require_https_url(value: object, *, code: str) -> str:
+    return require_https_url(value, code=code, status=500)
 
 
 def _string_list(raw: object) -> tuple[str, ...]:
