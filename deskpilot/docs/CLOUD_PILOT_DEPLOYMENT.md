@@ -21,6 +21,9 @@ The image starts the commercial pilot HTTP surface on port `8080`:
 | `POST /v1/tenants/<id>/targets/<name>/control` | session | Enable / disable / status |
 | `POST /v1/tenants/<id>/crawl` | session | Bounded SSRF-safe crawl |
 | `GET /v1/billing/status` | session | Billing-hook readiness; no vendor wired |
+| `GET /v1/entitlements` | session | Workspace plan decision and quotas |
+| `POST /v1/billing/portal` | session | Build a Stripe Customer Portal request |
+| `POST /v1/billing/stripe/webhook` | Stripe signature | Sync subscription entitlements |
 
 The existing hub remains loopback-only. Set `DESKPILOT_START_HUB=1` to
 bootstrap hub config into `/data/hub` and serve it on `127.0.0.1:8787` inside
@@ -50,10 +53,20 @@ Optional hub:
 - `DESKPILOT_HUB_ISSUER` (HTTPS origin)
 - `DESKPILOT_HUB_CONFIG_DIR`
 
-Billing placeholders, unused until a vendor is chosen:
+Deployment mode and entitlements:
+
+- `DESKPILOT_DEPLOYMENT_MODE` (`self-hosted` default, or `commercial`)
+- `DESKPILOT_PLANS_CONFIG`
+- `DESKPILOT_ENTITLEMENTS_CONFIG`
+- `DESKPILOT_ENTITLEMENT_GRACE_SECONDS`
+
+Billing placeholders:
 
 - `DESKPILOT_BILLING_WEBHOOK_SECRET`
+- `DESKPILOT_STRIPE_WEBHOOK_SECRET`
 - `DESKPILOT_BILLING_PRICE_ID`
+
+See [COMMERCIAL_ENTITLEMENTS.md](COMMERCIAL_ENTITLEMENTS.md).
 
 ## OAuth callback URLs
 
@@ -122,10 +135,11 @@ These templates do not create paid resources by themselves.
 - `invoices`: `not_configured`
 - `subscription_hooks`: `ready`
 
-No Stripe, Paddle, or other vendor is hardcoded. When a vendor is chosen,
-verify webhook signatures with `DESKPILOT_BILLING_WEBHOOK_SECRET`, map
-`DESKPILOT_BILLING_PRICE_ID` to a tenant entitlement, and keep invoice PDFs
-and customer payment data out of Git.
+Self-hosted mode leaves `billing_vendor` unset and bypasses Stripe. Commercial
+mode verifies webhook signatures with `DESKPILOT_STRIPE_WEBHOOK_SECRET` or
+`DESKPILOT_BILLING_WEBHOOK_SECRET`, maps `workspace_id` / `ldw_sku` metadata
+onto a tenant entitlement, and keeps invoice PDFs and customer payment data
+out of Git. Standard commercial prices remain quote-configured.
 
 ## Compatibility
 

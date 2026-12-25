@@ -12,7 +12,7 @@ Reusable LDW-owned utilities for local computers, CI runners, and Linux nodes. T
 - [LDW Host Agent](host-agent/README.md) — the device-first, unelevated Windows tray/status surface with read-only local adapters plus strict-SSH Linux/off-site node contracts. Admin Broker/secret-handoff code is contract scaffolding; its transport and operations are unavailable as described in the [broker document](host-agent/docs/ADMIN_BROKER.md).
 - [Operations Bridge](operations-bridge/README.md) — bounded read-only BRIDGE-001A source candidate for authenticated bridge protocol, transport correlation, and sanitized browser metadata operations.
 - [DeskPilot Remote MCP Hub](deskpilot-hub/README.md) — always-on Streamable HTTP MCP hub with OAuth 2.1, PKCE, dynamic client registration, and Tailscale target routing for DeskPilot/Commander operations.
-- [DeskPilot v0.3 Commercial Foundations](deskpilot/README.md) — pluggable Google/GitHub/OIDC identity adapter and a bounded SSRF-safe crawler. The hub ChatGPT OAuth flow is unchanged.
+- [DeskPilot v0.3 Commercial Foundations](deskpilot/README.md) — pluggable Google/GitHub/OIDC identity adapter, a bounded SSRF-safe crawler, and a fail-closed commercial entitlement gate. The hub ChatGPT OAuth flow is unchanged.
 - [CI runner benchmarks](benchmarks/README.md) and [profiles](profiles/README.md) — reusable capacity evidence and profile documentation.
 - [Architecture and operations docs](docs/README.md).
 

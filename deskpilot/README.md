@@ -10,6 +10,8 @@ This tree adds:
    and generic OIDC/SSO.
 2. An opt-in, bounded, SSRF-safe crawler tool for public research and site
    audits.
+3. A fail-closed commercial plan entitlement gate with Stripe webhook and
+   Customer Portal contracts. Self-hosted mode stays the default.
 
 No live secrets, host configs, or `chat-relay/` files belong here.
 
@@ -45,6 +47,10 @@ and the commercial pilot runbook
 
 The containerized pilot listens on `/healthz`, completes Google / GitHub /
 generic OIDC callbacks, and scopes targets by tenant.
+
+See [docs/COMMERCIAL_ENTITLEMENTS.md](docs/COMMERCIAL_ENTITLEMENTS.md) for
+plan quotas, Stripe webhook mapping, and the read-only
+`entitlements-check` command.
 
 ## Crawler tool
 

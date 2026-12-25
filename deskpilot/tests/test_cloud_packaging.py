@@ -43,12 +43,23 @@ def test_compose_and_cloud_templates_use_placeholder_env_only():
         ROOT / "deploy" / "cloudflared.example.yml",
         ROOT / ".env.example",
         ROOT / "docs" / "CLOUD_PILOT_DEPLOYMENT.md",
+        ROOT / "docs" / "COMMERCIAL_ENTITLEMENTS.md",
+        ROOT / "config" / "plans.example.json",
+        ROOT / "config" / "entitlements.example.json",
     ]
     for path in files:
         text = _read(path)
         for marker in SECRET_MARKERS:
             assert marker not in text, f"{path} contains {marker}"
-        assert "replace-with-" in text or "DESKPILOT_" in text or path.name.endswith(".md")
+        assert (
+            "replace-with-" in text
+            or "DESKPILOT_" in text
+            or path.name.endswith(".md")
+            or path.name.endswith(".json")
+        )
+        assert "$29" not in text
+        assert "$99" not in text
+        assert "$199" not in text
 
     compose = _read(ROOT / "docker-compose.yml")
     assert "DESKPILOT_GOOGLE_CLIENT_SECRET" in compose
