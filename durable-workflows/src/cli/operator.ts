@@ -17,6 +17,7 @@ import {
 } from "../core/proposalWorkflow.js";
 import type { WorkflowStore } from "../core/types.js";
 import { runClientOpsCli } from "./clientOps.js";
+import { runProposalOpsCli } from "./proposalOps.js";
 
 function usage(): never {
   console.error(`Usage:
@@ -27,7 +28,8 @@ function usage(): never {
   npm run cli -- export-audit <path>
   npm run cli -- approve-local <runId>
   npm run cli -- generate-onboarding --input <path.json> [--out-dir <dir>] [--approve-local]
-  npm run cli -- generate-pov-report --input <path.json> [--out-dir <dir>] [--approve-local]`);
+  npm run cli -- generate-pov-report --input <path.json> [--out-dir <dir>] [--approve-local]
+  npm run cli -- generate-proposal --input <path.json> [--out-dir <dir>] [--approve-local]`);
   process.exit(2);
 }
 
@@ -103,6 +105,9 @@ export async function runOperatorCli(argv: string[]): Promise<number> {
   }
   if (command === "generate-onboarding" || command === "generate-pov-report") {
     return runClientOpsCli(argv);
+  }
+  if (command === "generate-proposal") {
+    return runProposalOpsCli(argv);
   }
   const store = openSqliteStore(sqlitePath());
 
