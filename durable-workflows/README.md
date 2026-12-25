@@ -18,6 +18,7 @@ durable-workflows/
   migrations/0002_commercial.sql
   migrations/0003_milestone3.sql  Proposal, onboarding, care, DLQ, audit
   src/cli/operator.ts       Local operator CLI
+  src/client-ops/           Onboarding packet and monthly proof-of-value generators
   scripts/verify-offline.mjs  Offline wrangler dry-run + migration checks
   scripts/sandbox-proof.ts  $0 Formaloo LAB sandbox proof harness
   wrangler.sandbox.toml     Sandbox/preview Worker template (placeholders only)
@@ -44,6 +45,8 @@ npm run cli -- status
 `npm run build` is `wrangler deploy --dry-run` only. It compiles the Worker and checks `wrangler.toml` without uploading. `npm run verify:offline` repeats that dry-run, then applies `0001_init.sql` and `0002_commercial.sql` to a fresh SQLite database and to local Wrangler D1, and asserts schema integrity plus re-apply idempotency. `npm run proof:sandbox` runs the offline Formaloo LAB → `eddie-approval` → resume → audit export harness. None of these commands need Cloudflare credentials or live Formaloo access.
 
 See [docs/DEPLOY_CLOUDFLARE.md](docs/DEPLOY_CLOUDFLARE.md), [docs/DEPLOY_LOCAL_AND_DBOS.md](docs/DEPLOY_LOCAL_AND_DBOS.md), and [docs/FORMALOO_LAB_SANDBOX_RUNBOOK.md](docs/FORMALOO_LAB_SANDBOX_RUNBOOK.md).
+
+Client onboarding packets and monthly proof-of-value reports: [docs/CLIENT_OPS_GENERATORS.md](docs/CLIENT_OPS_GENERATORS.md).
 
 ## Cloudflare Free-tier setup (operators)
 
@@ -197,7 +200,7 @@ These stay offline in this draft: no customer email, no portal invite, no live F
 | 4 Client onboarding kickoff | `onboard:{account_ref}:{service_ref}` | `eddie-approval` before any customer-facing communication |
 | 5 Recurring website care check-in | `report:{client_ref}:{period_id}` | `eddie-approval` before client delivery; records `next_cycle_cursor` |
 
-Local operator CLI (`npm run cli -- ...`): `status`, `inspect <runId>`, `dead-letters`, `replay-dlq <id> --dry-run|--apply`, `export-audit <path>`, `approve-local <runId>` (local/offline only).
+Local operator CLI (`npm run cli -- ...`): `status`, `inspect <runId>`, `dead-letters`, `replay-dlq <id> --dry-run|--apply`, `export-audit <path>`, `approve-local <runId>` (local/offline only), `generate-onboarding`, `generate-pov-report`. Client-ops generators pause on `eddie-approval` and never send email. See [docs/CLIENT_OPS_GENERATORS.md](docs/CLIENT_OPS_GENERATORS.md).
 
 ## Formaloo write gatekeeper
 
