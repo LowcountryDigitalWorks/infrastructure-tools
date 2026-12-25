@@ -991,12 +991,17 @@ def render_inbox_html(
             if has_more
             else ""
         )
+        clear_label = (
+            "clear <code>?q=</code>"
+            if (norm_query is not None and norm_sender is None)
+            else "clear filters"
+        )
         body_rows = (
             "\n".join(row_items)
             or (
                 f"<tr><td colspan='5' class='empty-cell' role='status'>"
                 f"<div class='empty-state'><strong>No messages matched that filter.</strong>"
-                f"<span>Try a different term or <a class='action-link' href='{base_room_href}'>clear filters</a>.{empty_filter_scope}</span>"
+                f"<span>Try a different term or <a class='action-link' href='{base_room_href}'>{clear_label}</a>.{empty_filter_scope}</span>"
                 f"</div></td></tr>"
                 if has_any_filter
                 else (

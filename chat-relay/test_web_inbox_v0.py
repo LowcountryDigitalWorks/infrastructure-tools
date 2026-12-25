@@ -810,7 +810,7 @@ class TestWebInboxSearchPaginationSummary(unittest.TestCase):
             limit=10,
         )
         self.assertIn("search-chip", one_hit)
-        self.assertIn("Showing 1 match for text &ldquo;delta&rdquo;", one_hit)
+        self.assertIn("Showing 1 match for &ldquo;delta&rdquo;", one_hit)
         self.assertIn(
             "href='/?role=gm-dot&amp;room_id=ops-1&amp;density=compact&amp;sort=newest&amp;limit=10'>Clear</a>",
             one_hit,
@@ -825,7 +825,7 @@ class TestWebInboxSearchPaginationSummary(unittest.TestCase):
             density="comfortable",
             sort="oldest",
         )
-        self.assertIn("Showing 2 matches for text &ldquo;alpha&rdquo;", two_hits)
+        self.assertIn("Showing 2 matches for &ldquo;alpha&rdquo;", two_hits)
 
         xss_hit = web_inbox_v0.render_inbox_html(
             role="gm-dot",
