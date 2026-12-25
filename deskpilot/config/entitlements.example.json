@@ -1,0 +1,24 @@
+{
+  "entitlements": [
+    {
+      "workspace_id": "tenant-a",
+      "plan_id": "founding",
+      "status": "active",
+      "current_period_end": 2000000000,
+      "stripe_customer_id": "cus_example_tenant_a",
+      "stripe_subscription_id": "sub_example_tenant_a"
+    },
+    {
+      "workspace_id": "tenant-b",
+      "plan_id": "free",
+      "status": "active",
+      "current_period_end": 2000000000
+    },
+    {
+      "workspace_id": "tenant-sso",
+      "plan_id": "founding",
+      "status": "active",
+      "current_period_end": 2000000000
+    }
+  ]
+}

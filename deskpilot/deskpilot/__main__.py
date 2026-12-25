@@ -6,6 +6,8 @@ import json
 import os
 import sys
 
+from deskpilot.commercial.entitlements import EntitlementEngine, load_entitlement_store
+from deskpilot.commercial.plans import load_plan_catalog
 from deskpilot.crawler.tool import run_crawl_tool
 from deskpilot.errors import DeskPilotError
 from deskpilot.identity_providers.adapter import IdentityAdapter
@@ -33,6 +35,26 @@ def main(argv: list[str] | None = None) -> int:
     pilot_parser.add_argument("--host", default=os.environ.get("DESKPILOT_PILOT_HOST", "127.0.0.1"))
     pilot_parser.add_argument("--port", type=int, default=int(os.environ.get("DESKPILOT_PILOT_PORT", "8080")))
 
+    entitlements_parser = sub.add_parser(
+        "entitlements-check",
+        help="Read-only entitlement inspection and dry-run quota check",
+    )
+    entitlements_parser.add_argument("--plans", default=os.environ.get("DESKPILOT_PLANS_CONFIG", "config/plans.example.json"))
+    entitlements_parser.add_argument(
+        "--entitlements",
+        default=os.environ.get("DESKPILOT_ENTITLEMENTS_CONFIG", "config/entitlements.example.json"),
+    )
+    entitlements_parser.add_argument("--workspace-id", required=True)
+    entitlements_parser.add_argument(
+        "--mode",
+        choices=("commercial", "self-hosted"),
+        default="commercial" if os.environ.get("DESKPILOT_DEPLOYMENT_MODE", "").strip().lower() in {"commercial", "hosted"} else "self-hosted",
+    )
+    entitlements_parser.add_argument("--connected-targets", type=int)
+    entitlements_parser.add_argument("--concurrent-sessions", type=int)
+    entitlements_parser.add_argument("--now", type=int)
+    entitlements_parser.add_argument("--grace-seconds", type=int)
+
     args = parser.parse_args(argv)
     try:
         if args.command == "crawl":
@@ -55,6 +77,25 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "serve-pilot":
             serve_pilot(args.host, args.port)
             return 0
+        if args.command == "entitlements-check":
+            catalog = load_plan_catalog(args.plans)
+            store = load_entitlement_store(args.entitlements)
+            clock = (lambda: args.now) if args.now is not None else None
+            engine = EntitlementEngine(
+                catalog=catalog,
+                store=store,
+                mode=args.mode if args.mode in {"commercial", "self-hosted"} else "self-hosted",
+                clock=clock,
+                grace_period_seconds=args.grace_seconds,
+            )
+            payload = engine.inspect(
+                args.workspace_id,
+                connected_targets=args.connected_targets,
+                concurrent_sessions=args.concurrent_sessions,
+            )
+            json.dump(payload, sys.stdout, indent=2, sort_keys=True)
+            sys.stdout.write("\n")
+            return 0 if payload.get("allowed") else 3
     except DeskPilotError as exc:
         json.dump(exc.as_dict(), sys.stderr, indent=2, sort_keys=True)
         sys.stderr.write("\n")
