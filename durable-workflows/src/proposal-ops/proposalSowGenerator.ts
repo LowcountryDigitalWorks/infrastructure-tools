@@ -39,26 +39,36 @@ function deliverablesFor(input: ProposalRequest): string[] {
   return [...packageDefinition(input.package_sku).default_deliverables];
 }
 
+function startLabel(input: ProposalRequest): string {
+  return input.start_date ?? "Pending kickoff confirmation";
+}
+
+function targetLabel(input: ProposalRequest): string {
+  return input.target_date ?? input.target_timeline ?? "Pending timeline confirmation";
+}
+
 function milestoneRows(input: ProposalRequest): MilestoneRow[] {
+  const start = startLabel(input);
+  const target = targetLabel(input);
   return [
     {
       name: "Kickoff",
-      date: input.start_date,
+      date: start,
       detail: "Confirm scope, access, and the working checklist.",
     },
     {
       name: "Draft delivery",
-      date: input.start_date,
+      date: start,
       detail: "Work proceeds against the agreed deliverables.",
     },
     {
       name: "Review",
-      date: input.target_date,
+      date: target,
       detail: "Eddie reviews the draft packet before any client send.",
     },
     {
       name: "Target completion",
-      date: input.target_date,
+      date: target,
       detail: "Target date pending Eddie's review and client acceptance.",
     },
   ];
@@ -92,6 +102,15 @@ export function renderProposalMarkdown(
     ? `\n## Notes from intake\n\n${markdownPlain(input.custom_notes)}\n`
     : "";
   const emailLine = input.email ? `| Email | ${markdownPlain(input.email)} |\n` : "";
+  const websiteLine = input.website_url
+    ? `| Website | ${markdownPlain(input.website_url)} |\n`
+    : "";
+  const timelineLine = input.target_timeline
+    ? `| Target timeline | ${markdownPlain(input.target_timeline)} |\n`
+    : "";
+  const budgetLine = input.budget_range
+    ? `| Client budget band | ${markdownPlain(input.budget_range)} |\n`
+    : "";
 
   return `# Proposal for ${markdownPlain(input.client_name)}
 
@@ -115,9 +134,10 @@ ${markdownPlain(input.scope_summary)}
 | Operation ref | \`${markdownPlain(input.operation_ref)}\` |
 | Client | ${markdownPlain(input.client_name)} |
 | Contact | ${markdownPlain(input.contact_name)} |
-${emailLine}| Package | ${markdownPlain(pack.name)} (\`${pack.sku}\`) |
-| Start date | ${input.start_date} |
-| Target date | ${input.target_date} |
+${emailLine}${websiteLine}| Package | ${markdownPlain(pack.name)} (\`${pack.sku}\`) |
+| Start date | ${markdownPlain(startLabel(input))} |
+| Target date | ${markdownPlain(targetLabel(input))} |
+${timelineLine}${budgetLine}
 
 ## Deliverables
 
@@ -125,8 +145,8 @@ ${deliverables}
 
 ## Timeline
 
-- Kickoff: ${input.start_date}
-- Target completion: ${input.target_date}
+- Kickoff: ${markdownPlain(startLabel(input))}
+- Target completion: ${markdownPlain(targetLabel(input))}
 
 ## Package tier and pricing
 
@@ -245,6 +265,15 @@ export function renderDealPacketHtml(
   const emailRow = input.email
     ? `<tr><th>Email</th><td>${htmlText(input.email)}</td></tr>`
     : "";
+  const websiteRow = input.website_url
+    ? `<tr><th>Website</th><td>${htmlText(input.website_url)}</td></tr>`
+    : "";
+  const timelineRow = input.target_timeline
+    ? `<tr><th>Target timeline</th><td>${htmlText(input.target_timeline)}</td></tr>`
+    : "";
+  const budgetRow = input.budget_range
+    ? `<tr><th>Client budget band</th><td>${htmlText(input.budget_range)}</td></tr>`
+    : "";
 
   const bodyHtml = `
     <h1>Proposal for ${htmlText(input.client_name)}</h1>
@@ -260,15 +289,18 @@ export function renderDealPacketHtml(
         <tr><th>Client</th><td>${htmlText(input.client_name)}</td></tr>
         <tr><th>Contact</th><td>${htmlText(input.contact_name)}</td></tr>
         ${emailRow}
+        ${websiteRow}
         <tr><th>Package</th><td>${htmlText(pack.name)} (${htmlText(pack.sku)})</td></tr>
-        <tr><th>Start date</th><td>${htmlText(input.start_date)}</td></tr>
-        <tr><th>Target date</th><td>${htmlText(input.target_date)}</td></tr>
+        <tr><th>Start date</th><td>${htmlText(startLabel(input))}</td></tr>
+        <tr><th>Target date</th><td>${htmlText(targetLabel(input))}</td></tr>
+        ${timelineRow}
+        ${budgetRow}
       </tbody>
     </table>
     <h2>Deliverables</h2>
     <ul>${deliverables}</ul>
     <h2>Timeline</h2>
-    <p>Kickoff: ${htmlText(input.start_date)}<br>Target completion: ${htmlText(input.target_date)}</p>
+    <p>Kickoff: ${htmlText(startLabel(input))}<br>Target completion: ${htmlText(targetLabel(input))}</p>
     <h2>Package tier and pricing</h2>
     <table>
       <tbody>

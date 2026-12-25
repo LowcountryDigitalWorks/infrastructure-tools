@@ -42,6 +42,30 @@ describe("proposal-ops generators", () => {
     }
   });
 
+  it("carries live intake website, timeline, and budget band without treating the band as a quote", () => {
+    const result = generateProposalSowPacket({
+      operation_ref: "op_live_packet",
+      client_name: "Harbor Light Bakery",
+      contact_name: "Maya Chen",
+      service_needed: "Early Founding Customer ($50/mo)",
+      budget_band: "$7,500+",
+      website_url: "https://harborlightbakery.example",
+      scope_summary: "Founding customer care after launch.",
+      target_timeline: "Start this month",
+    });
+    expect(result.ok).toBe(true);
+    if (!result.ok) {
+      throw new Error("expected live packet");
+    }
+    expect(result.value.proposal_markdown).toContain("$50/mo");
+    expect(result.value.proposal_markdown).toContain("https://harborlightbakery.example");
+    expect(result.value.proposal_markdown).toContain("Start this month");
+    expect(result.value.proposal_markdown).toContain("7500_plus");
+    expect(result.value.proposal_markdown).toContain("| Commercial terms | $50/mo |");
+    expect(result.value.proposal_markdown).not.toContain("$7,500");
+    expect(result.value.html).toContain("https://harborlightbakery.example");
+  });
+
   it("renders owner-confirmed founding-customer-50 and friends-and-family terms", () => {
     const founding = generateProposalSowPacket(
       request({ package_sku: "founding-customer-50" }),

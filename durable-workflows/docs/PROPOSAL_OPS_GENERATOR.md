@@ -43,8 +43,21 @@ If a one-off amount is still unconfirmed, the draft stays on Stripe until Eddie 
 
 `intakeMapper.ts` accepts:
 
-1. Structured JSON with `operation_ref`, `client_name`, `contact_name`, `package_sku`, `scope_summary`, `start_date`, and `target_date`.
+1. Structured JSON with canonical aliases `operation_ref`, `client_name`, `contact_name`, `package_sku`, `scope_summary`, and either ISO `start_date`/`target_date` or live `target_timeline`. Optional canonical fields include `budget_range`, `website_url`, and `target_timeline`.
 2. A Formaloo webhook-shaped payload for workspace `rznrlPYZ` / form `piAiLYG1`, including admin-only field `Shq0yQ48` (`operation_ref`). Live LAB `data` may use a bare slug or a legacy `field_` prefix. `rendered_data[]` aliases and `readable_data` titles are also accepted.
+3. The live `$0` commercial intake form `avkWEpSV` (`https://eddie-lowcountry.formaloo.me/o1whk7`) with aliases `contact_name`, `email`, `client_name`, `website_url`, `scope_summary`, `target_timeline`, `service_needed`, and `budget_band`.
+
+Live `service_needed` choices map to `package_sku`:
+
+| Live choice | `package_sku` |
+| --- | --- |
+| `Custom Website Build` | `astro-site-build` |
+| `Website Care & Security Monitoring` | `website-care` |
+| `Early Founding Customer ($50/mo)` | `founding-customer-50` |
+| `Digital & AI Workflow Consulting` | `ai-workflow-readiness` |
+| `Other / Not Sure Yet` | `custom-engagement` |
+
+Live `budget_band` choices map to canonical `budget_range` values (`under_1000`, `1000_3000`, `3000_7500`, `7500_plus`, `monthly_retainer_or_unsure`). A client budget band is intake context only. It is never treated as an Eddie-approved quote.
 
 ## Generate a proposal packet
 
