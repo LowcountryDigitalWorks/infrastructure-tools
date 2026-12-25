@@ -145,8 +145,8 @@ def load_token_bindings(tokens_path: str | Path) -> tuple[BearerRoleBinding, ...
         raise RelayError(400, "TOKENS_FILE_MISSING")
     raw = path.read_text(encoding="utf-8")
     try:
-        parsed = json.loads(raw)
-    except json.JSONDecodeError as exc:
+        parsed = json.loads(raw, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
+    except (ValueError, json.JSONDecodeError) as exc:
         raise RelayError(400, "INVALID_TOKENS_JSON") from exc
 
     entries = parsed.get("bindings") if isinstance(parsed, dict) else parsed
@@ -1045,8 +1045,8 @@ def _make_handler(app: RelayServerApp) -> type[BaseHTTPRequestHandler]:
                     raise RelayError(400, "INCOMPLETE_BODY")
                 try:
                     text = raw.decode("utf-8")
-                    payload = json.loads(text)
-                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    payload = json.loads(text, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
+                except (UnicodeDecodeError, ValueError, json.JSONDecodeError) as exc:
                     raise RelayError(400, "INVALID_JSON") from exc
 
                 if not isinstance(payload, dict):

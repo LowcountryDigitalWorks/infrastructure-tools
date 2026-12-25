@@ -100,8 +100,8 @@ def _load_doc_unlocked(tokens_path: Path) -> dict[str, Any]:
     finally:
         os.close(fd)
     try:
-        parsed = json.loads(raw)
-    except json.JSONDecodeError as exc:
+        parsed = json.loads(raw, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
+    except (ValueError, json.JSONDecodeError) as exc:
         raise RelayError(400, "INVALID_TOKENS_JSON") from exc
 
     if isinstance(parsed, list):
@@ -121,7 +121,7 @@ def _load_doc_unlocked(tokens_path: Path) -> dict[str, Any]:
 
 
 def _save_doc_unlocked(tokens_path: Path, doc: dict[str, Any]) -> None:
-    payload = (json.dumps(doc, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    payload = (json.dumps(doc, indent=2, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
     atomic_write_bytes(tokens_path, payload, mode=0o600, refuse_symlink=True)
 
 
@@ -421,7 +421,7 @@ def main(argv: list[str] | None = None) -> int:
                 out: dict[str, Any] = {"ok": True, "action": "issue", "binding": summary}
                 if args.emit_secret:
                     out["secret"] = raw_token
-                print(json.dumps(out, sort_keys=True))
+                print(json.dumps(out, sort_keys=True, allow_nan=False))
             else:
                 print(f"[OK] Issued digest {summary['digest_prefix']}.. for role={summary['role']} rooms={','.join(summary['allowed_rooms'])}")
                 if args.out_secret_file:
@@ -442,7 +442,7 @@ def main(argv: list[str] | None = None) -> int:
                 out = {"ok": True, "action": "rotate", "binding": summary, "grace_seconds": args.grace_seconds}
                 if args.emit_secret:
                     out["secret"] = raw_token
-                print(json.dumps(out, sort_keys=True))
+                print(json.dumps(out, sort_keys=True, allow_nan=False))
             else:
                 print(
                     f"[OK] Rotated role={summary['role']} new_digest={summary['digest_prefix']}.. "
@@ -457,7 +457,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "revoke":
             summary = revoke_token(args.tokens_file, role=args.role)
             if as_json:
-                print(json.dumps({"ok": True, "action": "revoke", "binding": summary}, sort_keys=True))
+                print(json.dumps({"ok": True, "action": "revoke", "binding": summary}, sort_keys=True, allow_nan=False))
             else:
                 print(f"[OK] Revoked role={summary['role']} (grace digests cleared)")
             return 0
@@ -465,20 +465,20 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "list":
             rows = list_tokens(args.tokens_file)
             if as_json:
-                print(json.dumps({"ok": True, "schema_version": SCHEMA_VERSION, "bindings": rows}, sort_keys=True))
+                print(json.dumps({"ok": True, "schema_version": SCHEMA_VERSION, "bindings": rows}, sort_keys=True, allow_nan=False))
             else:
                 print(_format_table(rows))
             return 0
 
     except RelayError as exc:
         if as_json:
-            print(json.dumps({"ok": False, "error": exc.code}, sort_keys=True), file=sys.stderr)
+            print(json.dumps({"ok": False, "error": exc.code}, sort_keys=True, allow_nan=False), file=sys.stderr)
         else:
             print(f"[ERR] {exc.code}", file=sys.stderr)
         return 2
     except OSError as exc:
         if as_json:
-            print(json.dumps({"ok": False, "error": type(exc).__name__}, sort_keys=True), file=sys.stderr)
+            print(json.dumps({"ok": False, "error": type(exc).__name__}, sort_keys=True, allow_nan=False), file=sys.stderr)
         else:
             print(f"[ERR] {type(exc).__name__}: {exc}", file=sys.stderr)
         return 1
