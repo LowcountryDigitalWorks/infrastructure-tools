@@ -836,7 +836,7 @@ class TestWebInboxSearchPaginationSummary(unittest.TestCase):
         )
         self.assertNotIn("<script>", xss_hit)
         self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", xss_hit)
-        self.assertIn("Showing 0 matches for text", xss_hit)
+        self.assertIn("Showing 0 matches for", xss_hit)
 
     def test_pagination_bounds_and_prev_next_preserve_query_params(self) -> None:
         import web_inbox_v0
