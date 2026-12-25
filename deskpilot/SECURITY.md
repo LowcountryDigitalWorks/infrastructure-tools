@@ -11,8 +11,9 @@
 - OIDC login requires a verified ID token. Userinfo may supplement a matching
   `sub`; it cannot replace ID-token verification.
 - Issuer comparison is exact. Discovery endpoints must be HTTPS strings.
-- `aud` / `azp` and claim types (`iss`, `sub`, `exp`, `iat`, `nonce`) are
-  enforced. Multi-audience tokens require `azp` equal to the client ID.
+- `aud` / `azp` and required claim types (`iss`, `sub`, `exp`, `iat`, `nonce`)
+  are enforced. Missing `iat` fails closed. Multi-audience tokens require `azp`
+  equal to the client ID.
 - JWKS responses are cached with a bounded TTL and refreshed once on unknown
   `kid` to allow key rotation.
 - Email/domain allowlists fail closed. Google, generic OIDC, and GitHub require
