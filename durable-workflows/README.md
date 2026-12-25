@@ -44,7 +44,9 @@ npm run cli -- status
 
 `npm run build` is `wrangler deploy --dry-run` only. It compiles the Worker and checks `wrangler.toml` without uploading. `npm run verify:offline` repeats that dry-run, then applies `0001_init.sql` and `0002_commercial.sql` to a fresh SQLite database and to local Wrangler D1, and asserts schema integrity plus re-apply idempotency. `npm run proof:sandbox` runs the offline Formaloo LAB → `eddie-approval` → resume → audit export harness. None of these commands need Cloudflare credentials or live Formaloo access.
 
-See [docs/DEPLOY_CLOUDFLARE.md](docs/DEPLOY_CLOUDFLARE.md), [docs/DEPLOY_LOCAL_AND_DBOS.md](docs/DEPLOY_LOCAL_AND_DBOS.md), [docs/FORMALOO_LAB_SANDBOX_RUNBOOK.md](docs/FORMALOO_LAB_SANDBOX_RUNBOOK.md), and [docs/CLIENT_OPS_GENERATORS.md](docs/CLIENT_OPS_GENERATORS.md).
+See [docs/DEPLOY_CLOUDFLARE.md](docs/DEPLOY_CLOUDFLARE.md), [docs/DEPLOY_LOCAL_AND_DBOS.md](docs/DEPLOY_LOCAL_AND_DBOS.md), and [docs/FORMALOO_LAB_SANDBOX_RUNBOOK.md](docs/FORMALOO_LAB_SANDBOX_RUNBOOK.md).
+
+Client onboarding packets and monthly proof-of-value reports: [docs/CLIENT_OPS_GENERATORS.md](docs/CLIENT_OPS_GENERATORS.md).
 
 ## Cloudflare Free-tier setup (operators)
 
