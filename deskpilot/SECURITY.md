@@ -31,6 +31,15 @@
 - Response bodies are truncated to `max_bytes_per_page`.
 - `robots.txt` 401/403 disallows the origin; 5xx fails closed.
 
+## Multi-tenant pilot
+
+- A verified identity maps to exactly one tenant. Unmapped or overlapping
+  identities fail closed.
+- Session tenant ID must match the requested tenant path. Cross-tenant target
+  reads and control actions return `TENANT_ISOLATION`.
+- Crawl requests are tenant-scoped and still apply SSRF, robots, and allowlist
+  checks.
+
 ## Compatibility
 
 This package does not modify `deskpilot-hub` OAuth, ChatGPT MCP, or live host

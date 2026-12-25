@@ -39,7 +39,12 @@ cp .env.example .env   # then replace placeholders locally; do not commit .env
   --redirect-uri https://deskpilot.example.test/auth/callback/google
 ```
 
-See [deploy/CLOUDFLARE.md](deploy/CLOUDFLARE.md) and [deploy/AWS.md](deploy/AWS.md).
+See [deploy/CLOUDFLARE.md](deploy/CLOUDFLARE.md), [deploy/AWS.md](deploy/AWS.md),
+and the commercial pilot runbook
+[docs/CLOUD_PILOT_DEPLOYMENT.md](docs/CLOUD_PILOT_DEPLOYMENT.md).
+
+The containerized pilot listens on `/healthz`, completes Google / GitHub /
+generic OIDC callbacks, and scopes targets by tenant.
 
 ## Crawler tool
 
@@ -66,3 +71,5 @@ OIDC ID-token verification. No GPL/AGPL/SSPL dependencies.
 ```
 
 Tests mock HTTP and DNS. They do not call live IdPs or the public internet.
+The multi-tenant OAuth smoke harness lives in
+`tests/test_multitenant_oauth_smoke.py` and is included in that pytest run.

@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 
 from deskpilot.crawler.tool import run_crawl_tool
 from deskpilot.errors import DeskPilotError
 from deskpilot.identity_providers.adapter import IdentityAdapter
 from deskpilot.identity_providers.config import load_identity_config
+from deskpilot.pilot_server import serve_pilot
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -26,6 +28,10 @@ def main(argv: list[str] | None = None) -> int:
     identity_parser.add_argument("--config", required=True)
     identity_parser.add_argument("--redirect-uri", required=True)
     identity_parser.add_argument("--provider")
+
+    pilot_parser = sub.add_parser("serve-pilot", help="Serve the commercial pilot HTTP surface")
+    pilot_parser.add_argument("--host", default=os.environ.get("DESKPILOT_PILOT_HOST", "127.0.0.1"))
+    pilot_parser.add_argument("--port", type=int, default=int(os.environ.get("DESKPILOT_PILOT_PORT", "8080")))
 
     args = parser.parse_args(argv)
     try:
@@ -45,6 +51,9 @@ def main(argv: list[str] | None = None) -> int:
             payload = adapter.start_login(redirect_uri=args.redirect_uri, provider_id=args.provider)
             json.dump(payload, sys.stdout, indent=2, sort_keys=True)
             sys.stdout.write("\n")
+            return 0
+        if args.command == "serve-pilot":
+            serve_pilot(args.host, args.port)
             return 0
     except DeskPilotError as exc:
         json.dump(exc.as_dict(), sys.stderr, indent=2, sort_keys=True)
