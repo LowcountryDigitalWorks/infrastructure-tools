@@ -879,7 +879,7 @@ def render_inbox_html(
             if norm_sender is not None:
                 parts_desc.append(f"sender &ldquo;{html.escape(norm_sender, quote=True)}&rdquo;")
             if norm_query is not None:
-                parts_desc.append(f"text &ldquo;{html.escape(norm_query, quote=True)}&rdquo;")
+                parts_desc.append(f"&ldquo;{html.escape(norm_query, quote=True)}&rdquo;")
             filter_desc = " and ".join(parts_desc)
             filter_html = (
                 "<div class='search-status' role='status'>"
