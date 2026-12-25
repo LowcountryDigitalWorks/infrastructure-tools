@@ -105,6 +105,12 @@ def _auth_headers(token: str) -> dict[str, str]:
     return {"Authorization": "Bearer " + token}
 
 
+def _identity_transport(app: PilotApplication) -> MapTransport:
+    transport = app.identity.transport
+    assert isinstance(transport, MapTransport)
+    return transport
+
+
 def _google_login(app: PilotApplication) -> dict:
     started = _json(app.dispatch("GET", "/auth/start", query={
         "provider": "google",
@@ -126,10 +132,10 @@ def _google_login(app: PilotApplication) -> dict:
             "exp": NOW + 300,
         },
     )
-    app.identity.transport = MapTransport({
+    _identity_transport(app).routes.update({
         ("POST", "https://oauth2.googleapis.com/token"): {
             "status": 200,
-            "body": {"access_token": "ya29.token", "id_token": id_token, "token_type": "Bearer"},
+            "body": {"id_token": id_token, "token_type": "Bearer"},
         },
         ("GET", "https://www.googleapis.com/oauth2/v3/certs"): {"status": 200, "body": {"keys": [jwk]}},
     })
@@ -146,7 +152,7 @@ def _github_login(app: PilotApplication) -> dict:
         "provider": "github",
         "redirect_uri": GITHUB_REDIRECT,
     }))
-    app.identity.transport = MapTransport({
+    _identity_transport(app).routes.update({
         ("POST", "https://github.com/login/oauth/access_token"): {
             "status": 200,
             "body": {"access_token": "gho_test", "token_type": "bearer"},
@@ -176,12 +182,11 @@ def _sso_login(app: PilotApplication) -> dict:
         "jwks_uri": "https://idp.example.test/jwks",
         "userinfo_endpoint": "https://idp.example.test/userinfo",
     }
-    app.identity.transport = MapTransport({
-        ("GET", "https://idp.example.test/.well-known/openid-configuration"): {
-            "status": 200,
-            "body": discovery,
-        },
-    })
+    transport = _identity_transport(app)
+    transport.routes[("GET", "https://idp.example.test/.well-known/openid-configuration")] = {
+        "status": 200,
+        "body": discovery,
+    }
     started = _json(app.dispatch("GET", "/auth/start", query={
         "provider": "sso",
         "redirect_uri": SSO_REDIRECT,
@@ -201,11 +206,11 @@ def _sso_login(app: PilotApplication) -> dict:
             "exp": NOW + 300,
         },
     )
-    app.identity.transport.routes[("POST", "https://idp.example.test/token")] = {
+    transport.routes[("POST", "https://idp.example.test/token")] = {
         "status": 200,
         "body": {"id_token": id_token},
     }
-    app.identity.transport.routes[("GET", "https://idp.example.test/jwks")] = {
+    transport.routes[("GET", "https://idp.example.test/jwks")] = {
         "status": 200,
         "body": {"keys": [jwk]},
     }
