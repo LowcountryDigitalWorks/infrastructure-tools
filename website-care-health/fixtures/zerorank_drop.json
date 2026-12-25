@@ -1,0 +1,19 @@
+{
+  "schema": "ldw.website-care-health.input.v1",
+  "client_id": "acme-bakery",
+  "client_name": "Acme Bakery",
+  "site_id": "www.acmebakery.example",
+  "observed_at": "2026-12-25T12:00:00Z",
+  "period": "monthly",
+  "zerorank": {
+    "domain": "acmebakery.example",
+    "ranks": [
+      {
+        "query": "bakery port royal",
+        "position": 14,
+        "previous_position": 2,
+        "tracked": true
+      }
+    ]
+  }
+}

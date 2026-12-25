@@ -1,0 +1,79 @@
+{
+  "schema": "ldw.website-care-health.input.v1",
+  "client_id": "acme-bakery",
+  "client_name": "Acme Bakery",
+  "site_id": "www.acmebakery.example",
+  "site_url": "https://www.acmebakery.example/",
+  "observed_at": "2026-12-25T12:00:00Z",
+  "period": "weekly",
+  "source": "github-actions",
+  "http_probes": [
+    {
+      "url": "https://www.acmebakery.example/",
+      "status_code": 200,
+      "latency_ms": 180,
+      "baseline_latency_ms": 170
+    }
+  ],
+  "tls_checks": [
+    {
+      "host": "www.acmebakery.example",
+      "expires_at": "2027-06-01T00:00:00Z",
+      "issuer": "Example CA"
+    }
+  ],
+  "dns_snapshots": [
+    {
+      "domain": "acmebakery.example",
+      "previous": {
+        "A": ["203.0.113.10"],
+        "AAAA": ["2001:db8::10"],
+        "CNAME": [],
+        "MX": ["10 mail.acmebakery.example"],
+        "TXT": [
+          "v=spf1 include:_spf.acmebakery.example -all",
+          "google-site-verification=fixture"
+        ],
+        "SPF": "v=spf1 include:_spf.acmebakery.example -all",
+        "DMARC": "v=DMARC1; p=reject; rua=mailto:dmarc@acmebakery.example"
+      },
+      "current": {
+        "A": ["203.0.113.10"],
+        "AAAA": ["2001:db8::10"],
+        "CNAME": [],
+        "MX": ["10 mail.acmebakery.example"],
+        "TXT": [
+          "v=spf1 include:_spf.acmebakery.example -all",
+          "google-site-verification=fixture"
+        ],
+        "SPF": "v=spf1 include:_spf.acmebakery.example -all",
+        "DMARC": "v=DMARC1; p=reject; rua=mailto:dmarc@acmebakery.example"
+      }
+    }
+  ],
+  "domscan": {
+    "domain": "acmebakery.example",
+    "security_score": 92,
+    "previous_security_score": 91,
+    "grade": "A",
+    "findings": []
+  },
+  "zerorank": {
+    "domain": "acmebakery.example",
+    "keywords": [
+      {
+        "keyword": "bakery port royal",
+        "rank": 2,
+        "previous_rank": 2,
+        "top_keyword": true
+      },
+      {
+        "keyword": "custom cakes beaufort",
+        "rank": 4,
+        "previous_rank": 5,
+        "top_keyword": true
+      }
+    ]
+  },
+  "previous_alert_keys": []
+}
