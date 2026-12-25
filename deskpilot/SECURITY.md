@@ -8,8 +8,16 @@
 - Redirect URIs are exact-match allowlisted; `javascript:`, credentials in the
   URI, and non-loopback `http` callbacks are rejected.
 - ID tokens accept only `RS256` and `ES256`. `none` is rejected.
-- Email/domain allowlists fail closed. Unverified Google/GitHub emails are
-  rejected.
+- OIDC login requires a verified ID token. Userinfo may supplement a matching
+  `sub`; it cannot replace ID-token verification.
+- Issuer comparison is exact. Discovery endpoints must be HTTPS strings.
+- `aud` / `azp` and claim types (`iss`, `sub`, `exp`, `iat`, `nonce`) are
+  enforced. Multi-audience tokens require `azp` equal to the client ID.
+- JWKS responses are cached with a bounded TTL and refreshed once on unknown
+  `kid` to allow key rotation.
+- Email/domain allowlists fail closed. Google, generic OIDC, and GitHub require
+  a well-typed email with `email_verified` / `verified` exactly `true`.
+- Accounts bind to issuer + subject (`account_key`), not email alone.
 - Secrets are loaded from environment variable names in config. Error messages
   never include secret values.
 

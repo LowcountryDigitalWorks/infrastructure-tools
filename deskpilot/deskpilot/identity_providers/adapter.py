@@ -10,8 +10,8 @@ from urllib.parse import urlencode
 
 from deskpilot.errors import DeskPilotError
 from deskpilot.http_transport import HttpTransport, StdlibHttpTransport
-from deskpilot.identity_providers.config import IdentityProviderConfig, IdentityRuntimeConfig
-from deskpilot.identity_providers.jwks import RemoteJwksProvider, verify_id_token
+from deskpilot.identity_providers.config import IdentityProviderConfig, IdentityRuntimeConfig, require_https_url
+from deskpilot.identity_providers.jwks import CachingJwksStore, verify_id_token
 from deskpilot.identity_providers.pkce import (
     constant_time_equals,
     generate_code_verifier,
@@ -38,7 +38,9 @@ class PendingLogin:
 @dataclass(frozen=True)
 class AuthenticatedIdentity:
     provider_id: str
+    issuer: str
     subject: str
+    account_key: str
     email: str
     email_verified: bool
     name: str
@@ -56,6 +58,16 @@ def _form_encode(fields: Mapping[str, str]) -> bytes:
     return urlencode(fields).encode("utf-8")
 
 
+def _verified_email_from_claims(claims: Mapping[str, Any]) -> tuple[str, bool]:
+    email = claims.get("email")
+    verified = claims.get("email_verified")
+    if not isinstance(email, str) or not email.strip() or "@" not in email:
+        raise DeskPilotError("IDENTITY_EMAIL_REQUIRED", status=403)
+    if verified is not True:
+        raise DeskPilotError("IDENTITY_EMAIL_UNVERIFIED", status=403)
+    return email.strip().lower(), True
+
+
 class IdentityAdapter:
     def __init__(
         self,
@@ -70,6 +82,7 @@ class IdentityAdapter:
         self._lock = RLock()
         self._pending: dict[str, PendingLogin] = {}
         self._resolved: dict[str, IdentityProviderConfig] = {}
+        self._jwks = CachingJwksStore(self.transport, clock=self._now)
 
     def _now(self) -> int:
         return int(self._clock())
@@ -105,15 +118,24 @@ class IdentityAdapter:
         payload = _json_body(response.body)
         if not isinstance(payload, dict):
             raise DeskPilotError("OIDC_DISCOVERY_FAILED", status=502)
-        issuer = str(payload.get("issuer") or "")
-        if issuer.rstrip("/") != provider.issuer.rstrip("/"):
+        issuer = payload.get("issuer")
+        if not isinstance(issuer, str) or issuer != provider.issuer:
             raise DeskPilotError("OIDC_ISSUER_MISMATCH", status=502)
-        authorization_endpoint = str(payload.get("authorization_endpoint") or provider.authorization_endpoint)
-        token_endpoint = str(payload.get("token_endpoint") or provider.token_endpoint)
-        jwks_uri = str(payload.get("jwks_uri") or provider.jwks_uri)
-        userinfo_endpoint = str(payload.get("userinfo_endpoint") or provider.userinfo_endpoint)
-        if not authorization_endpoint or not token_endpoint or not jwks_uri:
-            raise DeskPilotError("OIDC_DISCOVERY_FAILED", status=502)
+        authorization_endpoint = require_https_url(
+            payload.get("authorization_endpoint"),
+            code="OIDC_ENDPOINT_INVALID",
+            status=502,
+        )
+        token_endpoint = require_https_url(
+            payload.get("token_endpoint"),
+            code="OIDC_ENDPOINT_INVALID",
+            status=502,
+        )
+        jwks_uri = require_https_url(payload.get("jwks_uri"), code="OIDC_ENDPOINT_INVALID", status=502)
+        userinfo_raw = payload.get("userinfo_endpoint")
+        userinfo_endpoint = ""
+        if userinfo_raw is not None:
+            userinfo_endpoint = require_https_url(userinfo_raw, code="OIDC_ENDPOINT_INVALID", status=502)
         return replace(
             provider,
             authorization_endpoint=authorization_endpoint,
@@ -223,56 +245,56 @@ class IdentityAdapter:
         if provider.kind == "github_oauth":
             return self._github_identity(provider, tokens)
         id_token = tokens.get("id_token")
-        claims: dict = {}
-        if isinstance(id_token, str) and id_token:
-            jwks = RemoteJwksProvider(self.transport, provider.jwks_uri).get_jwks()
-            claims = self._verify_provider_id_token(provider, id_token, pending.nonce)
-        elif provider.userinfo_endpoint and tokens.get("access_token"):
-            claims = self._userinfo(provider, str(tokens["access_token"]))
-            token_nonce = claims.get("nonce")
-            if token_nonce is not None and token_nonce != pending.nonce:
-                raise DeskPilotError("NONCE_MISMATCH", status=401)
-        else:
+        if not isinstance(id_token, str) or not id_token:
             raise DeskPilotError("ID_TOKEN_REQUIRED", status=401)
-        email = claims.get("email")
-        email_verified = bool(claims.get("email_verified", False))
-        if provider.kind == "google_oidc" and email and claims.get("email_verified") is False:
-            raise DeskPilotError("IDENTITY_EMAIL_UNVERIFIED", status=403)
-        subject = str(claims.get("sub") or "")
-        if not subject:
-            raise DeskPilotError("IDENTITY_SUBJECT_REQUIRED", status=401)
+        claims = self._verify_provider_id_token(provider, id_token, pending.nonce)
+        email, email_verified = _verified_email_from_claims(claims)
+        subject = claims["sub"]
+        access_token = tokens.get("access_token")
+        if provider.userinfo_endpoint and isinstance(access_token, str) and access_token:
+            userinfo = self._userinfo(provider, access_token)
+            userinfo_sub = userinfo.get("sub")
+            if not isinstance(userinfo_sub, str) or userinfo_sub != subject:
+                raise DeskPilotError("USERINFO_SUBJECT_MISMATCH", status=401)
+            if "email" in userinfo or "email_verified" in userinfo:
+                userinfo_email, userinfo_verified = _verified_email_from_claims(userinfo)
+                if userinfo_email != email or not userinfo_verified:
+                    raise DeskPilotError("IDENTITY_EMAIL_UNVERIFIED", status=403)
+        name = claims.get("name")
         return AuthenticatedIdentity(
             provider_id=provider.id,
+            issuer=provider.issuer,
             subject=subject,
-            email=str(email or "").strip().lower(),
+            account_key=f"{provider.issuer}|{subject}",
+            email=email,
             email_verified=email_verified,
-            name=str(claims.get("name") or ""),
+            name=name if isinstance(name, str) else "",
             raw_claims=dict(claims),
         )
 
     def _verify_provider_id_token(self, provider: IdentityProviderConfig, id_token: str, nonce: str) -> dict:
-        jwks = RemoteJwksProvider(self.transport, provider.jwks_uri).get_jwks()
-        issuers = [provider.issuer]
-        if provider.kind == "google_oidc":
-            issuers = ["https://accounts.google.com", "accounts.google.com"]
-        last_error: DeskPilotError | None = None
-        for issuer in issuers:
-            try:
-                return verify_id_token(
-                    id_token,
-                    jwks=jwks,
-                    issuer=issuer,
-                    audience=provider.client_id,
-                    nonce=nonce,
-                    now=self._now(),
-                )
-            except DeskPilotError as exc:
-                last_error = exc
-                if exc.code != "ID_TOKEN_ISSUER_MISMATCH":
-                    raise
-        if last_error is not None:
-            raise last_error
-        raise DeskPilotError("ID_TOKEN_ISSUER_MISMATCH", status=401)
+        jwks = self._jwks.get_jwks(provider.jwks_uri)
+        try:
+            return verify_id_token(
+                id_token,
+                jwks=jwks,
+                issuer=provider.issuer,
+                audience=provider.client_id,
+                nonce=nonce,
+                now=self._now(),
+            )
+        except DeskPilotError as exc:
+            if exc.code != "JWKS_KEY_NOT_FOUND":
+                raise
+        rotated = self._jwks.get_jwks(provider.jwks_uri, force_refresh=True)
+        return verify_id_token(
+            id_token,
+            jwks=rotated,
+            issuer=provider.issuer,
+            audience=provider.client_id,
+            nonce=nonce,
+            now=self._now(),
+        )
 
     def _userinfo(self, provider: IdentityProviderConfig, access_token: str) -> dict:
         response = self.transport.request(
@@ -310,8 +332,6 @@ class IdentityAdapter:
         user = _json_body(user_response.body)
         if not isinstance(user, dict):
             raise DeskPilotError("USERINFO_FAILED", status=401)
-        email = str(user.get("email") or "").strip().lower()
-        verified = False
         emails_response = self.transport.request(
             "GET",
             "https://api.github.com/user/emails",
@@ -319,32 +339,43 @@ class IdentityAdapter:
             timeout=10.0,
             max_bytes=262_144,
         )
-        if emails_response.status == 200:
-            emails = _json_body(emails_response.body)
-            if isinstance(emails, list):
-                primary = None
-                for item in emails:
-                    if not isinstance(item, dict):
-                        continue
-                    candidate = str(item.get("email") or "").strip().lower()
-                    if item.get("primary") and candidate:
-                        primary = item
-                        break
-                    if primary is None and item.get("verified") and candidate:
-                        primary = item
-                if primary:
-                    email = str(primary.get("email") or email).strip().lower()
-                    verified = bool(primary.get("verified"))
-        if not verified:
+        if emails_response.status != 200:
             raise DeskPilotError("IDENTITY_EMAIL_UNVERIFIED", status=403)
-        subject = str(user.get("id") or user.get("login") or "")
-        if not subject:
+        emails = _json_body(emails_response.body)
+        if not isinstance(emails, list):
+            raise DeskPilotError("IDENTITY_EMAIL_UNVERIFIED", status=403)
+        email = ""
+        verified = False
+        primary = None
+        for item in emails:
+            if not isinstance(item, dict):
+                continue
+            candidate = item.get("email")
+            if not isinstance(candidate, str) or not candidate.strip():
+                continue
+            if item.get("primary") is True:
+                primary = item
+                break
+            if primary is None and item.get("verified") is True:
+                primary = item
+        if primary is None or primary.get("verified") is not True:
+            raise DeskPilotError("IDENTITY_EMAIL_UNVERIFIED", status=403)
+        email = str(primary.get("email")).strip().lower()
+        verified = True
+        user_id = user.get("id")
+        if isinstance(user_id, bool) or not isinstance(user_id, int):
             raise DeskPilotError("IDENTITY_SUBJECT_REQUIRED", status=401)
+        subject = str(user_id)
+        name = user.get("name")
+        login = user.get("login")
+        display = name if isinstance(name, str) and name else (login if isinstance(login, str) else "")
         return AuthenticatedIdentity(
             provider_id=provider.id,
+            issuer=provider.issuer,
             subject=subject,
+            account_key=f"{provider.issuer}|{subject}",
             email=email,
             email_verified=verified,
-            name=str(user.get("name") or user.get("login") or ""),
+            name=display,
             raw_claims={"user": user},
         )

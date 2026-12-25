@@ -51,19 +51,22 @@ def test_google_pkce_state_nonce_and_allowlist_success():
             "exp": now + 300,
         },
     )
-    adapter.transport = MapTransport({
+    adapter.transport.routes.update({
         ("POST", "https://oauth2.googleapis.com/token"): {
             "status": 200,
-            "body": {"access_token": "ya29.token", "id_token": id_token, "token_type": "Bearer"},
+            "body": {"id_token": id_token, "token_type": "Bearer"},
         },
         ("GET", "https://www.googleapis.com/oauth2/v3/certs"): {"status": 200, "body": {"keys": [jwk]}},
     })
     identity = adapter.complete_login({"code": "auth-code", "state": started["state"]}, provider_id="google")
     assert identity.email == "owner@example.test"
     assert identity.subject == "google-subject"
+    assert identity.account_key == "https://accounts.google.com|google-subject"
     token_call = adapter.transport.calls[0]
     assert b"code_verifier=" in (token_call["body"] or b"")
     assert pending.code_verifier.encode("ascii") in (token_call["body"] or b"")
+    jwks_calls = [call for call in adapter.transport.calls if call["url"] == "https://www.googleapis.com/oauth2/v3/certs"]
+    assert len(jwks_calls) == 1
 
 
 def test_state_nonce_and_pkce_mismatch_fail_closed():
@@ -89,10 +92,10 @@ def test_state_nonce_and_pkce_mismatch_fail_closed():
             "exp": now + 300,
         },
     )
-    adapter.transport = MapTransport({
+    adapter.transport.routes.update({
         ("POST", "https://oauth2.googleapis.com/token"): {
             "status": 200,
-            "body": {"id_token": bad_nonce_token, "access_token": "token"},
+            "body": {"id_token": bad_nonce_token},
         },
         ("GET", "https://www.googleapis.com/oauth2/v3/certs"): {"status": 200, "body": {"keys": [jwk]}},
     })
@@ -101,7 +104,7 @@ def test_state_nonce_and_pkce_mismatch_fail_closed():
     assert nonce_err.value.code == "NONCE_MISMATCH"
 
     started_again = adapter.start_login(redirect_uri=GOOGLE_REDIRECT)
-    adapter.transport = MapTransport({
+    adapter.transport.routes.update({
         ("POST", "https://oauth2.googleapis.com/token"): {"status": 400, "body": {"error": "invalid_grant"}},
     })
     with pytest.raises(DeskPilotError) as pkce:
@@ -133,7 +136,7 @@ def test_disallowed_email_and_redirect_are_rejected():
             "exp": now + 300,
         },
     )
-    adapter.transport = MapTransport({
+    adapter.transport.routes.update({
         ("POST", "https://oauth2.googleapis.com/token"): {"status": 200, "body": {"id_token": id_token}},
         ("GET", "https://www.googleapis.com/oauth2/v3/certs"): {"status": 200, "body": {"keys": [jwk]}},
     })
@@ -148,7 +151,7 @@ def test_github_userinfo_verified_email_allowlist():
         redirect_uri="https://deskpilot.example.test/auth/callback/github",
         provider_id="github",
     )
-    adapter.transport = MapTransport({
+    adapter.transport.routes.update({
         ("POST", "https://github.com/login/oauth/access_token"): {
             "status": 200,
             "body": {"access_token": "gho_test", "token_type": "bearer"},
@@ -165,6 +168,7 @@ def test_github_userinfo_verified_email_allowlist():
     identity = adapter.complete_login({"code": "gh-code", "state": started["state"]}, provider_id="github")
     assert identity.email == "dev@example.test"
     assert identity.subject == "42"
+    assert identity.account_key == "https://github.com|42"
 
 
 def test_generic_oidc_discovery_and_id_token():
