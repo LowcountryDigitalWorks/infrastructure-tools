@@ -4,6 +4,10 @@ import { dirname } from "node:path";
 import { openSqliteStore } from "../adapters/sqliteStore.js";
 import { replayDeadLetter } from "../core/deadLetterReplay.js";
 import { buildOperatorSnapshot } from "../core/operatorInspect.js";
+import {
+  runBillingReviewWorkflow,
+  type BillingReviewWorkflowInput,
+} from "../billing/billingWorkflowBridge.js";
 import { runCareWorkflow, type CareWorkflowInput } from "../core/careWorkflow.js";
 import type { WorkflowRuntime } from "../core/intakeWorkflow.js";
 import {
@@ -82,6 +86,13 @@ async function resumeRun(store: WorkflowStore, runId: string): Promise<void> {
         deps,
         runtime,
         JSON.parse(run.payload_json) as CareWorkflowInput,
+      );
+      return;
+    case "billing":
+      await runBillingReviewWorkflow(
+        deps,
+        runtime,
+        JSON.parse(run.payload_json) as BillingReviewWorkflowInput,
       );
       return;
     case "intake":

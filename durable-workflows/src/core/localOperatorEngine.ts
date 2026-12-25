@@ -1,3 +1,7 @@
+import {
+  runBillingReviewWorkflow,
+  type BillingReviewWorkflowInput,
+} from "../billing/billingWorkflowBridge.js";
 import { runCareWorkflow, type CareWorkflowInput } from "./careWorkflow.js";
 import type { ApprovalEventPayload, WorkflowRuntime } from "./intakeWorkflow.js";
 import {
@@ -43,6 +47,10 @@ export class LocalOperatorEngine {
     return this.binding("care");
   }
 
+  billingBinding() {
+    return this.binding("billing");
+  }
+
   async sendEvent(
     id: string,
     event: { type: string; payload: ApprovalEventPayload },
@@ -59,7 +67,7 @@ export class LocalOperatorEngine {
     this.buffered.set(id, event.payload);
   }
 
-  private binding(kind: "proposal" | "onboarding" | "care") {
+  private binding(kind: "proposal" | "onboarding" | "care" | "billing") {
     return {
       create: async (options: { id: string; params: unknown }) => {
         await this.start(kind, options.id, options.params);
@@ -82,7 +90,7 @@ export class LocalOperatorEngine {
   }
 
   private async start(
-    kind: "proposal" | "onboarding" | "care",
+    kind: "proposal" | "onboarding" | "care" | "billing",
     id: string,
     params: unknown,
   ): Promise<void> {
@@ -124,6 +132,13 @@ export class LocalOperatorEngine {
         task = runCareWorkflow(deps, runtime, params as CareWorkflowInput).then(
           () => undefined,
         );
+        break;
+      case "billing":
+        task = runBillingReviewWorkflow(
+          deps,
+          runtime,
+          params as BillingReviewWorkflowInput,
+        ).then(() => undefined);
         break;
       default: {
         const exhaustive: never = kind;

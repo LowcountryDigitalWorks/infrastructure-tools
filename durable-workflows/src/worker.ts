@@ -5,6 +5,10 @@ import {
   type WorkflowStep,
   type WorkflowStepConfig,
 } from "cloudflare:workers";
+import {
+  runBillingReviewWorkflow,
+  type BillingReviewWorkflowInput,
+} from "./billing/billingWorkflowBridge.js";
 import { runCareWorkflow, type CareWorkflowInput } from "./core/careWorkflow.js";
 import {
   runIntakeWorkflow,
@@ -127,6 +131,26 @@ export class CareWorkflow extends WorkflowEntrypoint<Env, CareWorkflowInput> {
     step: WorkflowStep,
   ): Promise<unknown> {
     const result = await runCareWorkflow(
+      {
+        store: createStore(this.env),
+        approvalSecret: this.env.APPROVAL_HMAC_SECRET,
+      },
+      cloudflareRuntime(step),
+      event.payload,
+    );
+    return result.run;
+  }
+}
+
+export class BillingWorkflow extends WorkflowEntrypoint<
+  Env,
+  BillingReviewWorkflowInput
+> {
+  override async run(
+    event: WorkflowEvent<BillingReviewWorkflowInput>,
+    step: WorkflowStep,
+  ): Promise<unknown> {
+    const result = await runBillingReviewWorkflow(
       {
         store: createStore(this.env),
         approvalSecret: this.env.APPROVAL_HMAC_SECRET,
