@@ -362,17 +362,19 @@ class HubHandler(BaseHTTPRequestHandler):
             if path == "/oauth/authorize":
                 form = self._app().oauth.parse_form(raw)
                 redirect_uri = self._validated_authorize_redirect(form)
+                oauth_headers = html_headers_for_oauth_redirect(redirect_uri)
                 try:
                     session_ok = self._session_ok()
                     location = self._app().oauth.complete_authorization(form, session_ok=session_ok)
-                    headers = {"Location": location}
+                    headers = dict(oauth_headers)
+                    headers["Location"] = location
                     if not session_ok:
                         cookie = self._issue_session_cookie(form)
                         if cookie:
                             headers["Set-Cookie"] = cookie
                     self._send(302, b"", headers)
                 except HubError as exc:
-                    self._html_error(exc, html_headers_for_oauth_redirect(redirect_uri) if redirect_uri else None)
+                    self._html_error(exc, oauth_headers if redirect_uri else None)
                 return
             if path == "/oauth/token":
                 try:

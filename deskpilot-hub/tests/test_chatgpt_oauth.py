@@ -175,10 +175,50 @@ def test_oauth_authorize_csp_allows_validated_chatgpt_redirect(hub):
     assert status == 401
     assert "form-action 'self' https://chatgpt.com" in headers["content-security-policy"]
 
+    status, headers, _ = hub["client"].form("/oauth/authorize", {
+        "response_type": "code",
+        "client_id": registered["client_id"],
+        "redirect_uri": "https://chatgpt.com/connector_platform_oauth_redirect",
+        "code_challenge": challenge,
+        "code_challenge_method": "S256",
+        "resource": ISSUER + "/mcp",
+        "scope": "mcp",
+        "passphrase": hub["passphrase"],
+    })
+    assert status == 302
+    assert headers["location"].startswith("https://chatgpt.com/")
+    assert "form-action 'self' https://chatgpt.com" in headers["content-security-policy"]
+
     status, headers, _ = hub["client"].request("GET", "/account")
     assert status == 200
     assert "form-action 'self';" in headers["content-security-policy"]
     assert "https://chatgpt.com" not in headers["content-security-policy"]
+
+
+def test_oauth_authorize_rejects_unregistered_redirect_with_self_only_csp(hub):
+    registered = hub["client"].json("POST", "/oauth/register", {
+        "redirect_uris": ["https://chatgpt.com/connector_platform_oauth_redirect"],
+        "token_endpoint_auth_method": "none",
+        "client_name": "chatgpt",
+    })[2]
+    _, challenge = pkce_pair()
+    status, headers, _ = hub["client"].request(
+        "GET",
+        "/oauth/authorize?" + urlencode({
+            "response_type": "code",
+            "client_id": registered["client_id"],
+            "redirect_uri": "https://evil.example/oauth/callback",
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+            "resource": ISSUER + "/mcp",
+            "scope": "mcp",
+        }),
+    )
+    assert status == 400
+    csp = headers["content-security-policy"]
+    assert "form-action 'self'" in csp
+    assert "https://evil.example" not in csp
+    assert "form-action 'self' https://" not in csp
 
 
 def test_register_rejection_is_audited_without_secrets(hub):

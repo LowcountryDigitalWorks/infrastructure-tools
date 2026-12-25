@@ -8,7 +8,7 @@ import pytest
 
 from deskpilot_hub.errors import HubError
 from deskpilot_hub.oauth import validate_redirect_uri
-from deskpilot_hub.pages import HTML_HEADERS
+from deskpilot_hub.pages import HTML_HEADERS, html_headers_for_oauth_redirect, redirect_form_action_origin
 from deskpilot_hub.crypto_util import write_private_file
 from conftest import HubClient
 from deskpilot_hub.config import HUB_FILE, load_config
@@ -19,6 +19,21 @@ def test_csp_uses_self_stylesheet_not_unsafe_inline():
     csp = HTML_HEADERS["Content-Security-Policy"]
     assert "style-src 'self'" in csp
     assert "'unsafe-inline'" not in csp
+
+
+def test_redirect_form_action_origin_from_validated_uri():
+    assert redirect_form_action_origin("https://chatgpt.com/connector_platform_oauth_redirect") == "https://chatgpt.com"
+    assert redirect_form_action_origin("http://127.0.0.1:9876/callback") == "http://127.0.0.1:9876"
+    assert redirect_form_action_origin("javascript:alert(1)") is None
+    assert redirect_form_action_origin("https://evil.com;https://other") is None
+
+
+def test_html_headers_for_oauth_redirect_extends_form_action_only_when_safe():
+    csp = html_headers_for_oauth_redirect("https://chatgpt.com/cb")["Content-Security-Policy"]
+    assert "form-action 'self' https://chatgpt.com" in csp
+    assert "* " not in csp
+    base = html_headers_for_oauth_redirect("not-a-uri")["Content-Security-Policy"]
+    assert base == HTML_HEADERS["Content-Security-Policy"]
 
 
 def test_hub_css_served_with_no_store(hub):
