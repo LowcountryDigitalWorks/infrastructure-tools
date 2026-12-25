@@ -17,7 +17,7 @@ import { fileURLToPath } from "node:url";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const migrationsDir = join(root, "migrations");
-const migrations = ["0001_init.sql", "0002_commercial.sql"];
+const migrations = ["0001_init.sql", "0002_commercial.sql", "0003_milestone3.sql"];
 const requiredTables = [
   "processed_events",
   "workflow_receipts",
@@ -25,6 +25,10 @@ const requiredTables = [
   "reconciliation_runs",
   "formaloo_dispatches",
   "commercial_records",
+  "workflow_runs",
+  "workflow_steps",
+  "dead_letters",
+  "audit_events",
 ];
 
 function fail(message) {
@@ -90,6 +94,15 @@ try {
   }
   if (!dryRunLog.includes("env.INTAKE_WORKFLOW (IntakeWorkflow)")) {
     fail("wrangler dry-run did not bind IntakeWorkflow");
+  }
+  if (!dryRunLog.includes("env.PROPOSAL_WORKFLOW (ProposalWorkflow)")) {
+    fail("wrangler dry-run did not bind ProposalWorkflow");
+  }
+  if (!dryRunLog.includes("env.ONBOARDING_WORKFLOW (OnboardingWorkflow)")) {
+    fail("wrangler dry-run did not bind OnboardingWorkflow");
+  }
+  if (!dryRunLog.includes("env.CARE_WORKFLOW (CareWorkflow)")) {
+    fail("wrangler dry-run did not bind CareWorkflow");
   }
 } finally {
   rmSync(dryRunOut, { recursive: true, force: true });

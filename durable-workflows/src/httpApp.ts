@@ -1,9 +1,17 @@
 import {
-  authorizeAdmin,
+  authorizeAdminAccess,
   cssResponse,
   renderApprovalReview,
   verifyApprovalCsrf,
 } from "./core/approvalUi.js";
+import type { CareWorkflowInput } from "./core/careWorkflow.js";
+import {
+  buildOperatorSnapshot,
+  operatorHtmlResponse,
+  renderOperatorHtml,
+} from "./core/operatorInspect.js";
+import type { OnboardingWorkflowInput } from "./core/onboardingWorkflow.js";
+import type { ProposalWorkflowInput } from "./core/proposalWorkflow.js";
 import type { FormalooClient, WorkflowStore } from "./core/types.js";
 import {
   handleApproval,
@@ -67,18 +75,78 @@ export async function handleAppFetch(
     return handleApproval(request, env, token, store);
   }
 
+  if (
+    url.pathname === "/admin/held" ||
+    url.pathname === "/admin/reconcile/latest" ||
+    url.pathname === "/admin/ui" ||
+    url.pathname.startsWith("/admin/workflows/")
+  ) {
+    const auth = await authorizeAdminAccess(request, {
+      bearerToken: env.ADMIN_BEARER_TOKEN,
+      accessAllowedEmails: env.CF_ACCESS_ALLOWED_EMAILS,
+    });
+    if (auth === "forbidden") {
+      return json({ error: "forbidden" }, 403);
+    }
+    if (auth !== "authorized") {
+      return json({ error: "unauthorized" }, 401);
+    }
+  }
+
   if (url.pathname === "/admin/held" || url.pathname === "/admin/reconcile/latest") {
     if (request.method !== "GET") {
       return json({ error: "method_not_allowed" }, 405);
-    }
-    const allowed = await authorizeAdmin(request, env.ADMIN_BEARER_TOKEN);
-    if (!allowed) {
-      return json({ error: "unauthorized" }, 401);
     }
     if (url.pathname === "/admin/held") {
       return json({ held: await store.listHeldReceipts() });
     }
     return json({ latest: await store.getLatestReconciliationRun() });
+  }
+
+  if (url.pathname === "/admin/ui") {
+    if (request.method !== "GET") {
+      return json({ error: "method_not_allowed" }, 405);
+    }
+    const snapshot = await buildOperatorSnapshot(store);
+    const accept = request.headers.get("accept") ?? "";
+    if (accept.includes("application/json") || url.searchParams.get("format") === "json") {
+      return json(snapshot);
+    }
+    return operatorHtmlResponse(renderOperatorHtml(snapshot));
+  }
+
+  if (request.method === "POST" && url.pathname === "/admin/workflows/proposal") {
+    const body = (await request.json()) as ProposalWorkflowInput;
+    if (!env.PROPOSAL_WORKFLOW) {
+      return json({ error: "workflow_binding_missing" }, 500);
+    }
+    await env.PROPOSAL_WORKFLOW.create({
+      id: body.run_id,
+      params: body as unknown as Record<string, unknown>,
+    });
+    return json({ ok: true, run_id: body.run_id });
+  }
+  if (request.method === "POST" && url.pathname === "/admin/workflows/onboarding") {
+    const body = (await request.json()) as OnboardingWorkflowInput;
+    if (!env.ONBOARDING_WORKFLOW) {
+      return json({ error: "workflow_binding_missing" }, 500);
+    }
+    await env.ONBOARDING_WORKFLOW.create({
+      id: body.run_id,
+      params: body as unknown as Record<string, unknown>,
+    });
+    return json({ ok: true, run_id: body.run_id });
+  }
+  if (request.method === "POST" && url.pathname === "/admin/workflows/care") {
+    const body = (await request.json()) as CareWorkflowInput;
+    if (!env.CARE_WORKFLOW) {
+      return json({ error: "workflow_binding_missing" }, 500);
+    }
+    await env.CARE_WORKFLOW.create({
+      id: body.run_id,
+      params: body as unknown as Record<string, unknown>,
+    });
+    return json({ ok: true, run_id: body.run_id });
   }
 
   return json({ error: "not_found" }, 404);

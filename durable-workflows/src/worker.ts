@@ -5,11 +5,21 @@ import {
   type WorkflowStep,
   type WorkflowStepConfig,
 } from "cloudflare:workers";
+import { runCareWorkflow, type CareWorkflowInput } from "./core/careWorkflow.js";
 import {
   runIntakeWorkflow,
   type ApprovalEventPayload,
   type WorkflowRuntime,
 } from "./core/intakeWorkflow.js";
+import {
+  MemoryOnboardingProviders,
+  runOnboardingWorkflow,
+  type OnboardingWorkflowInput,
+} from "./core/onboardingWorkflow.js";
+import {
+  runProposalWorkflow,
+  type ProposalWorkflowInput,
+} from "./core/proposalWorkflow.js";
 import {
   APPROVAL_EVENT_TYPE,
   APPROVAL_WAIT_TIMEOUT,
@@ -70,6 +80,61 @@ export class IntakeWorkflow extends WorkflowEntrypoint<Env, IntakeWorkflowParams
       event.payload,
     );
     return result.receipt;
+  }
+}
+
+export class ProposalWorkflow extends WorkflowEntrypoint<Env, ProposalWorkflowInput> {
+  override async run(
+    event: WorkflowEvent<ProposalWorkflowInput>,
+    step: WorkflowStep,
+  ): Promise<unknown> {
+    const result = await runProposalWorkflow(
+      {
+        store: createStore(this.env),
+        approvalSecret: this.env.APPROVAL_HMAC_SECRET,
+      },
+      cloudflareRuntime(step),
+      event.payload,
+    );
+    return result.run;
+  }
+}
+
+export class OnboardingWorkflow extends WorkflowEntrypoint<
+  Env,
+  OnboardingWorkflowInput
+> {
+  override async run(
+    event: WorkflowEvent<OnboardingWorkflowInput>,
+    step: WorkflowStep,
+  ): Promise<unknown> {
+    const result = await runOnboardingWorkflow(
+      {
+        store: createStore(this.env),
+        approvalSecret: this.env.APPROVAL_HMAC_SECRET,
+        providers: new MemoryOnboardingProviders(),
+      },
+      cloudflareRuntime(step),
+      event.payload,
+    );
+    return result.run;
+  }
+}
+
+export class CareWorkflow extends WorkflowEntrypoint<Env, CareWorkflowInput> {
+  override async run(
+    event: WorkflowEvent<CareWorkflowInput>,
+    step: WorkflowStep,
+  ): Promise<unknown> {
+    const result = await runCareWorkflow(
+      {
+        store: createStore(this.env),
+        approvalSecret: this.env.APPROVAL_HMAC_SECRET,
+      },
+      cloudflareRuntime(step),
+      event.payload,
+    );
+    return result.run;
   }
 }
 

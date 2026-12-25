@@ -6,7 +6,9 @@ export const APPROVAL_CSP =
   "default-src 'none'; style-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
 
 export const APPROVAL_CSS = `body{font-family:system-ui,sans-serif;margin:0;background:#f4f1ea;color:#1d1a16}
-main{max-width:40rem;margin:1.5rem auto;padding:1rem 1.25rem;background:#fff;border:1px solid #d7d0c4}
+main{max-width:64rem;margin:1.5rem auto;padding:1rem 1.25rem;background:#fff;border:1px solid #d7d0c4}
+table{width:100%;border-collapse:collapse}
+th,td{border:1px solid #d7d0c4;padding:.4rem;text-align:left;vertical-align:top}
 h1{font-size:1.35rem;margin:0 0 1rem}
 dl{display:grid;grid-template-columns:9rem 1fr;gap:.4rem .75rem}
 dt{font-weight:600}
@@ -156,18 +158,62 @@ export function readBearerToken(request: Request): string | null {
   return match?.[1] ?? null;
 }
 
+export type AdminAuthResult = "authorized" | "unauthorized" | "forbidden";
+
+export function readCloudflareAccessEmail(request: Request): string | null {
+  const email = request.headers.get("cf-access-authenticated-user-email");
+  if (!email) {
+    return null;
+  }
+  const trimmed = email.trim().toLowerCase();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+export function parseAllowedAccessEmails(
+  raw: string | null | undefined,
+): string[] {
+  if (!raw) {
+    return [];
+  }
+  return raw
+    .split(",")
+    .map((value) => value.trim().toLowerCase())
+    .filter((value) => value.length > 0);
+}
+
 export async function authorizeAdmin(
   request: Request,
   expected: string | null | undefined,
 ): Promise<boolean> {
-  if (!expected) {
-    return false;
-  }
+  const result = await authorizeAdminAccess(request, {
+    bearerToken: expected,
+  });
+  return result === "authorized";
+}
+
+export async function authorizeAdminAccess(
+  request: Request,
+  input: {
+    bearerToken?: string | null | undefined;
+    accessAllowedEmails?: string | null | undefined;
+  },
+): Promise<AdminAuthResult> {
+  const expected = input.bearerToken;
   const provided = readBearerToken(request);
-  if (!provided) {
-    return false;
+  if (expected && provided) {
+    const left = await hmacSha256Hex("admin-compare", provided);
+    const right = await hmacSha256Hex("admin-compare", expected);
+    if (timingSafeEqualHex(left, right)) {
+      return "authorized";
+    }
   }
-  const left = await hmacSha256Hex("admin-compare", provided);
-  const right = await hmacSha256Hex("admin-compare", expected);
-  return timingSafeEqualHex(left, right);
+
+  const allowed = parseAllowedAccessEmails(input.accessAllowedEmails);
+  const accessEmail = readCloudflareAccessEmail(request);
+  const assertion = request.headers.get("cf-access-jwt-assertion");
+  if (allowed.length > 0 && accessEmail && assertion && assertion.trim()) {
+    return allowed.includes(accessEmail) ? "authorized" : "forbidden";
+  }
+
+  return "unauthorized";
 }
