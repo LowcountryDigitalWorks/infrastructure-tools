@@ -32,7 +32,7 @@ from typing import Callable
 
 from durable_mailbox import DurableRefused
 from posix_open_safe import open_safe_dir, supports_posix_nofollow
-from relay import RelayError
+from relay import RelayError, reject_json_constant
 from relay_common import (
     assert_no_secret_markers,
     canonical_json,
@@ -244,7 +244,7 @@ class UnifiedRelayStore:
             rows = self._conn.execute(
                 f"SELECT record_id, payload_json FROM {tbl} ORDER BY record_id ASC"
             ).fetchall()
-            tables[tbl] = {rid: json.loads(pj) for rid, pj in rows}
+            tables[tbl] = {rid: json.loads(pj, parse_constant=reject_json_constant) for rid, pj in rows}
         return {
             "schema_version": UNIFIED_SCHEMA_VERSION,
             "seq": s,
@@ -316,7 +316,7 @@ class UnifiedRelayStore:
                 f"SELECT payload_json FROM {table_name} WHERE record_id=?",
                 (rid,),
             ).fetchone()
-            return json.loads(row[0]) if row is not None else None
+            return json.loads(row[0], parse_constant=reject_json_constant) if row is not None else None
 
     def snapshot(self) -> dict:
         with self._lock:

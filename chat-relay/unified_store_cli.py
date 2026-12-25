@@ -131,7 +131,7 @@ def _emit(
     out = dict(payload)
     out.setdefault("correlation_id", correlation_id or new_correlation_id())
     if use_json:
-        print(json.dumps(out, sort_keys=True, ensure_ascii=True))
+        print(json.dumps(out, sort_keys=True, ensure_ascii=True, allow_nan=False))
     else:
         print(_format_table(out))
 

@@ -33,6 +33,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from posix_open_safe import atomic_write_bytes
+from relay import reject_json_constant
 from relay_observability import new_correlation_id
 
 MANIFEST_SCHEMA = "ldw-relay-release-manifest-v1"
@@ -138,7 +139,7 @@ def _collect_tree(
 def compute_manifest_digest(files: dict[str, dict[str, Any]]) -> str:
     """Compute a deterministic root SHA-256 over the sorted manifest entries."""
     payload = json.dumps(
-        files, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+        files, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False
     ).encode("utf-8")
     return hashlib.sha256(payload).hexdigest()
 
@@ -231,7 +232,7 @@ def load_manifest_file(path: str | Path) -> dict[str, Any]:
             out[k] = v
         return out
 
-    data = json.loads(raw, object_pairs_hook=_no_dupes)
+    data = json.loads(raw, object_pairs_hook=_no_dupes, parse_constant=reject_json_constant)
     _parse_and_validate_manifest_dict(data)
     return data
 
@@ -239,7 +240,7 @@ def load_manifest_file(path: str | Path) -> dict[str, Any]:
 def write_manifest_file(path: str | Path, manifest: dict[str, Any]) -> None:
     """Persist manifest deterministically with atomic 0600 POSIX write."""
     _parse_and_validate_manifest_dict(manifest)
-    data = (json.dumps(manifest, indent=2, sort_keys=True, ensure_ascii=True) + "\n").encode(
+    data = (json.dumps(manifest, indent=2, sort_keys=True, ensure_ascii=True, allow_nan=False) + "\n").encode(
         "utf-8"
     )
     atomic_write_bytes(Path(path), data, mode=0o600)
@@ -451,7 +452,7 @@ def main(argv: list[str] | None = None) -> int:
             "manifest_sha256": manifest["manifest_sha256"],
         }
         if use_json:
-            print(json.dumps(payload, sort_keys=True))
+            print(json.dumps(payload, sort_keys=True, allow_nan=False))
         else:
             print(_format_manifest_table(payload, cmd="generate"))
         return 0
@@ -462,7 +463,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     report["correlation_id"] = cid
     if use_json:
-        print(json.dumps(report, sort_keys=True))
+        print(json.dumps(report, sort_keys=True, allow_nan=False))
     else:
         print(_format_manifest_table(report, cmd="verify"))
     return 0 if report["ok"] else 1

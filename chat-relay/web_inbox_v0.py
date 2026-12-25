@@ -462,11 +462,31 @@ def _extract_last_activity_ts(items: list[dict[str, Any]]) -> Any:
     return best_raw if best_raw is not None else best_str
 
 
+def _row_sender(row: dict[str, Any]) -> str:
+    """Return canonical sender role from either projected (`sender_role`) or legacy (`sender`) rows."""
+    raw = row.get("sender_role")
+    if not isinstance(raw, str) or not raw.strip():
+        raw = row.get("sender")
+    return str(raw).strip() if raw is not None else ""
+
+
+def _format_relative_age(age_seconds: Any) -> str | None:
+    """Format a projected `age_seconds` value explicitly as relative age (never an absolute timestamp)."""
+    if isinstance(age_seconds, bool) or not isinstance(age_seconds, (int, float)):
+        return None
+    val = float(age_seconds)
+    if not math.isfinite(val):
+        return None
+    secs = max(0, int(val))
+    return f"{secs}s ago (relative age)"
+
+
 def _build_inbox_href(
     role: str,
     *,
     room_id: str | None = None,
     q: str | None = None,
+    sender: str | None = None,
     density: str = "comfortable",
     sort: str = "oldest",
     limit: int = DEFAULT_PAGE_LIMIT,
@@ -477,6 +497,8 @@ def _build_inbox_href(
         parts.append(f"room_id={quote(room_id, safe='')}")
     if q is not None:
         parts.append(f"q={quote(q, safe='')}")
+    if sender is not None:
+        parts.append(f"sender={quote(sender, safe='')}")
     if normalize_density(density) == "compact":
         parts.append("density=compact")
     if normalize_sort(sort) == "newest":
@@ -532,17 +554,37 @@ def highlight_escaped_text(raw_text: str, query: str | None) -> str:
     return "".join(parts)
 
 
-def filter_room_rows(rows: list[dict[str, Any]], query: str | None) -> list[dict[str, Any]]:
-    """Case-insensitive substring filter over bounded message row fields."""
+def normalize_sender_filter(raw: str | None) -> str | None:
+    """Normalize and validate an optional exact `?sender=` role filter."""
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not cleaned or not _SAFE_ID_RE.match(cleaned):
+        return None
+    return cleaned
+
+
+def filter_room_rows(
+    rows: list[dict[str, Any]],
+    query: str | None,
+    *,
+    sender_filter: str | None = None,
+) -> list[dict[str, Any]]:
+    """Filter bounded message rows by exact sender role and/or case-insensitive text query."""
+    norm_sender = normalize_sender_filter(sender_filter)
+    result = rows
+    if norm_sender is not None:
+        target = norm_sender.casefold()
+        result = [r for r in result if _row_sender(r).casefold() == target]
     norm = normalize_search_query(query)
     if norm is None:
-        return rows
+        return result
     needle = norm.casefold()
     matched: list[dict[str, Any]] = []
-    for row in rows:
+    for row in result:
         haystack = " ".join(
             str(row.get(k, ""))
-            for k in ("message_id", "sender", "preview", "body_preview", "body")
+            for k in ("message_id", "sender_role", "sender", "preview", "body_preview", "body")
             if row.get(k) is not None
         ).casefold()
         if needle in haystack:
@@ -617,6 +659,9 @@ def render_inbox_html(
     room_rows: list[dict[str, Any]] | None = None,
     presence: dict[str, Any] | None = None,
     search_query: str | None = None,
+    sender_filter: str | None = None,
+    has_more: bool = False,
+    next_after_seq: int | None = None,
     density: str | None = None,
     sort: str | None = None,
     limit: int | str | None = None,
@@ -689,10 +734,12 @@ def render_inbox_html(
     )
     last_activity_raw = _extract_last_activity_ts(rooms)
     norm_query = normalize_search_query(search_query)
+    norm_sender = normalize_sender_filter(sender_filter)
+    has_any_filter = norm_query is not None or norm_sender is not None
     if selected_room is not None:
         esc_sel = html.escape(selected_room, quote=True)
         all_rows = list(room_rows or [])
-        filtered_rows = filter_room_rows(all_rows, norm_query)
+        filtered_rows = filter_room_rows(all_rows, norm_query, sender_filter=norm_sender)
         if norm_sort == "newest":
             filtered_rows = list(reversed(filtered_rows))
         total_filtered = len(filtered_rows)
@@ -705,18 +752,18 @@ def render_inbox_html(
             role, room_id=selected_room, density=norm_density, sort=norm_sort, limit=norm_limit
         )
         comf_href = _build_inbox_href(
-            role, room_id=selected_room, q=norm_query, density="comfortable", sort=norm_sort,
+            role, room_id=selected_room, q=norm_query, sender=norm_sender, density="comfortable", sort=norm_sort,
             limit=norm_limit, offset=norm_offset,
         )
         comp_href = _build_inbox_href(
-            role, room_id=selected_room, q=norm_query, density="compact", sort=norm_sort,
+            role, room_id=selected_room, q=norm_query, sender=norm_sender, density="compact", sort=norm_sort,
             limit=norm_limit, offset=norm_offset,
         )
         oldest_href = _build_inbox_href(
-            role, room_id=selected_room, q=norm_query, density=norm_density, sort="oldest", limit=norm_limit
+            role, room_id=selected_room, q=norm_query, sender=norm_sender, density=norm_density, sort="oldest", limit=norm_limit
         )
         newest_href = _build_inbox_href(
-            role, room_id=selected_room, q=norm_query, density=norm_density, sort="newest", limit=norm_limit
+            role, room_id=selected_room, q=norm_query, sender=norm_sender, density=norm_density, sort="newest", limit=norm_limit
         )
         sort_html = (
             "<div class='sort-toggle' role='group' aria-label='Message sort order'>"
@@ -738,20 +785,22 @@ def render_inbox_html(
         )
         distinct_senders: list[str] = []
         for _r in all_rows:
-            _s = str(_r.get("sender", "")).strip()
+            _s = _row_sender(_r)
             if _s and _s not in distinct_senders:
                 distinct_senders.append(_s)
             if len(distinct_senders) >= 4:
                 break
         pill_parts: list[str] = []
         if distinct_senders:
-            all_current = " aria-current='true'" if norm_query is None else ""
+            all_current = " aria-current='true'" if not has_any_filter else ""
             pill_parts.append("<span class='filter-label'>Filter:</span>")
             pill_parts.append(f"<a class='filter-pill' href='{base_room_href}'{all_current}>All ({len(all_rows)})</a>")
             for _s in distinct_senders:
                 esc_s = html.escape(_s, quote=True)
-                s_href = _build_inbox_href(role, room_id=selected_room, q=_s, density=norm_density, sort=norm_sort, limit=norm_limit)
-                s_current = " aria-current='true'" if (norm_query is not None and norm_query.casefold() == _s.casefold()) else ""
+                s_href = _build_inbox_href(
+                    role, room_id=selected_room, sender=_s, density=norm_density, sort=norm_sort, limit=norm_limit
+                )
+                s_current = " aria-current='true'" if (norm_sender is not None and norm_sender.casefold() == _s.casefold()) else ""
                 pill_parts.append(f"<a class='filter-pill' href='{s_href}'{s_current}>{esc_s}</a>")
         jump_reply_html = (
             "<a class='filter-pill jump-link' href='#compose'>&#8595; Jump to reply</a>"
@@ -813,24 +862,46 @@ def render_inbox_html(
             _rid_m = str(_r.get("message_id", "")).strip()
             if _rid_m:
                 rows_by_id[_rid_m] = _r
+        visible_page_ids = {
+            str(_r.get("message_id", "")).strip()
+            for _r in page_rows
+            if str(_r.get("message_id", "")).strip()
+        }
+        scope_note = (
+            f" &middot; page-local filter on first {len(all_rows)} rows; newer messages exist"
+            if has_more
+            else ""
+        )
         filter_html = ""
-        if norm_query is not None:
-            esc_q = html.escape(norm_query, quote=True)
+        if has_any_filter:
             match_word = "match" if total_filtered == 1 else "matches"
+            parts_desc: list[str] = []
+            if norm_sender is not None:
+                parts_desc.append(f"sender &ldquo;{html.escape(norm_sender, quote=True)}&rdquo;")
+            if norm_query is not None:
+                parts_desc.append(f"text &ldquo;{html.escape(norm_query, quote=True)}&rdquo;")
+            filter_desc = " and ".join(parts_desc)
             filter_html = (
                 "<div class='search-status' role='status'>"
-                f"<span class='search-chip'>Showing {total_filtered} {match_word} for &ldquo;{esc_q}&rdquo; (of {len(all_rows)})</span>"
+                f"<span class='search-chip'>Showing {total_filtered} {match_word} for {filter_desc} (of {len(all_rows)}{scope_note})</span>"
                 f"<a class='filter-pill clear-link action-link' href='{base_room_href}'>Clear</a>"
                 "</div>"
             )
         else:
+            more_hint = (
+                f" Showing first {len(all_rows)} rows; newer messages exist in this room. Filters apply to this page only."
+                if has_more
+                else ""
+            )
             filter_html = (
                 "<p class='meta'>Filter messages with "
-                "<code>?q=&lt;term&gt;</code> in the URL (zero-JS, case-insensitive).</p>"
+                "<code>?q=&lt;term&gt;</code> (text search) or <code>?sender=&lt;role&gt;</code> (exact sender) "
+                f"in the URL (zero-JS).{more_hint}</p>"
             )
         filter_html = pills_html + filter_html
         row_items: list[str] = []
         unread_divider_shown = False
+        uses_relative_age = False
         for row in page_rows:
             is_row_unread = bool(row.get("unread") or row.get("is_unread") or row.get("read") is False)
             if is_row_unread and not unread_divider_shown:
@@ -838,7 +909,7 @@ def render_inbox_html(
                 row_items.append(
                     "<tr class='unread-divider'><td colspan='5'>New unread messages</td></tr>"
                 )
-            raw_sender = str(row.get("sender", "UNKNOWN"))
+            raw_sender = _row_sender(row) or "UNKNOWN"
             sender = html.escape(raw_sender, quote=True)
             is_self = raw_sender == role
             sender_cls = "role-badge role-badge-self" if is_self else "role-badge"
@@ -850,35 +921,51 @@ def render_inbox_html(
             raw_reply = str(row.get("reply_to") or row.get("in_reply_to") or "").strip()
             reply_ctx_html = ""
             if raw_reply:
-                parent_anchor = _msg_anchor_id(raw_reply)
-                esc_reply_id = html.escape(raw_reply, quote=True)
-                parent_row = rows_by_id.get(raw_reply)
-                if parent_row is not None:
-                    p_sender = html.escape(str(parent_row.get("sender", "")).strip(), quote=True)
-                    p_text = str(parent_row.get("preview", parent_row.get("body_preview", ""))).strip()
-                    if len(p_text) > 64:
-                        p_text = p_text[:63] + "…"
-                    esc_p_text = html.escape(p_text, quote=True)
-                    label = f"&#8617; {p_sender}: {esc_p_text}" if (p_sender and esc_p_text) else (
-                        f"&#8617; {esc_p_text}" if esc_p_text else f"&#8617; {esc_reply_id}"
+                if raw_reply in visible_page_ids:
+                    parent_anchor = _msg_anchor_id(raw_reply)
+                    esc_reply_id = html.escape(raw_reply, quote=True)
+                    parent_row = rows_by_id.get(raw_reply)
+                    if parent_row is not None:
+                        p_sender = html.escape(_row_sender(parent_row), quote=True)
+                        p_text = str(parent_row.get("preview", parent_row.get("body_preview", ""))).strip()
+                        if len(p_text) > 64:
+                            p_text = p_text[:63] + "…"
+                        esc_p_text = html.escape(p_text, quote=True)
+                        label = f"&#8617; {p_sender}: {esc_p_text}" if (p_sender and esc_p_text) else (
+                            f"&#8617; {esc_p_text}" if esc_p_text else f"&#8617; {esc_reply_id}"
+                        )
+                    else:
+                        label = f"&#8617; Reply to {esc_reply_id}"
+                    href_attr = f"#{html.escape(parent_anchor, quote=True)}" if parent_anchor else "#"
+                    reply_ctx_html = (
+                        f"<div class='reply-context'>"
+                        f"<a class='reply-link' href='{href_attr}'>{label}</a></div>"
                     )
                 else:
-                    label = f"&#8617; Reply to {esc_reply_id}"
-                href_attr = f"#{html.escape(parent_anchor, quote=True)}" if parent_anchor else "#"
-                reply_ctx_html = (
-                    f"<div class='reply-context'>"
-                    f"<a class='reply-link' href='{href_attr}'>{label}</a></div>"
-                )
+                    reply_ctx_html = (
+                        "<div class='reply-context'>"
+                        "<span class='reply-missing muted'>&#8617; Parent not shown in this view</span></div>"
+                    )
             raw_preview = str(row.get("preview", row.get("body_preview", "")))
             preview = highlight_escaped_text(raw_preview, norm_query)
             raw_status = str(row.get("delivery_status", STATUS_NOTICE))
             status = html.escape(raw_status, quote=True)
+            abs_ts = row.get("created_at") or row.get("timestamp") or row.get("created_ms")
+            if abs_ts is not None and abs_ts != "":
+                time_display = format_utc_timestamp(abs_ts)
+            else:
+                rel_age = _format_relative_age(row.get("age_seconds"))
+                if rel_age is not None:
+                    uses_relative_age = True
+                    time_display = rel_age
+                else:
+                    time_display = "—"
             msg_td_cls = " class='msg-cell-reply'" if raw_reply else ""
             row_items.append(
                 f"{tr_open}<td><code class='id-chip'>{mid}</code></td>"
                 f"<td><span class='{sender_cls}'>{sender}{self_cue}</span></td>"
                 f"<td{msg_td_cls}>{reply_ctx_html}{preview}</td>"
-                f"<td class='muted'>{html.escape(format_utc_timestamp(row.get('created_at') or row.get('timestamp') or row.get('created_ms')), quote=True)}</td>"
+                f"<td class='muted'>{html.escape(time_display, quote=True)}</td>"
                 f"<td><span class='badge'>{status}</span></td></tr>"
             )
         empty_action = (
@@ -899,14 +986,19 @@ def render_inbox_html(
                 "</div>"
             )
         )
+        empty_filter_scope = (
+            f" This page-local filter only checked the first {len(all_rows)} rows; newer messages exist in this room."
+            if has_more
+            else ""
+        )
         body_rows = (
             "\n".join(row_items)
             or (
                 f"<tr><td colspan='5' class='empty-cell' role='status'>"
                 f"<div class='empty-state'><strong>No messages matched that filter.</strong>"
-                f"<span>Try a different term or <a class='action-link' href='{base_room_href}'>clear <code>?q=</code></a>.</span>"
+                f"<span>Try a different term or <a class='action-link' href='{base_room_href}'>clear filters</a>.{empty_filter_scope}</span>"
                 f"</div></td></tr>"
-                if norm_query is not None
+                if has_any_filter
                 else (
                     "<tr><td colspan='5' class='empty-cell' role='status'>"
                     "<div class='empty-state'><strong>No messages on this page. Use Prev to return to earlier messages.</strong></div></td></tr>"
@@ -986,6 +1078,7 @@ def render_inbox_html(
                 f"<div class='compose-actions'><button type='submit' class='compose-submit'>Send message</button></div>"
                 f"</form>"
             )
+        time_col_header = "Time / Age" if uses_relative_age else "Time (UTC)"
         rows_html = (
             f"<section aria-labelledby='room-heading'>"
             f"<h2 id='room-heading'>Room: <code class='id-chip'>{esc_sel}</code></h2>"
@@ -994,7 +1087,7 @@ def render_inbox_html(
             f"<div class='table-wrap' role='region' aria-label='Messages in room {esc_sel}' tabindex='0'><table>"
             f"<caption class='sr-only'>Messages in room {esc_sel}</caption>"
             "<thead><tr><th scope='col'>Message ID</th><th scope='col'>Sender</th>"
-            "<th scope='col'>Preview</th><th scope='col'>Time (UTC)</th>"
+            f"<th scope='col'>Preview</th><th scope='col'>{time_col_header}</th>"
             "<th scope='col'>Status</th></tr></thead>"
             f"<tbody>{body_rows}</tbody></table></div>{pagination_html}{reply_form_html}</section>"
         )
@@ -1448,6 +1541,8 @@ def make_inbox_handler(messenger: Stage2Messenger, *, config: Any | None = None)
                 presence = messenger.get_presence(role, role)
                 selected = query.get("room_id", [None])[0]
                 rows = None
+                has_more = False
+                next_after_seq = None
                 if selected is not None and _SAFE_ID_RE.match(selected):
                     try:
                         room_page = proj.read_room_rows(selected)
@@ -1461,10 +1556,16 @@ def make_inbox_handler(messenger: Stage2Messenger, *, config: Any | None = None)
                             ),
                         )
                         return
-                    rows = room_page.get("rows", []) if isinstance(room_page, dict) else room_page
+                    if isinstance(room_page, dict):
+                        rows = room_page.get("rows", [])
+                        has_more = bool(room_page.get("has_more"))
+                        next_after_seq = room_page.get("next_after_seq")
+                    else:
+                        rows = room_page
                 else:
                     selected = None
                 raw_q = query.get("q", [None])[0]
+                raw_sender = query.get("sender", [None])[0]
                 raw_density = query.get("density", [None])[0]
                 raw_sort = query.get("sort", [None])[0]
                 raw_limit = query.get("limit", [None])[0]
@@ -1479,6 +1580,9 @@ def make_inbox_handler(messenger: Stage2Messenger, *, config: Any | None = None)
                         room_rows=rows,
                         presence=presence,
                         search_query=raw_q,
+                        sender_filter=raw_sender,
+                        has_more=has_more,
+                        next_after_seq=next_after_seq,
                         density=raw_density,
                         sort=raw_sort,
                         limit=raw_limit,

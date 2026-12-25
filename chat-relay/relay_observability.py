@@ -197,8 +197,9 @@ class JsonlEventSink:
         return line
 
     def snapshot(self) -> list[dict[str, Any]]:
+        from relay import reject_json_constant
         with self._lock:
-            return [json.loads(line) for line in self._buf]
+            return [json.loads(line, parse_constant=reject_json_constant) for line in self._buf]
 
     def lines(self) -> list[str]:
         with self._lock:

@@ -12,7 +12,7 @@ import time
 from dataclasses import dataclass, field
 from urllib.parse import parse_qs, urlsplit
 
-from relay import (Handler, LocalRelay, Mailbox, RelayError, canonical_id, role_name,
+from relay import (Handler, LocalRelay, Mailbox, RelayError, canonical_id, reject_json_constant, role_name,
                    MAX_BODY, MAX_MESSAGES, MAX_PER_SENDER, TTL_SECONDS)
 
 GROUP = re.compile(r"^[a-z][a-z0-9_-]{1,47}$")
@@ -269,7 +269,7 @@ def parse_room_config(raw: str) -> dict:
                 raise ValueError("DUPLICATE_GROUP_ID")
             result[key] = value
         return result
-    return json.loads(raw, object_pairs_hook=no_duplicate_names)
+    return json.loads(raw, object_pairs_hook=no_duplicate_names, parse_constant=reject_json_constant)
 
 
 def main() -> None:

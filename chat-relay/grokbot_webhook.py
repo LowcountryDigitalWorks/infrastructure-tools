@@ -422,7 +422,7 @@ def validate_and_encode_envelope(
         if type(channel) is not str or not channel.strip():
             raise RelayError(400, "MISSING_DATA_CHANNEL")
 
-    encoded = json.dumps(envelope, separators=(",", ":"), sort_keys=True, ensure_ascii=False).encode("utf-8")
+    encoded = json.dumps(envelope, separators=(",", ":"), sort_keys=True, ensure_ascii=False, allow_nan=False).encode("utf-8")
     if len(encoded) > max_payload_bytes:
         raise RelayError(413, "PAYLOAD_TOO_LARGE")
     return encoded, seq, event_id.strip()
@@ -483,6 +483,7 @@ class CursorStateStore:
             },
             separators=(",", ":"),
             sort_keys=True,
+            allow_nan=False,
         ).encode("utf-8")
         atomic_write_bytes(self.path, payload + b"\n", mode=0o600)
 
@@ -684,6 +685,7 @@ def main(argv: list[str] | None = None) -> int:
                         "maxPayloadBytes": config.max_payload_bytes,
                     },
                     sort_keys=True,
+                    allow_nan=False,
                 )
             )
             return 0
@@ -696,23 +698,23 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.dry_run:
             result = pusher.push_if_advanced(envelope, dry_run=True)
-            print(json.dumps(result.to_dict(), sort_keys=True))
+            print(json.dumps(result.to_dict(), sort_keys=True, allow_nan=False))
             return 0
 
         if args.opt_in != OPT_IN_TOKEN:
             raise RelayError(403, "OPT_IN_REQUIRED")
         result = pusher.push_if_advanced(envelope, dry_run=False)
-        print(json.dumps(result.to_dict(), sort_keys=True))
+        print(json.dumps(result.to_dict(), sort_keys=True, allow_nan=False))
         if result.decision in {DECISION_SENT, DECISION_NOOP_UNCHANGED}:
             return 0
         if result.decision == DECISION_DISABLED:
             return 0
         return 1
     except RelayError as exc:
-        print(json.dumps({"status": "ERROR", "code": exc.code}, sort_keys=True), file=sys.stderr)
+        print(json.dumps({"status": "ERROR", "code": exc.code}, sort_keys=True, allow_nan=False), file=sys.stderr)
         return 2
     except (ValueError, json.JSONDecodeError):
-        print(json.dumps({"status": "ERROR", "code": "INVALID_JSON"}, sort_keys=True), file=sys.stderr)
+        print(json.dumps({"status": "ERROR", "code": "INVALID_JSON"}, sort_keys=True, allow_nan=False), file=sys.stderr)
         return 2
 
 

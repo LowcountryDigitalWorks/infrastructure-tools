@@ -46,8 +46,11 @@ def _unique_json_object(pairs: list[tuple[str, object]]) -> dict:
     return result
 
 
-def _reject_json_constant(value: str) -> None:
+def reject_json_constant(value: str) -> None:
     raise ValueError("non-finite JSON constant")
+
+
+_reject_json_constant = reject_json_constant
 
 
 def canonical_id(value: object) -> str:
@@ -298,7 +301,7 @@ class LocalRelay(ThreadingHTTPServer):
 
 
 def _json_wire(payload: dict) -> bytes:
-    return json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return json.dumps(payload, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -390,7 +393,7 @@ def main() -> None:
         roles_raw = os.environ.get("LDW_CHAT_RELAY_ROLES", "")
         if len(roles_raw) > 1024:
             raise ValueError("INVALID_ROLE_ROSTER")
-        roles = json.loads(roles_raw)
+        roles = json.loads(roles_raw, parse_constant=reject_json_constant)
         mailbox = Mailbox(key.encode("utf-8"), allowed_roles=roles)
     except (ValueError, TypeError):
         raise SystemExit("LDW_CHAT_RELAY_ROLES must be a trusted JSON list of 2–16 role names") from None

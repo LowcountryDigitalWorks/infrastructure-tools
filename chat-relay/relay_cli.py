@@ -105,7 +105,7 @@ def _emit(payload: dict[str, Any], *, output_format: str = "json") -> None:
     if output_format == "table":
         print(_format_table_output(payload))
         return
-    print(json.dumps(payload, sort_keys=True, ensure_ascii=True))
+    print(json.dumps(payload, sort_keys=True, ensure_ascii=True, allow_nan=False))
 
 
 def _fmt(args: argparse.Namespace) -> str:
