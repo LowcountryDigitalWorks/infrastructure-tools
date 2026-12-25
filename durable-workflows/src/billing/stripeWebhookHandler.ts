@@ -48,6 +48,7 @@ export async function handleStripeWebhook(
   return json({
     ok: true,
     action: result.action,
+    reason: result.action === "ignored" ? result.reason : null,
     dedupe_key: result.dedupe_key,
     run_id: result.run?.run_id ?? null,
     status: result.run?.status ?? null,

@@ -21,6 +21,8 @@ export * from "./billing/billingProvider.js";
 export * from "./billing/stripeAdapter.js";
 export * from "./billing/mercuryReconciler.js";
 export * from "./billing/billingWorkflowBridge.js";
+export * from "./billing/billingState.js";
+export * from "./billing/stripePortal.js";
 export { openSqliteStore } from "./adapters/sqliteStore.js";
 export { D1WorkflowStore } from "./adapters/d1Store.js";
 export { InMemoryWorkflowStore } from "./adapters/inMemoryStore.js";

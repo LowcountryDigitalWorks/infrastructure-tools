@@ -3,16 +3,20 @@ import {
   FOUNDING_CUSTOMER_50_AMOUNT_CENTS,
   FOUNDING_CUSTOMER_50_CURRENCY,
   isBillingPackageId,
+  isBillingSubscriptionStatus,
+  stripeIdempotencyKey,
   type BillingCatalogConfig,
   type BillingEvent,
   type BillingEventType,
   type BillingPackageId,
   type BillingProvider,
   type BillingReviewKind,
+  type BillingSubscriptionStatus,
   type BillingWebhookVerificationInput,
   type BillingWebhookVerificationResult,
   type CheckoutIntent,
   type CheckoutIntentInput,
+  type StripeWriteRequest,
 } from "./billingProvider.js";
 
 export const STRIPE_SIGNATURE_HEADER = "stripe-signature";
@@ -25,6 +29,8 @@ const STRIPE_EVENT_MAP: Record<string, BillingEventType> = {
   "customer.subscription.updated": "subscription.updated",
   "customer.subscription.deleted": "subscription.canceled",
   "invoice.payment_failed": "invoice.payment_failed",
+  "payment_method.attached": "payment_method.attached",
+  "payment_method.detached": "payment_method.detached",
 };
 
 export interface StripeSignatureParts {
@@ -179,6 +185,22 @@ function occurredAt(created: unknown, fallbackIso: string): string {
   return new Date(seconds * 1000).toISOString();
 }
 
+function eventCreatedSeconds(created: unknown): number {
+  const seconds = readNumber(created);
+  return seconds ?? 0;
+}
+
+function subscriptionStatusOf(
+  rawType: string,
+  object: Record<string, unknown>,
+): BillingSubscriptionStatus | null {
+  if (rawType === "customer.subscription.deleted") {
+    return "canceled";
+  }
+  const status = readString(object.status);
+  return isBillingSubscriptionStatus(status) ? status : null;
+}
+
 export function normalizeStripeEvent(
   rawBody: string,
   receivedAt = "1970-01-01T00:00:00.000Z",
@@ -246,6 +268,12 @@ export function normalizeStripeEvent(
     engagement_ref: readString(metadata.engagement_ref) ?? operationRef,
     review_kind: reviewKindFromMetadata(metadata),
     raw_type: rawType,
+    event_created: eventCreatedSeconds(parsed.created),
+    subscription_status: subscriptionStatusOf(rawType, object),
+    payment_method_id: rawType.startsWith("payment_method.")
+      ? readString(object.id)
+      : readString(object.payment_method) ??
+        readString(object.default_payment_method),
   };
 }
 
@@ -335,6 +363,39 @@ export function buildStripeCheckoutIntent(
     cancel_url: input.cancel_url,
     metadata,
     payment_link_payload: paymentLinkPayload,
+    idempotency_key: stripeIdempotencyKey(
+      input.operation_ref,
+      "payment_link.create",
+    ),
+  };
+}
+
+export function buildStripeCheckoutWriteRequest(
+  input: CheckoutIntentInput,
+  catalog: BillingCatalogConfig,
+): StripeWriteRequest {
+  const intent = buildStripeCheckoutIntent(input, catalog);
+  return {
+    method: "POST",
+    path: "/v1/checkout/sessions",
+    idempotency_key: stripeIdempotencyKey(
+      input.operation_ref,
+      "checkout_session.create",
+    ),
+    body: intent.payment_link_payload,
+  };
+}
+
+export function buildStripePaymentLinkWriteRequest(
+  input: CheckoutIntentInput,
+  catalog: BillingCatalogConfig,
+): StripeWriteRequest {
+  const intent = buildStripeCheckoutIntent(input, catalog);
+  return {
+    method: "POST",
+    path: "/v1/payment_links",
+    idempotency_key: intent.idempotency_key,
+    body: intent.payment_link_payload,
   };
 }
 

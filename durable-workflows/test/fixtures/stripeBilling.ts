@@ -15,12 +15,13 @@ function stripeEvent(input: {
   id: string;
   type: string;
   object: Record<string, unknown>;
+  created?: number;
 }): Record<string, unknown> {
   return {
     id: input.id,
     object: "event",
     api_version: "2026-12-15",
-    created: TEST_STRIPE_NOW,
+    created: input.created ?? TEST_STRIPE_NOW,
     livemode: false,
     type: input.type,
     data: { object: input.object },
@@ -140,6 +141,70 @@ export const STRIPE_CREDIT_REVIEW = stripeEvent({
       operation_ref: "op_credit_001",
       review_kind: "credit",
     },
+  },
+});
+
+export const STRIPE_PAYMENT_METHOD_ATTACHED = stripeEvent({
+  id: "evt_test_payment_method_attached",
+  type: "payment_method.attached",
+  object: {
+    id: "pm_test_founding_card",
+    object: "payment_method",
+    customer: "cus_test_founding",
+    type: "card",
+    metadata: foundingMetadata,
+  },
+});
+
+export const STRIPE_PAYMENT_METHOD_DETACHED = stripeEvent({
+  id: "evt_test_payment_method_detached",
+  type: "payment_method.detached",
+  created: TEST_STRIPE_NOW + 30,
+  object: {
+    id: "pm_test_founding_card",
+    object: "payment_method",
+    customer: "cus_test_founding",
+    type: "card",
+    metadata: foundingMetadata,
+  },
+});
+
+export const STRIPE_SUBSCRIPTION_UPDATED_NEWER = stripeEvent({
+  id: "evt_test_subscription_updated_newer",
+  type: "customer.subscription.updated",
+  created: TEST_STRIPE_NOW + 20,
+  object: {
+    id: "sub_test_founding",
+    object: "subscription",
+    customer: "cus_test_founding",
+    status: "past_due",
+    metadata: foundingMetadata,
+  },
+});
+
+export const STRIPE_SUBSCRIPTION_CANCELED_NEWER = stripeEvent({
+  id: "evt_test_subscription_canceled_newer",
+  type: "customer.subscription.deleted",
+  created: TEST_STRIPE_NOW + 40,
+  object: {
+    id: "sub_test_founding",
+    object: "subscription",
+    customer: "cus_test_founding",
+    status: "canceled",
+    metadata: foundingMetadata,
+  },
+});
+
+export const STRIPE_SUBSCRIPTION_UPDATED_OLDER_ACTIVE = stripeEvent({
+  id: "evt_test_subscription_updated_older_active",
+  type: "customer.subscription.updated",
+  created: TEST_STRIPE_NOW + 10,
+  object: {
+    id: "sub_test_founding",
+    object: "subscription",
+    customer: "cus_test_founding",
+    status: "active",
+    metadata: foundingMetadata,
   },
 });
 

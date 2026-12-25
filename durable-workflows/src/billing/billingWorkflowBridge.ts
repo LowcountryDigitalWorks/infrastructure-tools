@@ -15,6 +15,9 @@ import {
 } from "../core/operatorRuntime.js";
 import type { WorkflowRunRecord, WorkflowStore } from "../core/types.js";
 import {
+  compareAndSetBillingAccountState,
+} from "./billingState.js";
+import {
   billingDedupeKey,
   type BillingEvent,
   type BillingReviewKind,
@@ -57,6 +60,12 @@ export type BillingBridgeResult =
     }
   | {
       action: "recorded";
+      dedupe_key: string;
+      run: WorkflowRunRecord | null;
+    }
+  | {
+      action: "ignored";
+      reason: "out_of_order" | "terminal_locked" | "duplicate_event";
       dedupe_key: string;
       run: WorkflowRunRecord | null;
     }
@@ -265,6 +274,34 @@ export async function applyBillingEvent(
     return { action: "duplicate", dedupe_key: dedupeKey, run };
   }
 
+  const stateDecision = await compareAndSetBillingAccountState(
+    deps.store,
+    event,
+    deps.nowIso?.() ?? event.occurred_at,
+  );
+  if (stateDecision.action === "ignore") {
+    await recordProcessedBillingEvent(
+      deps.store,
+      event,
+      billingRunId("bill", event.operation_ref, event.event_id),
+      stateDecision.reason,
+    );
+    await writeAudit(deps, null, "billing_event_ignored", {
+      event_id: event.event_id,
+      event_type: event.event_type,
+      operation_ref: event.operation_ref,
+      reason: stateDecision.reason,
+      last_event_id: stateDecision.current.last_event_id,
+      subscription_status: stateDecision.current.subscription_status,
+    });
+    return {
+      action: "ignored",
+      reason: stateDecision.reason,
+      dedupe_key: dedupeKey,
+      run: null,
+    };
+  }
+
   if (event.review_kind === "custom_quote" || event.review_kind === "credit") {
     const review = await runBillingReviewWorkflow(deps, runtime, {
       run_id: billingRunId("bill", event.operation_ref, event.event_id),
@@ -338,13 +375,17 @@ export async function applyBillingEvent(
       };
     }
     case "subscription.updated":
-    case "subscription.canceled": {
+    case "subscription.canceled":
+    case "payment_method.attached":
+    case "payment_method.detached": {
       const workflowId = billingRunId("bill", event.operation_ref, event.event_id);
       await recordProcessedBillingEvent(deps.store, event, workflowId, "recorded");
       await writeAudit(deps, null, "billing_subscription_recorded", {
         event_id: event.event_id,
         event_type: event.event_type,
         operation_ref: event.operation_ref,
+        subscription_status: event.subscription_status,
+        payment_method_id: event.payment_method_id,
       });
       return { action: "recorded", dedupe_key: dedupeKey, run: null };
     }

@@ -8,10 +8,18 @@ import {
   billingDedupeKey,
   catalogFromEnv,
   FOUNDING_CUSTOMER_50_AMOUNT_CENTS,
+  stripeIdempotencyKey,
 } from "../src/billing/billingProvider.js";
+import { loadBillingAccountState } from "../src/billing/billingState.js";
+import {
+  buildBillingPortalConfigurationRequest,
+  buildBillingPortalSessionRequest,
+} from "../src/billing/stripePortal.js";
 import { reconcileMercuryDeposits } from "../src/billing/mercuryReconciler.js";
 import {
   buildStripeCheckoutIntent,
+  buildStripeCheckoutWriteRequest,
+  buildStripePaymentLinkWriteRequest,
   normalizeStripeEvent,
   signStripeWebhookBody,
   StripeBillingProvider,
@@ -37,9 +45,14 @@ import {
   STRIPE_FRIENDS_AND_FAMILY_PAID,
   STRIPE_INVOICE_PAID_FOUNDING,
   STRIPE_INVOICE_PAYMENT_FAILED,
+  STRIPE_PAYMENT_METHOD_ATTACHED,
+  STRIPE_PAYMENT_METHOD_DETACHED,
   STRIPE_SUBSCRIPTION_CANCELED,
+  STRIPE_SUBSCRIPTION_CANCELED_NEWER,
   STRIPE_SUBSCRIPTION_CREATED_FOUNDING,
   STRIPE_SUBSCRIPTION_UPDATED,
+  STRIPE_SUBSCRIPTION_UPDATED_NEWER,
+  STRIPE_SUBSCRIPTION_UPDATED_OLDER_ACTIVE,
   TEST_BILLING_CATALOG,
   TEST_STRIPE_NOW,
   TEST_STRIPE_WEBHOOK_SECRET,
@@ -217,6 +230,93 @@ describe("stripe billing adapter", () => {
     expect(care.price_id).toBe("price_env_website_care");
     expect(care.amount_cents).toBeNull();
   });
+
+  it("builds stable Stripe idempotency keys from operation_ref and action", () => {
+    const first = stripeIdempotencyKey("op_founding_001", "checkout_session.create");
+    const second = stripeIdempotencyKey("op_founding_001", "checkout_session.create");
+    expect(first).toBe("ldw:op_founding_001:checkout_session.create");
+    expect(second).toBe(first);
+    expect(stripeIdempotencyKey("op_founding_001", "payment_link.create")).not.toBe(
+      first,
+    );
+
+    const checkout = buildStripeCheckoutWriteRequest(
+      {
+        package_id: "founding-customer-50",
+        operation_ref: "op_founding_001",
+        success_url: "https://example.invalid/success",
+        cancel_url: "https://example.invalid/cancel",
+      },
+      TEST_BILLING_CATALOG,
+    );
+    const paymentLink = buildStripePaymentLinkWriteRequest(
+      {
+        package_id: "founding-customer-50",
+        operation_ref: "op_founding_001",
+        success_url: "https://example.invalid/success",
+        cancel_url: "https://example.invalid/cancel",
+      },
+      TEST_BILLING_CATALOG,
+    );
+    expect(checkout.idempotency_key).toBe(first);
+    expect(paymentLink.idempotency_key).toBe(
+      "ldw:op_founding_001:payment_link.create",
+    );
+    expect(checkout.method).toBe("POST");
+    expect(paymentLink.path).toBe("/v1/payment_links");
+  });
+});
+
+describe("stripe customer portal adapter", () => {
+  it("builds portal configuration and session write requests with invoice history, payment method update, and cancel", () => {
+    const configuration = buildBillingPortalConfigurationRequest({
+      operation_ref: "op_founding_001",
+    });
+    expect(configuration.path).toBe("/v1/billing_portal/configurations");
+    expect(configuration.idempotency_key).toBe(
+      "ldw:op_founding_001:billing_portal.configuration.create",
+    );
+    expect(configuration.body.features).toEqual({
+      invoice_history: { enabled: true },
+      payment_method_update: { enabled: true },
+      subscription_cancel: { enabled: true, mode: "at_period_end" },
+    });
+
+    const session = buildBillingPortalSessionRequest({
+      operation_ref: "op_founding_001",
+      customer_id: "cus_test_founding",
+      return_url: "https://example.invalid/account",
+      configuration_id: "bpc_test_default",
+    });
+    expect(session.path).toBe("/v1/billing_portal/sessions");
+    expect(session.idempotency_key).toBe(
+      "ldw:op_founding_001:billing_portal.session.create",
+    );
+    expect(session.body).toEqual({
+      customer: "cus_test_founding",
+      return_url: "https://example.invalid/account",
+      configuration: "bpc_test_default",
+    });
+  });
+
+  it("normalizes Customer Portal subscription and payment method webhooks", () => {
+    expect(
+      normalizeStripeEvent(JSON.stringify(STRIPE_SUBSCRIPTION_UPDATED))?.event_type,
+    ).toBe("subscription.updated");
+    expect(
+      normalizeStripeEvent(JSON.stringify(STRIPE_SUBSCRIPTION_CANCELED))?.event_type,
+    ).toBe("subscription.canceled");
+    const attached = normalizeStripeEvent(
+      JSON.stringify(STRIPE_PAYMENT_METHOD_ATTACHED),
+    );
+    const detached = normalizeStripeEvent(
+      JSON.stringify(STRIPE_PAYMENT_METHOD_DETACHED),
+    );
+    expect(attached?.event_type).toBe("payment_method.attached");
+    expect(attached?.payment_method_id).toBe("pm_test_founding_card");
+    expect(detached?.event_type).toBe("payment_method.detached");
+    expect(detached?.operation_ref).toBe("op_founding_001");
+  });
 });
 
 describe("billing workflow bridge", () => {
@@ -244,6 +344,100 @@ describe("billing workflow bridge", () => {
 
     const replay = await applyBillingEvent(deps, waitingBillingRuntime(), event);
     expect(replay.action).toBe("duplicate");
+  });
+
+  it("treats duplicate Stripe webhooks as no-ops after the first apply", async () => {
+    const store = new InMemoryWorkflowStore();
+    const event = normalizeStripeEvent(JSON.stringify(STRIPE_SUBSCRIPTION_UPDATED));
+    expect(event).not.toBeNull();
+    if (!event) {
+      return;
+    }
+    const deps = { store, approvalSecret: TEST_APPROVAL_SECRET };
+    const first = await applyBillingEvent(deps, waitingBillingRuntime(), event);
+    expect(first.action).toBe("recorded");
+    const second = await applyBillingEvent(deps, waitingBillingRuntime(), event);
+    expect(second.action).toBe("duplicate");
+    const state = await loadBillingAccountState(store, event.operation_ref);
+    expect(state?.last_event_id).toBe(event.event_id);
+    expect(state?.subscription_status).toBe("active");
+  });
+
+  it("ignores out-of-order and terminal-downgrade subscription webhooks", async () => {
+    const store = new InMemoryWorkflowStore();
+    const deps = { store, approvalSecret: TEST_APPROVAL_SECRET };
+    const newer = normalizeStripeEvent(
+      JSON.stringify(STRIPE_SUBSCRIPTION_UPDATED_NEWER),
+    );
+    const canceled = normalizeStripeEvent(
+      JSON.stringify(STRIPE_SUBSCRIPTION_CANCELED_NEWER),
+    );
+    const olderActive = normalizeStripeEvent(
+      JSON.stringify(STRIPE_SUBSCRIPTION_UPDATED_OLDER_ACTIVE),
+    );
+    expect(newer && canceled && olderActive).toBeTruthy();
+    if (!newer || !canceled || !olderActive) {
+      return;
+    }
+
+    const updated = await applyBillingEvent(deps, waitingBillingRuntime(), newer);
+    expect(updated.action).toBe("recorded");
+    const stale = await applyBillingEvent(
+      deps,
+      waitingBillingRuntime(),
+      olderActive,
+    );
+    expect(stale.action).toBe("ignored");
+    if (stale.action === "ignored") {
+      expect(stale.reason).toBe("out_of_order");
+    }
+    let state = await loadBillingAccountState(store, newer.operation_ref);
+    expect(state?.subscription_status).toBe("past_due");
+    expect(state?.last_event_id).toBe(newer.event_id);
+
+    const terminal = await applyBillingEvent(
+      deps,
+      waitingBillingRuntime(),
+      canceled,
+    );
+    expect(terminal.action).toBe("recorded");
+    const revive = await applyBillingEvent(deps, waitingBillingRuntime(), {
+      ...olderActive,
+      event_id: "evt_test_subscription_revive_after_cancel",
+      event_created: canceled.event_created + 5,
+      occurred_at: "2026-12-25T00:01:00.000Z",
+    });
+    expect(revive.action).toBe("ignored");
+    if (revive.action === "ignored") {
+      expect(revive.reason).toBe("terminal_locked");
+    }
+    state = await loadBillingAccountState(store, newer.operation_ref);
+    expect(state?.subscription_status).toBe("canceled");
+    expect(state?.terminal).toBe(true);
+  });
+
+  it("records payment method attach and detach without downgrading a later detach", async () => {
+    const store = new InMemoryWorkflowStore();
+    const deps = { store, approvalSecret: TEST_APPROVAL_SECRET };
+    const attached = normalizeStripeEvent(
+      JSON.stringify(STRIPE_PAYMENT_METHOD_ATTACHED),
+    );
+    const detached = normalizeStripeEvent(
+      JSON.stringify(STRIPE_PAYMENT_METHOD_DETACHED),
+    );
+    expect(attached && detached).toBeTruthy();
+    if (!attached || !detached) {
+      return;
+    }
+    await applyBillingEvent(deps, waitingBillingRuntime(), attached);
+    await applyBillingEvent(deps, waitingBillingRuntime(), detached);
+    const replayAttach = await applyBillingEvent(deps, waitingBillingRuntime(), {
+      ...attached,
+      event_id: "evt_test_payment_method_attached_late",
+    });
+    expect(replayAttach.action).toBe("ignored");
+    const state = await loadBillingAccountState(store, attached.operation_ref);
+    expect(state?.payment_method_id).toBeNull();
   });
 
   it("starts onboarding from subscription.created", async () => {

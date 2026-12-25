@@ -17,7 +17,7 @@ Do not deploy from an agent. Do not commit secret values.
 
 | System | Role |
 | --- | --- |
-| Stripe | Checkout, subscriptions, invoices, webhook events |
+| Stripe | Payment Links, subscriptions, Customer Portal, Hosted Invoice Page, webhook events |
 | Mercury | ACH/wire deposits already received; reconciliation only |
 | Durable Workflows | Normalize events, start onboarding, pause dunning/quotes/credits on `eddie-approval` |
 
@@ -67,6 +67,8 @@ Google sign-in on the Stripe or Mercury dashboard is an operator login choice. T
    - `customer.subscription.created`
    - `customer.subscription.updated`
    - `customer.subscription.deleted`
+   - `payment_method.attached`
+   - `payment_method.detached`
 4. Copy the endpoint signing secret into `STRIPE_WEBHOOK_SECRET`.
 5. Put `operation_ref` (and `package_id` when known) on Checkout Session / Subscription / Invoice metadata.
 
@@ -78,10 +80,14 @@ The Worker verifies `Stripe-Signature` (`t=...,v1=...`) with HMAC-SHA256, a time
 | --- | --- |
 | `invoice.paid` | Start or advance client onboarding keyed by `operation_ref`. Onboarding still pauses on `eddie-approval` before customer communication. |
 | `subscription.created` | Same onboarding trigger. |
-| `subscription.updated` | Record only. |
-| `subscription.canceled` | Record only. |
+| `subscription.updated` | Record and compare-and-set billing state. Older events cannot downgrade a newer state. |
+| `subscription.canceled` | Record terminal canceled state. Later non-final events cannot revive it. |
+| `payment_method.attached` | Record the attached payment method. |
+| `payment_method.detached` | Clear the payment method when the IDs match. |
 | `invoice.payment_failed` | Create a dunning notice **draft** paused on `eddie-approval`. Never auto-sends. |
 | metadata `review_kind=custom_quote` or `credit` | Pause on `eddie-approval`. |
+
+Outbound Stripe writes use a deterministic idempotency key `ldw:{operation_ref}:{action}` for Checkout Sessions, Payment Links, Customer Portal configurations, and Customer Portal sessions.
 
 Onboarding still requires the existing commercial `WON`/`ACTIVE` gate from Milestone 3.
 
@@ -129,3 +135,23 @@ const intent = buildStripeCheckoutIntent(
 ```
 
 Creating the live Checkout Session is a later operator step that needs `STRIPE_SECRET_KEY`. This draft only builds the payload.
+
+## Customer Portal payloads (offline)
+
+```ts
+import {
+  buildBillingPortalConfigurationRequest,
+  buildBillingPortalSessionRequest,
+} from "./src/billing/stripePortal.js";
+
+const configuration = buildBillingPortalConfigurationRequest({
+  operation_ref: "op_founding_001",
+});
+const session = buildBillingPortalSessionRequest({
+  operation_ref: "op_founding_001",
+  customer_id: "cus_test_founding",
+  return_url: "https://example.invalid/account",
+});
+```
+
+The configuration enables invoice history, payment method update, and subscription cancel. These helpers never call Stripe.

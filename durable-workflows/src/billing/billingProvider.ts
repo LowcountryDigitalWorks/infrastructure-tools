@@ -11,8 +11,36 @@ export const BILLING_EVENT_TYPES = [
   "subscription.updated",
   "subscription.canceled",
   "invoice.payment_failed",
+  "payment_method.attached",
+  "payment_method.detached",
 ] as const;
 export type BillingEventType = (typeof BILLING_EVENT_TYPES)[number];
+
+export const BILLING_SUBSCRIPTION_STATUSES = [
+  "incomplete",
+  "incomplete_expired",
+  "trialing",
+  "active",
+  "past_due",
+  "canceled",
+  "unpaid",
+  "paused",
+] as const;
+export type BillingSubscriptionStatus =
+  (typeof BILLING_SUBSCRIPTION_STATUSES)[number];
+
+export const TERMINAL_SUBSCRIPTION_STATUSES = [
+  "canceled",
+  "incomplete_expired",
+] as const;
+
+export const STRIPE_WRITE_ACTIONS = [
+  "checkout_session.create",
+  "payment_link.create",
+  "billing_portal.configuration.create",
+  "billing_portal.session.create",
+] as const;
+export type StripeWriteAction = (typeof STRIPE_WRITE_ACTIONS)[number];
 
 export const BILLING_PROVIDERS = ["stripe", "mercury"] as const;
 export type BillingProviderId = (typeof BILLING_PROVIDERS)[number];
@@ -85,6 +113,9 @@ export interface BillingEvent {
   engagement_ref: string | null;
   review_kind: BillingReviewKind | null;
   raw_type: string;
+  event_created: number;
+  subscription_status: BillingSubscriptionStatus | null;
+  payment_method_id: string | null;
 }
 
 export interface CheckoutIntentInput {
@@ -111,6 +142,25 @@ export interface CheckoutIntent {
   cancel_url: string;
   metadata: Record<string, string>;
   payment_link_payload: Record<string, unknown>;
+  idempotency_key: string;
+}
+
+export interface StripeWriteRequest {
+  method: "POST";
+  path: string;
+  idempotency_key: string;
+  body: Record<string, unknown>;
+}
+
+export interface BillingAccountState {
+  operation_ref: string;
+  subscription_id: string | null;
+  subscription_status: BillingSubscriptionStatus | null;
+  payment_method_id: string | null;
+  last_event_id: string;
+  last_event_created: number;
+  last_occurred_at: string;
+  terminal: boolean;
 }
 
 export interface MercuryTransactionRecord {
@@ -211,6 +261,32 @@ export function billingDedupeKey(
   operationRef: string,
 ): string {
   return `${provider}:${eventId}:${operationRef}`;
+}
+
+export function stripeIdempotencyKey(
+  operationRef: string,
+  action: StripeWriteAction,
+): string {
+  return `ldw:${operationRef}:${action}`;
+}
+
+export function billingStateIdempotencyKey(operationRef: string): string {
+  return `billing-state:${operationRef}`;
+}
+
+export function isBillingSubscriptionStatus(
+  value: unknown,
+): value is BillingSubscriptionStatus {
+  return (
+    typeof value === "string" &&
+    (BILLING_SUBSCRIPTION_STATUSES as readonly string[]).includes(value)
+  );
+}
+
+export function isTerminalSubscriptionStatus(
+  status: BillingSubscriptionStatus | null,
+): boolean {
+  return status === "canceled" || status === "incomplete_expired";
 }
 
 export function catalogFromEnv(
