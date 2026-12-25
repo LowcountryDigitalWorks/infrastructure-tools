@@ -663,7 +663,8 @@ class TestWebInboxRoadmapV3(unittest.TestCase):
         self.assertIn("id='msg-m-child-1'", html_out)
         self.assertIn("href='#msg-m-parent'", html_out)
         self.assertIn("vesper: Parent &lt;b&gt;hello&lt;/b&gt; world message text", html_out)
-        self.assertIn("Reply to m-missing&lt;script&gt;", html_out)
+        self.assertIn("Parent not shown in this view", html_out)
+        self.assertNotIn("href='#msg-m-missing", html_out)
         self.assertNotIn("<script>", html_out)
 
     def test_density_compact_toggle_preserves_role_room_and_query(self) -> None:
@@ -809,7 +810,7 @@ class TestWebInboxSearchPaginationSummary(unittest.TestCase):
             limit=10,
         )
         self.assertIn("search-chip", one_hit)
-        self.assertIn("Showing 1 match for &ldquo;delta&rdquo;", one_hit)
+        self.assertIn("Showing 1 match for text &ldquo;delta&rdquo;", one_hit)
         self.assertIn(
             "href='/?role=gm-dot&amp;room_id=ops-1&amp;density=compact&amp;sort=newest&amp;limit=10'>Clear</a>",
             one_hit,
@@ -824,7 +825,7 @@ class TestWebInboxSearchPaginationSummary(unittest.TestCase):
             density="comfortable",
             sort="oldest",
         )
-        self.assertIn("Showing 2 matches for &ldquo;alpha&rdquo;", two_hits)
+        self.assertIn("Showing 2 matches for text &ldquo;alpha&rdquo;", two_hits)
 
         xss_hit = web_inbox_v0.render_inbox_html(
             role="gm-dot",
@@ -835,7 +836,7 @@ class TestWebInboxSearchPaginationSummary(unittest.TestCase):
         )
         self.assertNotIn("<script>", xss_hit)
         self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", xss_hit)
-        self.assertIn("Showing 0 matches for", xss_hit)
+        self.assertIn("Showing 0 matches for text", xss_hit)
 
     def test_pagination_bounds_and_prev_next_preserve_query_params(self) -> None:
         import web_inbox_v0
@@ -1151,7 +1152,7 @@ class TestWebInboxSearchPaginationSummary(unittest.TestCase):
             room_rows=[{"message_id": "m-1", "sender": "muse", "preview": "hello", "created_at": 1766400000}],
             search_query="nonexistent-term",
         )
-        self.assertIn("No messages matched that filter", filt_empty)
+        self.assertIn("No messages matched", filt_empty)
         self.assertIn("clear <code>?q=</code>", filt_empty)
 
         # Status table-wrap is keyboard-scrollable region
