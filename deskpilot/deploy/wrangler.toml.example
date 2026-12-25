@@ -1,0 +1,7 @@
+# Copy to wrangler.toml locally. No account IDs, tokens, or secrets belong in Git.
+name = "deskpilot-pilot-proxy-example"
+main = "cloudflare-worker.example.js"
+compatibility_date = "2026-12-01"
+
+[vars]
+DESKPILOT_ORIGIN_URL = "https://deskpilot-pilot-example.fly.dev"

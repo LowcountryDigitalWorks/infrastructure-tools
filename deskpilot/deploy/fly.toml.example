@@ -1,0 +1,40 @@
+# Copy to fly.toml locally. Do not commit live app names, tokens, or secrets.
+# $0 / low-cost pilot shape: shared CPU, auto-stop, secrets via `fly secrets set`.
+
+app = "deskpilot-pilot-example"
+primary_region = "iad"
+
+[build]
+  dockerfile = "deskpilot/Dockerfile"
+
+[env]
+  DESKPILOT_PILOT_HOST = "0.0.0.0"
+  DESKPILOT_PILOT_PORT = "8080"
+  DESKPILOT_IDENTITY_CONFIG = "/app/config/identity.example.json"
+  DESKPILOT_TENANTS_CONFIG = "/app/config/tenants.example.json"
+  DESKPILOT_START_HUB = "0"
+  DESKPILOT_HUB_ISSUER = "https://deskpilot.example.test"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = "stop"
+  auto_start_machines = true
+  min_machines_running = 0
+
+  [[http_service.checks]]
+    interval = "15s"
+    timeout = "2s"
+    grace_period = "10s"
+    method = "GET"
+    path = "/healthz"
+
+# Set secrets out of band; names only:
+#   DESKPILOT_GOOGLE_CLIENT_ID
+#   DESKPILOT_GOOGLE_CLIENT_SECRET
+#   DESKPILOT_GITHUB_CLIENT_ID
+#   DESKPILOT_GITHUB_CLIENT_SECRET
+#   DESKPILOT_OIDC_CLIENT_ID
+#   DESKPILOT_OIDC_CLIENT_SECRET
+#   DESKPILOT_BILLING_WEBHOOK_SECRET
+#   DESKPILOT_BILLING_PRICE_ID

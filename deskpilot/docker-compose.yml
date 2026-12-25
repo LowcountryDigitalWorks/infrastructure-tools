@@ -1,0 +1,41 @@
+# Local / self-hosted smoke compose. Placeholder env names only; no live secrets.
+services:
+  deskpilot-pilot:
+    build:
+      context: ..
+      dockerfile: deskpilot/Dockerfile
+    image: deskpilot-pilot:local
+    ports:
+      - "8080:8080"
+    environment:
+      DESKPILOT_PILOT_HOST: "0.0.0.0"
+      DESKPILOT_PILOT_PORT: "8080"
+      DESKPILOT_IDENTITY_CONFIG: /app/config/identity.example.json
+      DESKPILOT_TENANTS_CONFIG: /app/config/tenants.example.json
+      DESKPILOT_GOOGLE_CLIENT_ID: ${DESKPILOT_GOOGLE_CLIENT_ID:-replace-with-google-oauth-client-id}
+      DESKPILOT_GOOGLE_CLIENT_SECRET: ${DESKPILOT_GOOGLE_CLIENT_SECRET:-replace-with-google-oauth-client-secret}
+      DESKPILOT_GITHUB_CLIENT_ID: ${DESKPILOT_GITHUB_CLIENT_ID:-replace-with-github-oauth-client-id}
+      DESKPILOT_GITHUB_CLIENT_SECRET: ${DESKPILOT_GITHUB_CLIENT_SECRET:-replace-with-github-oauth-client-secret}
+      DESKPILOT_OIDC_CLIENT_ID: ${DESKPILOT_OIDC_CLIENT_ID:-replace-with-oidc-client-id}
+      DESKPILOT_OIDC_CLIENT_SECRET: ${DESKPILOT_OIDC_CLIENT_SECRET:-replace-with-oidc-client-secret}
+      DESKPILOT_START_HUB: ${DESKPILOT_START_HUB:-0}
+      DESKPILOT_HUB_ISSUER: ${DESKPILOT_HUB_ISSUER:-https://deskpilot.example.test}
+      DESKPILOT_HUB_CONFIG_DIR: /data/hub
+      DESKPILOT_BILLING_WEBHOOK_SECRET: ${DESKPILOT_BILLING_WEBHOOK_SECRET:-}
+      DESKPILOT_BILLING_PRICE_ID: ${DESKPILOT_BILLING_PRICE_ID:-}
+    volumes:
+      - deskpilot-hub-config:/data/hub
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=2)"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  deskpilot-hub-config:
