@@ -20,6 +20,7 @@ durable-workflows/
   src/cli/operator.ts       Local operator CLI
   src/client-ops/           Onboarding packet and monthly proof-of-value generators
   src/proposal-ops/         Intake-to-proposal and SOW generator
+  src/health-telemetry/     $0 client health and proof-of-value telemetry pipeline
   scripts/verify-offline.mjs  Offline wrangler dry-run + migration checks
   scripts/sandbox-proof.ts  $0 Formaloo LAB sandbox proof harness
   wrangler.sandbox.toml     Sandbox/preview Worker template (placeholders only)
@@ -50,6 +51,7 @@ See [docs/DEPLOY_CLOUDFLARE.md](docs/DEPLOY_CLOUDFLARE.md), [docs/DEPLOY_LOCAL_A
 Client onboarding packets and monthly proof-of-value reports: [docs/CLIENT_OPS_GENERATORS.md](docs/CLIENT_OPS_GENERATORS.md).
 
 Intake-to-proposal and SOW packets: [docs/PROPOSAL_OPS_GENERATOR.md](docs/PROPOSAL_OPS_GENERATOR.md).
+Client health telemetry, WQT artifact import, and proof-of-value bridging: [docs/HEALTH_TELEMETRY_PIPELINE.md](docs/HEALTH_TELEMETRY_PIPELINE.md).
 
 ## Cloudflare Free-tier setup (operators)
 
@@ -204,6 +206,7 @@ These stay offline in this draft: no customer email, no portal invite, no live F
 | 5 Recurring website care check-in | `report:{client_ref}:{period_id}` | `eddie-approval` before client delivery; records `next_cycle_cursor` |
 
 Local operator CLI (`npm run cli -- ...`): `status`, `inspect <runId>`, `dead-letters`, `replay-dlq <id> --dry-run|--apply`, `export-audit <path>`, `approve-local <runId>` (local/offline only), `generate-onboarding`, `generate-pov-report`, `generate-proposal`. Client-ops and proposal-ops generators pause on `eddie-approval` and never send email. See [docs/CLIENT_OPS_GENERATORS.md](docs/CLIENT_OPS_GENERATORS.md) and [docs/PROPOSAL_OPS_GENERATOR.md](docs/PROPOSAL_OPS_GENERATOR.md).
+Local operator CLI (`npm run cli -- ...`): `status`, `inspect <runId>`, `dead-letters`, `replay-dlq <id> --dry-run|--apply`, `export-audit <path>`, `approve-local <runId>` (local/offline only), `generate-onboarding`, `generate-pov-report`, `collect-health`, `build-pov-from-telemetry`. Client-ops generators and health telemetry handoffs pause on `eddie-approval` and never send email. See [docs/CLIENT_OPS_GENERATORS.md](docs/CLIENT_OPS_GENERATORS.md) and [docs/HEALTH_TELEMETRY_PIPELINE.md](docs/HEALTH_TELEMETRY_PIPELINE.md).
 
 ## Formaloo write gatekeeper
 
