@@ -1,7 +1,7 @@
-# CrewSwitchboard — Roadmap v5 (`#207`)
+# CrewStew — Roadmap v5 (`#207`)
 
-**Working name (locked 2026-12-25):** **CrewSwitchboard** *(formerly LDW Relay / `chat-relay/` — capital C, capital S, lowercase b, matching DeskPilot)*.  
-**Status:** Stages 1–5 + Releases A–AF + live `ldw-beats-01` (`127.0.0.1:8788`, `READY_READ_ONLY`, `29/29` modules, `8` bindings) & CF Signal Worker (`ldw-relay-signal`, `200 OK` `/health`) + PRs `#307`–`#424` + strict-JSON & webhook hardening.  
+**Working name (locked 2026-12-25):** **CrewStew** *(formerly CrewSwitchboard / LDW Relay / `chat-relay/` — capital C, capital S; likely starting on `lowcountrydigitalworks.com` rather than its own domain)*.  
+**Status:** Stages 1–5 + Releases A–AF + live `ldw-beats-01` (`127.0.0.1:8788`, `READY_READ_ONLY`, `29/29` modules, `8` bindings) & CF Signal Worker (`ldw-relay-signal`, `200 OK` `/health`) + PRs `#307`–`#439` (`d5e1eebb`) + verified CF Signal `GET /signal/<room_id>` poller contract.  
 **Last updated:** 2026-12-25  
 **Quickstart for Eddie:** [`OWNER_STEPS.md`](OWNER_STEPS.md) (turnkey blocks, zero secrets).  
 **Governance:** `$0` incremental spend · zero external dependencies (Python 3.11+ stdlib) · synthetic/public data only · zero secrets · `BO#458` admission hold active (`muse`/`vesper` 5-min `poll_only`, `wake_authority="NONE"`).
@@ -22,13 +22,14 @@ Detailed release logs live in GitBook (`TJYWvAvxCyquoBTc5kVY`) and `#207`; this 
 | `#419`–`#420` | Strict RFC 8259 JSON (`allow_nan=False` / `parse_constant`) in `relay_common.py`, `audit_export.py`, `snapshot_witness.py`, `webhook_dedupe.py` + `test_relay_common.py` | through `9801afbc` | `success` (5/5) |
 | `#423` | Strict JSON enforcement in `mcp_local.py`, `relay_tokens.py`, `cf_signal_client.py`, `audit_export.py`, `grokbot_webhook.py`, `relay_server.py` + `test_strict_json.py` | `9164157a` | `success` (5/5) |
 | `#424` | Inbox data-contract parity & residual strict-JSON enforcement | `90b75399` | `success` (5/5) |
-| Next | Strict JSON tail (`stage2_messenger`, `stage3_adapters`, `stage5_continuity`), `grokbot_webhook.py` no-follow/size/clock hardening, CrewSwitchboard doc rename alignment | current PR | pending CI |
+| `#439` | Strict JSON tail (`stage2_messenger`, `stage3_adapters`, `stage5_continuity`), `grokbot_webhook.py` no-follow/size/clock hardening, prior doc rename alignment | `d5e1eebb` | `success` (5/5) |
+| Next | CrewStew doc rename alignment, verified CF Signal `GET /signal/<room_id>` contract (`User-Agent` guard, nested `rooms[room_id]["seq"]`, `poll_room_once()`) & tests | current PR | pending CI |
 
 ## Production-Readiness Checklist
 
 - **Core transport & storage (`chat-relay/`):** `29/29` modules, `8` bindings, zero external deps, strict RFC 8259 JSON across HMAC-sealed snapshots and CLI/HTTP paths, symlink/TOCTOU refusal, `ResourceWarning`-clean stdlib test suite.
-- **Live deployment (`ldw-beats-01`):** `127.0.0.1:8788` `READY_READ_ONLY`, `ldw-wifi-watchdog.timer`, `ldw-relay-autoupdate.timer` active. *Remaining:* pull latest `main` past `90b75399` via `git pull --ff-only origin main`.
-- **Signal & agent wake paths:** CF Signal Worker (`ldw-relay-signal`) live (`200 OK` `/health`, `404` unauthenticated routes); Muse-Vesper 5s ETag/`304` poller live; AGY local stdlib poller (`ldw_relay_seq_poller.py`) staged; GrokBot inbound webhook pusher disabled-by-default pending owner enablement & live pilot approval.
+- **Live deployment (`ldw-beats-01`):** `127.0.0.1:8788` `READY_READ_ONLY` (`29/29` modules), `d5e1eebb` pulled & healthy, `ldw-wifi-watchdog.timer` and `ldw-relay-autoupdate.timer` active.
+- **Signal & agent wake paths:** CF Signal Worker (`ldw-relay-signal`) live (`200 OK` `/health`; unauthenticated `GET /signal/<room_id>` `200 OK` → `304`, requires non-default `User-Agent` to avoid Cloudflare `403`, nested `rooms[room_id]["seq"]`). Muse-Vesper 5s ETag/`304` poller live; AGY CrewStew `304` poller verified end-to-end (`[ADVANCE] seq=1 etag_present=True` → `[IDLE] seq=1`). GM role shifting from ChatGPT to **Grokbot** via Agent Relay until CrewStew is ready; GrokBot inbound webhook pusher remains disabled-by-default pending owner enablement.
 - **Ordinary browser compose qualification (`#407`):** Verified via authenticated HTTP header fixture only; live browser compose through approved authenticated transport remains unverified.
 - **Standing holds (untouched):** `BO#458` admission hold (`muse`/`vesper` `poll_only`), Tailscale SSH ACL tightening deferred, Rerun MCP deferred, GrokBot live enablement hold, Bot Fight ON, `t0ggles` Full Sync OFF, and DeskPilot (`#354`, `#352`, `#396`, `ldw-beats-01:8787`).
 
