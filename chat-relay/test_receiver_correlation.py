@@ -27,6 +27,7 @@ from receiver_correlation import (
     ReceiverCorrelationStore,
 )
 from relay_common import RelayError
+from webhook_dedupe import hash_event_id
 
 
 class ReceiverCorrelationTests(unittest.TestCase):
@@ -185,6 +186,177 @@ class ReceiverCorrelationTests(unittest.TestCase):
             with self.assertRaises(RelayError) as ctx:
                 ReceiverCorrelationStore(nan_file)
             self.assertEqual(ctx.exception.code, "CORRELATION_NONFINITE_NUMBER")
+
+    def test_eviction_protects_unresolved_start_and_fails_closed_when_full(self) -> None:
+        now = [1_798_260_000.0]
+
+        def clock() -> float:
+            now[0] += 1.0
+            return now[0]
+
+        # 1) Unresolved older START must survive when a newer COMPLETED record exists.
+        store = ReceiverCorrelationStore(max_records=2, clock=clock)
+        store.record_receipt("evt-inflight")
+        store.advance_stage("evt-inflight", STAGE_ACK)
+        store.advance_stage("evt-inflight", STAGE_START)
+
+        store.record_receipt("evt-done")
+        store.advance_stage("evt-done", STAGE_ACK)
+        store.advance_stage("evt-done", STAGE_START)
+        store.advance_stage("evt-done", STAGE_TERMINAL, terminal_status="COMPLETED")
+
+        # Admitting a third event must evict evt-done (resolved), never evt-inflight.
+        store.record_receipt("evt-new")
+        self.assertIsNotNone(store.get_receipt("evt-inflight"))
+        self.assertEqual(store.get_receipt("evt-inflight").stage, STAGE_START)
+        self.assertIsNone(store.get_receipt("evt-done"))
+        self.assertIsNotNone(store.get_receipt("evt-new"))
+
+        # 2) Store is now full of unresolved records (evt-inflight at START, evt-new at RECEIVED).
+        #    Admitting another new event must fail closed without evicting either or mutating state.
+        with self.assertRaises(RelayError) as ctx:
+            store.record_receipt("evt-overflow")
+        self.assertEqual(ctx.exception.code, "CORRELATION_CAPACITY_EXHAUSTED")
+        self.assertEqual(store.summary()["record_count"], 2)
+        self.assertIsNotNone(store.get_receipt("evt-inflight"))
+        self.assertIsNotNone(store.get_receipt("evt-new"))
+        self.assertIsNone(store.get_receipt("evt-overflow"))
+
+        # Replaying an already-tracked unresolved event still works at capacity.
+        replay = store.record_receipt("evt-inflight")
+        self.assertTrue(replay.duplicate)
+        self.assertEqual(replay.duplicate_count, 1)
+
+        # 3) Disk-backed store fails closed on overflow without modifying persisted file.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "cap.json"
+            disk = ReceiverCorrelationStore(path, max_records=1, clock=clock)
+            disk.record_receipt("evt-disk-inflight")
+            disk.advance_stage("evt-disk-inflight", STAGE_ACK)
+            disk.advance_stage("evt-disk-inflight", STAGE_START)
+            before = path.read_text(encoding="utf-8")
+            with self.assertRaises(RelayError) as ctx:
+                disk.record_receipt("evt-disk-overflow")
+            self.assertEqual(ctx.exception.code, "CORRELATION_CAPACITY_EXHAUSTED")
+            self.assertEqual(path.read_text(encoding="utf-8"), before)
+            self.assertEqual(disk.get_receipt("evt-disk-inflight").stage, STAGE_START)
+
+            # Tampered persisted file exceeding max_records with only unresolved records fails closed on reload.
+            tampered_doc = json.loads(before)
+            d2 = hash_event_id("evt-disk-extra")
+            tampered_doc["records"][d2] = {
+                "stage": STAGE_RECEIVED,
+                "duplicate_count": 0,
+                "created_at": now[0] + 10.0,
+                "updated_at": now[0] + 10.0,
+                "terminal_status": None,
+                "stage_times": {STAGE_RECEIVED: now[0] + 10.0},
+            }
+            path.write_text(json.dumps(tampered_doc), encoding="utf-8")
+            if os.name == "posix":
+                os.chmod(path, 0o600)
+            with self.assertRaises(RelayError) as ctx:
+                ReceiverCorrelationStore(path, max_records=1, clock=clock)
+            self.assertEqual(ctx.exception.code, "CORRELATION_CAPACITY_EXHAUSTED")
+
+    def test_rejects_regressing_stage_timestamps_live_and_on_reload(self) -> None:
+        now = [1_798_260_100.0]
+        store = ReceiverCorrelationStore(clock=lambda: now[0])
+        store.record_receipt("evt-clock")
+        now[0] -= 5.0
+        with self.assertRaises(RelayError) as ctx:
+            store.advance_stage("evt-clock", STAGE_ACK)
+        self.assertEqual(ctx.exception.code, "CORRELATION_STAGE_TIMESTAMP_REGRESSION")
+        # State remains cleanly at RECEIVED.
+        self.assertEqual(store.get_receipt("evt-clock").stage, STAGE_RECEIVED)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "reversed.json"
+            digest = hash_event_id("evt-rev-disk")
+            payload = {
+                "schema": CORRELATION_SCHEMA,
+                "updated_at": 1_798_260_110.0,
+                "max_records": 10,
+                "records": {
+                    digest: {
+                        "stage": STAGE_START,
+                        "duplicate_count": 0,
+                        "created_at": 1_798_260_100.0,
+                        "updated_at": 1_798_260_110.0,
+                        "terminal_status": None,
+                        "stage_times": {
+                            STAGE_RECEIVED: 1_798_260_100.0,
+                            STAGE_ACK: 1_798_260_105.0,
+                            STAGE_START: 1_798_260_104.0,
+                        },
+                    }
+                },
+            }
+            path.write_text(json.dumps(payload), encoding="utf-8")
+            if os.name == "posix":
+                os.chmod(path, 0o600)
+            with self.assertRaises(RelayError) as ctx:
+                ReceiverCorrelationStore(path)
+            self.assertEqual(ctx.exception.code, "CORRELATION_STAGE_TIMESTAMP_REGRESSION")
+
+    def test_rejects_incomplete_or_extra_stage_history_on_reload(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            digest = hash_event_id("evt-incomplete")
+
+            # Missing prerequisite RECEIVED/ACK/START for REPLY.
+            inc_path = Path(tmp) / "incomplete.json"
+            inc_payload = {
+                "schema": CORRELATION_SCHEMA,
+                "updated_at": 1_798_260_210.0,
+                "max_records": 10,
+                "records": {
+                    digest: {
+                        "stage": STAGE_REPLY,
+                        "duplicate_count": 0,
+                        "created_at": 1_798_260_200.0,
+                        "updated_at": 1_798_260_210.0,
+                        "terminal_status": "COMPLETED",
+                        "stage_times": {
+                            STAGE_TERMINAL: 1_798_260_205.0,
+                            STAGE_REPLY: 1_798_260_210.0,
+                        },
+                    }
+                },
+            }
+            inc_path.write_text(json.dumps(inc_payload), encoding="utf-8")
+            if os.name == "posix":
+                os.chmod(inc_path, 0o600)
+            with self.assertRaises(RelayError) as ctx:
+                ReceiverCorrelationStore(inc_path)
+            self.assertEqual(ctx.exception.code, "CORRELATION_STAGE_HISTORY_INCOMPLETE")
+
+            # Unexpected future stage timestamp recorded ahead of current stage.
+            extra_path = Path(tmp) / "extra.json"
+            extra_payload = {
+                "schema": CORRELATION_SCHEMA,
+                "updated_at": 1_798_260_210.0,
+                "max_records": 10,
+                "records": {
+                    digest: {
+                        "stage": STAGE_ACK,
+                        "duplicate_count": 0,
+                        "created_at": 1_798_260_200.0,
+                        "updated_at": 1_798_260_210.0,
+                        "terminal_status": None,
+                        "stage_times": {
+                            STAGE_RECEIVED: 1_798_260_200.0,
+                            STAGE_ACK: 1_798_260_205.0,
+                            STAGE_START: 1_798_260_210.0,
+                        },
+                    }
+                },
+            }
+            extra_path.write_text(json.dumps(extra_payload), encoding="utf-8")
+            if os.name == "posix":
+                os.chmod(extra_path, 0o600)
+            with self.assertRaises(RelayError) as ctx:
+                ReceiverCorrelationStore(extra_path)
+            self.assertEqual(ctx.exception.code, "CORRELATION_STAGE_HISTORY_INVALID")
 
 
 if __name__ == "__main__":
