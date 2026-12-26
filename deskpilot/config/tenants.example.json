@@ -1,0 +1,26 @@
+{
+  "tenants": [
+    {
+      "id": "tenant-a",
+      "allowed_emails": ["owner@example.test"],
+      "allowed_domains": ["lowcountrydigitalworks.com"],
+      "targets": [
+        {"name": "office-a", "enabled": true}
+      ]
+    },
+    {
+      "id": "tenant-b",
+      "allowed_emails": ["dev@example.test"],
+      "targets": [
+        {"name": "office-b", "enabled": true}
+      ]
+    },
+    {
+      "id": "tenant-sso",
+      "allowed_emails": ["user@example.test"],
+      "targets": [
+        {"name": "office-sso", "enabled": true}
+      ]
+    }
+  ]
+}

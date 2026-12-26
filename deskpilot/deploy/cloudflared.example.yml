@@ -1,0 +1,9 @@
+# Example Cloudflare Tunnel ingress. Replace hostname locally.
+# Tunnel credentials stay in the host cloudflared directory, never in Git.
+tunnel: replace-with-tunnel-id
+credentials-file: /etc/cloudflared/replace-with-tunnel-id.json
+
+ingress:
+  - hostname: deskpilot.example.test
+    service: http://127.0.0.1:8080
+  - service: http_status:404
