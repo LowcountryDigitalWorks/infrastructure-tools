@@ -149,7 +149,10 @@ describe("approval UI and admin views", () => {
       new MemoryFormalooClient(),
     );
     expect(first.status).toBe(200);
-    expect(replay.status).toBe(409);
+    // Same-decision replay after transport delivery but before an application receipt:
+    // delivered, not applied, so the replay is unconfirmed (503) and is not resent.
+    expect(replay.status).toBe(503);
+    expect((await store.getApprovalRequest(pair.approval_id))?.status).toBe("delivered");
   });
 
   it("fails closed on admin routes when bearer auth is missing or unset", async () => {

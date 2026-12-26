@@ -428,8 +428,10 @@ describe("worker HTTP adapter", () => {
       pair.approve_token,
       store,
     );
-    expect(replay.status).toBe(409);
-    expect(sent).toHaveLength(1);
+    // Same-decision replay while dispatch_unknown: still unconfirmed, no resend.
+    expect(replay.status).toBe(503);
+    expect(deliveries).toBe(1);
+    expect(sent).toHaveLength(0);
   });
 
   it("reconciles an accepted approval when the receipt already shows application", async () => {
