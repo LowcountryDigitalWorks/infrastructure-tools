@@ -60,3 +60,8 @@ class SessionStore:
             if session is None or session.expires_at <= self._now():
                 raise DeskPilotError("SESSION_INVALID", status=401)
             return session
+
+    def count_for_tenant(self, tenant_id: str) -> int:
+        with self._lock:
+            self._purge_locked()
+            return sum(1 for item in self._sessions.values() if item.tenant_id == tenant_id)
