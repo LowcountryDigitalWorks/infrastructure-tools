@@ -182,7 +182,7 @@ class TestOAuthPkce(unittest.TestCase):
             )
         self.assertEqual(ctx.exception.code, "invalid_grant")
 
-    def test_refresh_rotation_client_binding_before_reuse_and_purge(self) -> None:
+    def test_refresh_rotation_clears_superseded_access_index_and_revokes_on_reuse(self) -> None:
         now = [2000.0]
         tracker = oauth_pkce.OAuthTokenFamilyTracker(
             clock=lambda: now[0], access_ttl_s=60.0, refresh_ttl_s=300.0
@@ -210,11 +210,22 @@ class TestOAuthPkce(unittest.TestCase):
         )
         self.assertNotEqual(pair1.access_token, pair2.access_token)
         self.assertNotEqual(pair1.refresh_token, pair2.refresh_token)
-        # Old access token is superseded.
-        with self.assertRaises(oauth_pkce.OAuthError):
-            tracker.verify_access_token(pair1.access_token)
-        # New access token works.
-        tracker.verify_access_token(pair2.access_token)
+        # Superseded access digest MUST be removed from index immediately (size stays 1).
+        self.assertEqual(tracker.index_stats()["access_index_size"], 1)
+        pair3 = tracker.rotate_refresh_token(
+            refresh_token=pair2.refresh_token,
+            client_id="crewstew-panel",
+        )
+        self.assertEqual(tracker.index_stats()["access_index_size"], 1)
+        self.assertEqual(tracker.index_stats()["refresh_index_size"], 3)
+
+        # Old access tokens are removed/rejected.
+        for old_access in (pair1.access_token, pair2.access_token):
+            with self.assertRaises(oauth_pkce.OAuthError) as ctx:
+                tracker.verify_access_token(old_access)
+            self.assertEqual(ctx.exception.code, "invalid_token")
+        # Latest access token works.
+        tracker.verify_access_token(pair3.access_token)
 
         # Wrong client presenting rotated refresh token MUST fail with invalid_grant
         # and MUST NOT trigger family revocation side effects.
@@ -227,6 +238,7 @@ class TestOAuthPkce(unittest.TestCase):
         pre_status = tracker.family_status(pair1.family_id)
         self.assertFalse(pre_status["revoked"])
         self.assertFalse(pre_status["reuse_detected"])
+        self.assertEqual(tracker.index_stats()["access_index_size"], 1)
 
         # Matching client presenting already-rotated refresh token triggers reuse detection.
         with self.assertRaises(oauth_pkce.OAuthError) as ctx:
@@ -235,34 +247,203 @@ class TestOAuthPkce(unittest.TestCase):
                 client_id="crewstew-panel",
             )
         self.assertEqual(ctx.exception.code, "refresh_token_reused")
+        # Active access index MUST be cleared immediately on reuse revocation.
+        self.assertEqual(tracker.index_stats()["access_index_size"], 0)
 
-        # Entire family is now revoked (even pair2 fails).
+        # Entire family is now revoked (even pair3 fails).
         with self.assertRaises(oauth_pkce.OAuthError):
-            tracker.verify_access_token(pair2.access_token)
+            tracker.verify_access_token(pair3.access_token)
         with self.assertRaises(oauth_pkce.OAuthError):
             tracker.rotate_refresh_token(
-                refresh_token=pair2.refresh_token,
+                refresh_token=pair3.refresh_token,
                 client_id="crewstew-panel",
             )
 
         status = tracker.family_status(pair1.family_id)
         self.assertTrue(status["revoked"])
         self.assertTrue(status["reuse_detected"])
-        self.assertEqual(status["rotated_count"], 1)
+        self.assertEqual(status["rotated_count"], 2)
         rendered = repr(status)
-        self.assertNotIn(pair1.access_token, rendered)
-        self.assertNotIn(pair1.refresh_token, rendered)
-        self.assertNotIn(pair2.access_token, rendered)
-        self.assertNotIn(pair2.refresh_token, rendered)
+        for secret in (
+            pair1.access_token,
+            pair1.refresh_token,
+            pair2.access_token,
+            pair2.refresh_token,
+            pair3.access_token,
+            pair3.refresh_token,
+        ):
+            self.assertNotIn(secret, rendered)
 
         # Purge expired removes used code + expired family cleanly.
         now[0] += 301.0
         purged = tracker.purge_expired()
         self.assertEqual(purged["purged_codes"], 1)
         self.assertEqual(purged["purged_families"], 1)
+        self.assertEqual(tracker.index_stats()["refresh_index_size"], 0)
         with self.assertRaises(oauth_pkce.OAuthError) as ctx:
             tracker.family_status(pair1.family_id)
         self.assertEqual(ctx.exception.code, "invalid_grant")
+
+    def test_explicit_revoke_family_clears_access_index_immediately(self) -> None:
+        now = [3000.0]
+        tracker = oauth_pkce.OAuthTokenFamilyTracker(clock=lambda: now[0])
+        registered = ["http://127.0.0.1:8788/oauth/callback"]
+        verifier = oauth_pkce.generate_code_verifier()
+        challenge = oauth_pkce.derive_code_challenge(verifier)
+        code = tracker.issue_authorization_code(
+            client_id="crewstew-panel",
+            redirect_uri=registered[0],
+            registered_redirect_uris=registered,
+            code_challenge=challenge,
+        )
+        pair = tracker.exchange_authorization_code(
+            code=code,
+            client_id="crewstew-panel",
+            redirect_uri=registered[0],
+            code_verifier=verifier,
+        )
+        self.assertEqual(tracker.index_stats()["access_index_size"], 1)
+        self.assertTrue(tracker.revoke_family(pair.family_id))
+        self.assertEqual(tracker.index_stats()["access_index_size"], 0)
+        self.assertFalse(tracker.revoke_family("fam_missing"))
+        with self.assertRaises(oauth_pkce.OAuthError) as ctx:
+            tracker.verify_access_token(pair.access_token)
+        self.assertEqual(ctx.exception.code, "invalid_token")
+
+    def test_absolute_family_lifetime_and_bounded_rotation_history(self) -> None:
+        now = [4000.0]
+        tracker = oauth_pkce.OAuthTokenFamilyTracker(
+            clock=lambda: now[0],
+            access_ttl_s=60.0,
+            refresh_ttl_s=120.0,
+            max_family_lifetime_s=200.0,
+            max_rotations_per_family=2,
+        )
+        registered = ["http://127.0.0.1:8788/oauth/callback"]
+        verifier = oauth_pkce.generate_code_verifier()
+        challenge = oauth_pkce.derive_code_challenge(verifier)
+        code = tracker.issue_authorization_code(
+            client_id="crewstew-panel",
+            redirect_uri=registered[0],
+            registered_redirect_uris=registered,
+            code_challenge=challenge,
+        )
+        pair1 = tracker.exchange_authorization_code(
+            code=code,
+            client_id="crewstew-panel",
+            redirect_uri=registered[0],
+            code_verifier=verifier,
+        )
+        self.assertEqual(tracker.family_status(pair1.family_id)["absolute_expires_at"], 4200.0)
+
+        now[0] = 4090.0
+        pair2 = tracker.rotate_refresh_token(refresh_token=pair1.refresh_token, client_id="crewstew-panel")
+        now[0] = 4170.0
+        pair3 = tracker.rotate_refresh_token(refresh_token=pair2.refresh_token, client_id="crewstew-panel")
+        # Access token expires_in MUST be capped by absolute_expires_at (4200 - 4170 = 30s).
+        self.assertEqual(pair3.expires_in, 30)
+        # Rotation limit reached: third rotation fails closed WITHOUT dropping replay markers.
+        with self.assertRaises(oauth_pkce.OAuthError) as ctx:
+            tracker.rotate_refresh_token(refresh_token=pair3.refresh_token, client_id="crewstew-panel")
+        self.assertEqual(ctx.exception.code, "invalid_grant")
+        self.assertEqual(tracker.family_status(pair1.family_id)["rotated_count"], 2)
+
+        # Past absolute_expires_at, even within refresh_ttl_s window, family expires and fails closed.
+        now[0] = 4200.0
+        with self.assertRaises(oauth_pkce.OAuthError) as ctx:
+            tracker.verify_access_token(pair3.access_token)
+        self.assertEqual(ctx.exception.code, "invalid_token")
+        with self.assertRaises(oauth_pkce.OAuthError) as ctx:
+            tracker.rotate_refresh_token(refresh_token=pair3.refresh_token, client_id="crewstew-panel")
+        self.assertEqual(ctx.exception.code, "invalid_grant")
+        self.assertEqual(tracker.index_stats()["access_index_size"], 0)
+        purged = tracker.purge_expired()
+        self.assertEqual(purged["purged_families"], 1)
+
+    def test_capacity_bounds_purge_first_then_fail_closed(self) -> None:
+        now = [6000.0]
+        tracker = oauth_pkce.OAuthTokenFamilyTracker(
+            clock=lambda: now[0],
+            access_ttl_s=30.0,
+            refresh_ttl_s=100.0,
+            max_family_lifetime_s=150.0,
+            max_active_codes=1,
+            max_active_families=1,
+        )
+        registered = ["http://127.0.0.1:8788/oauth/callback"]
+        verifier = oauth_pkce.generate_code_verifier()
+        challenge = oauth_pkce.derive_code_challenge(verifier)
+
+        code1 = tracker.issue_authorization_code(
+            client_id="crewstew-panel",
+            redirect_uri=registered[0],
+            registered_redirect_uris=registered,
+            code_challenge=challenge,
+            ttl_s=20.0,
+        )
+        # Second live code rejected fail-closed while code1 is active.
+        with self.assertRaises(oauth_pkce.OAuthError) as ctx:
+            tracker.issue_authorization_code(
+                client_id="crewstew-panel",
+                redirect_uri=registered[0],
+                registered_redirect_uris=registered,
+                code_challenge=challenge,
+                ttl_s=20.0,
+            )
+        self.assertEqual(ctx.exception.code, "server_error")
+
+        pair1 = tracker.exchange_authorization_code(
+            code=code1,
+            client_id="crewstew-panel",
+            redirect_uri=registered[0],
+            code_verifier=verifier,
+        )
+        # Issuing code2 succeeds because used code1 is purged first.
+        code2 = tracker.issue_authorization_code(
+            client_id="crewstew-panel",
+            redirect_uri=registered[0],
+            registered_redirect_uris=registered,
+            code_challenge=challenge,
+            ttl_s=200.0,
+        )
+        # Exchanging code2 fails closed while family1 is active (never evicts family1).
+        with self.assertRaises(oauth_pkce.OAuthError) as ctx:
+            tracker.exchange_authorization_code(
+                code=code2,
+                client_id="crewstew-panel",
+                redirect_uri=registered[0],
+                code_verifier=verifier,
+            )
+        self.assertEqual(ctx.exception.code, "server_error")
+        # Family1 remains valid and unaffected.
+        tracker.verify_access_token(pair1.access_token)
+
+        # Once family1 expires, exchanging code2 purges family1 and succeeds.
+        now[0] = 6101.0
+        pair2 = tracker.exchange_authorization_code(
+            code=code2,
+            client_id="crewstew-panel",
+            redirect_uri=registered[0],
+            code_verifier=verifier,
+        )
+        self.assertNotEqual(pair1.family_id, pair2.family_id)
+        self.assertEqual(tracker.index_stats()["active_families"], 1)
+        self.assertEqual(tracker.index_stats()["access_index_size"], 1)
+
+    def test_constructor_rejects_invalid_bounds(self) -> None:
+        for kwargs in (
+            {"max_family_lifetime_s": 0},
+            {"max_family_lifetime_s": True},
+            {"max_family_lifetime_s": float("nan")},
+            {"max_rotations_per_family": 0},
+            {"max_rotations_per_family": True},
+            {"max_active_codes": -1},
+            {"max_active_families": 1.5},
+        ):
+            with self.subTest(kwargs=kwargs):
+                with self.assertRaises(oauth_pkce.OAuthError) as ctx:
+                    oauth_pkce.OAuthTokenFamilyTracker(**kwargs)  # type: ignore[arg-type]
+                self.assertEqual(ctx.exception.code, "invalid_request")
 
     def test_concurrent_code_exchange_allows_single_use(self) -> None:
         tracker = oauth_pkce.OAuthTokenFamilyTracker(clock=lambda: 5000.0)
