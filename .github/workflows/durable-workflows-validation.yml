@@ -1,0 +1,38 @@
+name: Durable workflows validation
+
+on:
+  pull_request:
+    paths:
+      - 'durable-workflows/**'
+      - '.github/workflows/durable-workflows-validation.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: durable-workflows
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: durable-workflows/package-lock.json
+      - name: Install
+        run: npm ci
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Test
+        run: npm test
+      - name: Build (offline wrangler dry-run)
+        run: npm run build
+      - name: Offline D1/SQLite verification
+        run: npm run verify:offline
