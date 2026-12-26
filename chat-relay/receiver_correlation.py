@@ -1,7 +1,9 @@
 """Durable receiver correlation & duplicate-count ledger (zero external deps).
 
 Closes the durable receiver-side correlation contract identified in
-``BO#470#issuecomment-8087238506`` and ``#207#issuecomment-8087236493``:
+``BO#470#issuecomment-8087238506`` and ``#207#issuecomment-8087236493``, plus
+the TR ``#442`` hardening fixes (``#207#issuecomment-8088365557`` /
+``BO#470#issuecomment-8088365777``):
 
 - Explicit lifecycle stages (distinct from sender HTTP ``200`` delivery):
   ``RECEIVED -> ACK -> START -> TERMINAL -> REPLY``.
@@ -10,6 +12,11 @@ Closes the durable receiver-side correlation contract identified in
 - Persists ONLY ``SHA-256(event_id)`` hex digests (schema
   ``crewstew-receiver-correlation-v1``); raw ``event_id`` strings and payload
   bodies are never written to disk.
+- Capacity eviction only drops completed (``TERMINAL`` / ``REPLY``) records,
+  oldest first; if capacity cannot be satisfied without evicting an unresolved
+  record, mutations and reloads fail closed with ``CORRELATION_CAPACITY_EXHAUSTED``.
+- Enforces monotonic stage timestamps (``stage_ts >= prior_stage_ts``) and
+  complete prerequisite stage history both during live transitions and on reload.
 - Classifies pre-dispatch rollback vs. post-dispatch recovery so callers never
   confuse a sender HTTP ``200`` with receiver execution.
 - POSIX symlink-safe advisory locking (``advisory_file_lock``), ``0600`` atomic
@@ -41,6 +48,14 @@ STAGE_ACK = "ACK"
 STAGE_START = "START"
 STAGE_TERMINAL = "TERMINAL"
 STAGE_REPLY = "REPLY"
+
+ORDERED_STAGES: tuple[str, ...] = (
+    STAGE_RECEIVED,
+    STAGE_ACK,
+    STAGE_START,
+    STAGE_TERMINAL,
+    STAGE_REPLY,
+)
 
 STAGE_ORDER: dict[str, int] = {
     STAGE_RECEIVED: 1,
@@ -173,11 +188,17 @@ class ReceiverCorrelationStore:
     def _prune_unlocked(self, records: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
         if len(records) <= self._max_records:
             return records
-        ordered = sorted(
-            records.items(),
-            key=lambda item: (item[1]["updated_at"], item[0]),
-        )
-        return dict(ordered[-self._max_records:])
+        need_to_evict = len(records) - self._max_records
+        evictable = [
+            (digest, rec)
+            for digest, rec in records.items()
+            if STAGE_ORDER[rec["stage"]] >= STAGE_ORDER[STAGE_TERMINAL]
+        ]
+        if len(evictable) < need_to_evict:
+            raise RelayError(507, "CORRELATION_CAPACITY_EXHAUSTED")
+        evictable.sort(key=lambda item: (item[1]["updated_at"], item[0]))
+        evict_keys = {digest for digest, _ in evictable[:need_to_evict]}
+        return {digest: rec for digest, rec in records.items() if digest not in evict_keys}
 
     def _validate_record(self, digest: str, rec: Any) -> dict[str, Any]:
         if not _is_sha256_hex(digest):
@@ -207,6 +228,21 @@ class ReceiverCorrelationStore:
             if k not in STAGE_ORDER:
                 raise RelayError(400, "CORRELATION_STAGE_INVALID")
             validated_times[k] = _validate_finite_timestamp(v)
+
+        expected_stages = ORDERED_STAGES[:STAGE_ORDER[stage]]
+        expected_set = set(expected_stages)
+        if any(s not in validated_times for s in expected_stages):
+            raise RelayError(400, "CORRELATION_STAGE_HISTORY_INCOMPLETE")
+        if any(s not in expected_set for s in validated_times):
+            raise RelayError(400, "CORRELATION_STAGE_HISTORY_INVALID")
+
+        prior_ts: float | None = None
+        for s in expected_stages:
+            ts = validated_times[s]
+            if prior_ts is not None and ts < prior_ts:
+                raise RelayError(400, "CORRELATION_STAGE_TIMESTAMP_REGRESSION")
+            prior_ts = ts
+
         return {
             "stage": stage,
             "duplicate_count": dup_count,
@@ -274,8 +310,12 @@ class ReceiverCorrelationStore:
         now = self._now()
         with self._thread_lock:
             if self._path is None:
-                result = fn(self._records, now)
-                self._records = self._prune_unlocked(self._records)
+                records = {
+                    digest: {**rec, "stage_times": dict(rec["stage_times"])}
+                    for digest, rec in self._records.items()
+                }
+                result = fn(records, now)
+                self._records = self._prune_unlocked(records)
                 return result
             with self._lock_context():
                 records = self._load_unlocked()
@@ -330,7 +370,8 @@ class ReceiverCorrelationStore:
             rec = records.get(digest)
             if rec is None:
                 raise RelayError(404, "CORRELATION_EVENT_NOT_FOUND")
-            cur_order = STAGE_ORDER[rec["stage"]]
+            prior_stage = rec["stage"]
+            cur_order = STAGE_ORDER[prior_stage]
             new_order = STAGE_ORDER[stage]
             if new_order == cur_order:
                 raise RelayError(409, "CORRELATION_STAGE_ALREADY_RECORDED")
@@ -338,6 +379,9 @@ class ReceiverCorrelationStore:
                 raise RelayError(409, "CORRELATION_STAGE_REGRESSION_REFUSED")
             if new_order != cur_order + 1:
                 raise RelayError(409, "CORRELATION_STAGE_SKIP_REFUSED")
+            prior_ts = rec["stage_times"][prior_stage]
+            if now < prior_ts:
+                raise RelayError(409, "CORRELATION_STAGE_TIMESTAMP_REGRESSION")
             rec["stage"] = stage
             rec["stage_times"][stage] = now
             rec["updated_at"] = max(rec["updated_at"], now)
