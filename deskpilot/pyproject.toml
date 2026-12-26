@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "deskpilot"
+version = "0.3.0.dev1"
+description = "DeskPilot commercial foundations: pluggable OIDC identity and a bounded SSRF-safe crawler"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = ["cryptography>=42"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+deskpilot = "deskpilot.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["deskpilot*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = [".", "tests"]
