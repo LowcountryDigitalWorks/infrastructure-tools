@@ -141,6 +141,12 @@ class SyntheticSessionTests(unittest.TestCase):
         self.assert_refused("EXPIRED_OR_NOT_YET_VALID", lambda: self.agent.execute_canary(
             self.token, "owner", new_id(), "stale"
         ))
+        grant = self.agent._decode(self.token)
+        self.assertEqual(self.agent._check(grant, "owner", teardown=True), grant["session_id"])
+        self.assert_refused("EXPIRED_OR_NOT_YET_VALID", lambda: self.agent._check(grant, "owner"))
+        self.assert_refused("EXPIRED_OR_NOT_YET_VALID", lambda: self.agent.execute_canary(
+            self.token, "owner", new_id(), "still-stale"
+        ))
 
     def test_future_grant_rejected(self):
         future_issuer = SessionIssuer(TEST_PRIVATE_KEY, POLICY, clock=lambda: 1500)

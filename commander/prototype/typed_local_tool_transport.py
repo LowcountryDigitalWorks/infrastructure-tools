@@ -18,7 +18,7 @@ from typing import Any
 
 from host_session_journal import HostJournalError, HostSessionJournal
 from local_user_mode import FILE_NAME, LocalUserModeProbe
-from session import SessionRefused, SyntheticAgent, uid
+from session import MAX_COMMANDS, SessionRefused, SyntheticAgent, uid
 
 ALLOWED_TOOLS = frozenset({
     "hosts_list",
@@ -196,12 +196,19 @@ class TypedLocalToolDispatcher:
 
     def _verify_bound_session_live(self) -> None:
         """Read-only grant/session check; does not consume command budget."""
+        self._verify_bound_session(teardown=False)
+
+    def _verify_bound_session_closeable(self) -> None:
+        """Allow close of a live or expired bound session; never restore authority."""
+        self._verify_bound_session(teardown=True)
+
+    def _verify_bound_session(self, *, teardown: bool) -> None:
         if self._session_id is None or self._grant is None:
             raise TypedLocalToolRefused("SESSION_NOT_OPEN")
         probe = self._probe
         with probe._lock:
             grant = probe._decode(self._grant)
-            sid = probe._check(grant, self._binding.operator)
+            sid = probe._check(grant, self._binding.operator, teardown=teardown)
             if sid != self._session_id:
                 raise TypedLocalToolRefused(SESSION_ID_MISMATCH)
             if sid in probe._revoked:
@@ -209,6 +216,36 @@ class TypedLocalToolDispatcher:
             state = probe._active.get(sid)
             if state is None or state["grant"] != grant:
                 raise SessionRefused("SESSION_NOT_OPEN")
+            if teardown:
+                self._refuse_unresolved_teardown(probe, sid, grant)
+
+    def _refuse_unresolved_teardown(self, probe, sid: str, grant: dict) -> None:
+        """Expired teardown may proceed only for a settled OPEN journal session."""
+        now = int(probe._clock())
+        if now < grant["expires"]:
+            return
+        journal = getattr(probe, "_host_journal", None)
+        if journal is None:
+            return
+        status = journal.status(sid)
+        if not status.get("known") or status.get("state") != "OPEN":
+            raise SessionRefused("HOST_QUARANTINED")
+        if journal.reserved_canary_present(sid):
+            raise SessionRefused("HOST_QUARANTINED")
+
+    def _new_canary_refusal(self, expected_session_id: str, command_id: str) -> str | None:
+        """Trusted in-process NEW-only admission; no ledger mutation."""
+        with self._lock, self._probe._lock:
+            if self._session_id != expected_session_id:
+                raise TypedLocalToolRefused(SESSION_ID_MISMATCH)
+            self._verify_bound_session_live()
+            cid = uid(command_id)
+            ledger = self._probe._active[expected_session_id]["commands"]
+            if cid in ledger:
+                return "COMMAND_ID_CONFLICT"
+            if len(ledger) >= MAX_COMMANDS:
+                return "COMMAND_BUDGET_EXHAUSTED"
+            return None
 
     def dispatch(self, tool: str, arguments: dict[str, Any] | None = None) -> dict[str, object]:
         with self._lock:
@@ -251,7 +288,7 @@ class TypedLocalToolDispatcher:
                 if requested != self._session_id:
                     raise TypedLocalToolRefused(SESSION_ID_MISMATCH)
             sid = self._session_id
-            self._verify_bound_session_live()
+            self._verify_bound_session_closeable()
             closed = self._probe.revoke(sid)
             self._session_id = None
             self._last_process = None
