@@ -1,0 +1,29 @@
+name: DeskPilot Remote MCP Hub
+
+on:
+  pull_request:
+    paths:
+      - 'deskpilot-hub/**'
+      - '.github/workflows/deskpilot-hub-validation.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install test dependency
+        run: python -m pip install pytest
+      - name: Run DeskPilot hub tests
+        working-directory: deskpilot-hub
+        run: python -m pytest -q
