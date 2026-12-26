@@ -1,7 +1,7 @@
 # CrewStew — Roadmap v5 (`#207`)
 
 **Working name (locked 2026-12-25):** **CrewStew** *(formerly CrewSwitchboard / LDW Relay / `chat-relay/` — capital C, capital S; likely starting on `lowcountrydigitalworks.com` rather than its own domain)*.  
-**Status:** Stages 1–5 + Releases A–AF + live `ldw-beats-01` (`127.0.0.1:8788`, `READY_READ_ONLY`, `29/29` modules, `8` bindings) & CF Signal Worker (`ldw-relay-signal`, `200 OK` `/health`) + PRs `#307`–`#439` (`d5e1eebb`) + verified CF Signal `GET /signal/<room_id>` poller contract.  
+**Status:** Stages 1–5 + Releases A–AF + live `ldw-beats-01` (`8ef0276`, `GROKBOT_WEBHOOK_ENABLED=true`, `active`, `ok: true`, `127.0.0.1:8788`, `READY_READ_ONLY`, `29/29` modules, `8` bindings, verified 2026-12-26 00:20 ET) & CF Signal Worker (`ldw-relay-signal`, `200 OK` `/health`) + PRs `#307`–`#440` (`8ef0276f`) + TR-fix PR (`LDW-CREWSTEW-8EF0276F-TR-DEC26-ONE`).  
 **Last updated:** 2026-12-25  
 **Quickstart for Eddie:** [`OWNER_STEPS.md`](OWNER_STEPS.md) (turnkey blocks, zero secrets).  
 **Governance:** `$0` incremental spend · zero external dependencies (Python 3.11+ stdlib) · synthetic/public data only · zero secrets · `BO#458` admission hold active (`muse`/`vesper` 5-min `poll_only`, `wake_authority="NONE"`).
@@ -23,13 +23,14 @@ Detailed release logs live in GitBook (`TJYWvAvxCyquoBTc5kVY`) and `#207`; this 
 | `#423` | Strict JSON enforcement in `mcp_local.py`, `relay_tokens.py`, `cf_signal_client.py`, `audit_export.py`, `grokbot_webhook.py`, `relay_server.py` + `test_strict_json.py` | `9164157a` | `success` (5/5) |
 | `#424` | Inbox data-contract parity & residual strict-JSON enforcement | `90b75399` | `success` (5/5) |
 | `#439` | Strict JSON tail (`stage2_messenger`, `stage3_adapters`, `stage5_continuity`), `grokbot_webhook.py` no-follow/size/clock hardening, prior doc rename alignment | `d5e1eebb` | `success` (5/5) |
-| Next | CrewStew doc rename alignment, verified CF Signal `GET /signal/<room_id>` contract (`User-Agent` guard, nested `rooms[room_id]["seq"]`, `poll_room_once()`) & tests | current PR | pending CI |
+| `#440` | CrewStew doc rename alignment, verified CF Signal `GET /signal/<room_id>` contract (`User-Agent` guard, nested `rooms[room_id]["seq"]`, `poll_room_once()`) & tests | `8ef0276f` | `success` (5/5) |
+| Next | TR HOLD (`8085246976`) fixes: monotonic `(seq, etag)` checkpoint, no-redirect transport (`_NoRedirectHandler`), synthetic wake correlation/replay e2e test, retirement path docs | current PR | pending CI |
 
 ## Production-Readiness Checklist
 
 - **Core transport & storage (`chat-relay/`):** `29/29` modules, `8` bindings, zero external deps, strict RFC 8259 JSON across HMAC-sealed snapshots and CLI/HTTP paths, symlink/TOCTOU refusal, `ResourceWarning`-clean stdlib test suite.
-- **Live deployment (`ldw-beats-01`):** `127.0.0.1:8788` `READY_READ_ONLY` (`29/29` modules), `d5e1eebb` pulled & healthy, `ldw-wifi-watchdog.timer` and `ldw-relay-autoupdate.timer` active.
-- **Signal & agent wake paths:** CF Signal Worker (`ldw-relay-signal`) live (`200 OK` `/health`; unauthenticated `GET /signal/<room_id>` `200 OK` → `304`, requires non-default `User-Agent` to avoid Cloudflare `403`, nested `rooms[room_id]["seq"]`). Muse-Vesper 5s ETag/`304` poller live; AGY CrewStew `304` poller verified end-to-end (`[ADVANCE] seq=1 etag_present=True` → `[IDLE] seq=1`). GM role shifting from ChatGPT to **Grokbot** via Agent Relay until CrewStew is ready; GrokBot inbound webhook pusher remains disabled-by-default pending owner enablement.
+- **Live deployment (`ldw-beats-01`, verified 2026-12-26 00:20 ET):** `8ef0276` (`#440`), `GROKBOT_WEBHOOK_ENABLED=true`, service `active`, `ok: true`, `127.0.0.1:8788` `READY_READ_ONLY`, `29/29` modules, `8` bindings, `ldw-wifi-watchdog.timer` and `ldw-relay-autoupdate.timer` active.
+- **Signal & agent wake paths:** CF Signal Worker (`ldw-relay-signal`) live (`200 OK` `/health`; unauthenticated `GET /signal/<room_id>` `200 OK` → `304`, requires non-default `User-Agent` to avoid Cloudflare `403`, nested `rooms[room_id]["seq"]`). Muse-Vesper 5s ETag/`304` poller live; AGY CrewStew `304` poller verified end-to-end (`[ADVANCE] seq=1 etag_present=True` → `[IDLE] seq=1`). GM role shifting from ChatGPT to **Grokbot** via Agent Relay until CrewStew is ready; retirement of Agent Relay `get_event` depends on the verified receiver-side CrewStew webhook/API path (with fresh author-excluded IR and receiver proof) rather than being assumed silently.
 - **Ordinary browser compose qualification (`#407`):** Verified via authenticated HTTP header fixture only; live browser compose through approved authenticated transport remains unverified.
 - **Standing holds (untouched):** `BO#458` admission hold (`muse`/`vesper` `poll_only`), Tailscale SSH ACL tightening deferred, Rerun MCP deferred, GrokBot live enablement hold, Bot Fight ON, `t0ggles` Full Sync OFF, and DeskPilot (`#354`, `#352`, `#396`, `ldw-beats-01:8787`).
 
