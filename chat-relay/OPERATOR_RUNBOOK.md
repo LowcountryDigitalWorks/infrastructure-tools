@@ -1,6 +1,6 @@
-# LDW Chat Relay — Operator Runbook & Pre-Admission Checklist
+# CrewSwitchboard (formerly LDW Relay) — Operator Runbook & Pre-Admission Checklist
 
-**Status:** Internal development baseline (**Releases A–AF + PRs `#398`–`#416`**, zero external deps, `$0` spend, **turnkey scripts ready; NOT auto-started or deployed**).  
+**Status:** Internal development baseline (**Releases A–AF + PRs `#398`–`#424`**, zero external deps, `$0` spend, **live `ldw-beats-01` & CF Signal Worker; Grokbot webhook disabled-by-default**).  
 **Owner action checklist:** See [`OWNER_STEPS.md`](OWNER_STEPS.md) for the two 1-command setup scripts.
 
 Use this runbook when verifying `chat-relay/` locally, on `ldw-beats-01`, or before admitting a Stage 3 pilot surface.

@@ -1,4 +1,4 @@
-# LDW Chat Relay — Owner Quickstart (`OWNER_STEPS.md`)
+# CrewSwitchboard (formerly LDW Relay) — Owner Quickstart (`OWNER_STEPS.md`)
 
 Everything is ready as **two 1-command turnkey scripts** — zero secrets committed, zero external Python deps, and zero config hand-editing.
 
