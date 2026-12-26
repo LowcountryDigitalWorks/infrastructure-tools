@@ -762,7 +762,7 @@ class DurableOAuthStore:
         def _op(state: _StoreState, _now: float) -> ClientPolicy:
             existing = state.clients.get(base_policy.client_id)
             if existing is not None and not replace:
-                raise OAuthError("invalid_client", f"client_id already registered: {policy.client_id}")
+                raise OAuthError("invalid_client", f"client_id already registered: {base_policy.client_id}")
             if existing is None and len(state.clients) >= self._max_clients:
                 raise OAuthError("server_error", "client registry capacity exceeded")
             if existing is not None:
