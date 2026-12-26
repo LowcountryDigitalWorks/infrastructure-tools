@@ -400,5 +400,59 @@ class TestPusherBehavior(unittest.TestCase):
                     pusher.push_if_advanced(_sample_envelope(5))
                 self.assertEqual(ctx.exception.code, "INVALID_CLOCK")
 
+    def test_redirects_refused_without_retry_or_auth_forwarding(self) -> None:
+        import http.server
+        import threading
+
+        seen: list[tuple[str, str | None]] = []
+        redirect_code = {"val": 307}
+
+        class _RedirectHook(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args) -> None:  # noqa: A002
+                return
+
+            def do_POST(self) -> None:
+                seen.append((self.path, self.headers.get("Authorization")))
+                if self.path == "/hook":
+                    self.send_response(redirect_code["val"])
+                    self.send_header("Location", "/leaked")
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.end_headers()
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), _RedirectHook)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                state_path = Path(tmp) / "cursor.json"
+                store = gw.CursorStateStore(state_path)
+                cfg = gw.GrokbotWebhookConfig(
+                    url=f"http://127.0.0.1:{port}/hook",
+                    auth_header_name="Authorization",
+                    auth_header_value="Bearer synth-never-redirected",
+                    enabled=True,
+                    max_retries=2,
+                    backoff_base_s=0.0,
+                )
+                pusher = gw.GrokbotWebhookPusher(cfg, state_store=store)
+                for code in (301, 302, 303, 307, 308):
+                    with self.subTest(status=code):
+                        redirect_code["val"] = code
+                        seen.clear()
+                        res = pusher.push_if_advanced(_sample_envelope(10))
+                        self.assertEqual(res.decision, gw.DECISION_CLIENT_ERROR)
+                        self.assertEqual(res.http_status, code)
+                        self.assertEqual(res.error_code, "REDIRECT_REFUSED")
+                        self.assertEqual(res.attempts, 1)
+                        self.assertEqual(seen, [("/hook", "Bearer synth-never-redirected")])
+                        self.assertEqual(store.read_last_seq(), -1)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2.0)
+
 if __name__ == "__main__":
     unittest.main()

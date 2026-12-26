@@ -556,6 +556,40 @@ class CursorStateStore:
 TransportFn = Callable[[str, bytes, dict[str, str], float], int]
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Fail closed on HTTP 3xx redirects so auth headers are never forwarded."""
+
+    def _refuse(self, req: urllib.request.Request, fp: Any, code: int, headers: Any) -> Any:
+        raise urllib.error.HTTPError(
+            req.full_url,
+            int(code),
+            "REDIRECT_REFUSED",
+            headers,
+            fp,
+        )
+
+    def redirect_request(self, req: urllib.request.Request, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+        return self._refuse(req, fp, code, headers)
+
+    def http_error_301(self, req: urllib.request.Request, fp: Any, code: int, msg: str, headers: Any) -> Any:
+        return self._refuse(req, fp, code, headers)
+
+    def http_error_302(self, req: urllib.request.Request, fp: Any, code: int, msg: str, headers: Any) -> Any:
+        return self._refuse(req, fp, code, headers)
+
+    def http_error_303(self, req: urllib.request.Request, fp: Any, code: int, msg: str, headers: Any) -> Any:
+        return self._refuse(req, fp, code, headers)
+
+    def http_error_307(self, req: urllib.request.Request, fp: Any, code: int, msg: str, headers: Any) -> Any:
+        return self._refuse(req, fp, code, headers)
+
+    def http_error_308(self, req: urllib.request.Request, fp: Any, code: int, msg: str, headers: Any) -> Any:
+        return self._refuse(req, fp, code, headers)
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+
+
 def _default_urllib_transport(
     url: str,
     raw_body: bytes,
@@ -564,7 +598,7 @@ def _default_urllib_transport(
 ) -> int:
     req = urllib.request.Request(url, data=raw_body, headers=headers, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        with _NO_REDIRECT_OPENER.open(req, timeout=timeout_s) as resp:
             resp.read(MAX_RESPONSE_BYTES)
             return int(resp.status)
     except urllib.error.HTTPError as exc:
@@ -572,6 +606,11 @@ def _default_urllib_transport(
             exc.read(MAX_RESPONSE_BYTES)
         except Exception:
             pass
+        finally:
+            try:
+                exc.close()
+            except Exception:
+                pass
         return int(exc.code)
 
 
@@ -692,6 +731,16 @@ class GrokbotWebhookPusher:
                         attempts=attempt,
                         http_status=status,
                         payload_bytes=len(raw_body),
+                    )
+                if 300 <= status < 400:
+                    return PushResult(
+                        decision=DECISION_CLIENT_ERROR,
+                        seq=seq,
+                        event_id=event_id,
+                        attempts=attempt,
+                        http_status=status,
+                        payload_bytes=len(raw_body),
+                        error_code="REDIRECT_REFUSED",
                     )
                 if 400 <= status < 500:
                     return PushResult(
