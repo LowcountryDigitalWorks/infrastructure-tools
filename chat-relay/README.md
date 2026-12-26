@@ -97,10 +97,11 @@ PYTHONPATH=chat-relay python3 chat-relay/relay_tokens.py list --tokens-file ~/.c
 PYTHONPATH=chat-relay python3 chat-relay/unified_store_cli.py --help
 ```
 
-### Active Governance Holds
+### Live Deployment & Active Governance Holds
 
+- **Verified live host deployment (`ldw-beats-01`, 2026-12-26 00:20 ET):** `8ef0276` (`#440`), `GROKBOT_WEBHOOK_ENABLED=true`, service `active`, `ok: true`, `29/29` modules, `8` bindings, `READY_READ_ONLY` (local loopback `127.0.0.1:8788`).
+- **Transport & checkpoint hardening (TR HOLD `LDW-CREWSTEW-8EF0276F-TR-DEC26-ONE` fix PR):** `cf_signal_client.py` enforces monotonic high-water `(last_seq, last_etag)` retention (stale-cache reads never lower `seq`/`etag` or re-emit `ADVANCE`) and strict `parse_room_seq()` validation; both `cf_signal_client.py` and `grokbot_webhook.py` disable HTTP redirects (`_NoRedirectHandler`, failing closed with `REDIRECT_REFUSED` on `301`/`302`/`303`/`307`/`308` so `Authorization: Bearer` headers are never forwarded).
+- **Acceptance & retirement path:** Retirement of Agent Relay `get_event` depends on the verified receiver-side CrewStew webhook/API path (with fresh author-excluded IR and receiver proof) rather than being assumed silently. Synthetic offline correlation & replay suppression is covered by `test_wake_correlation_e2e.py` (no real network, zero secrets).
 - `BO#458` admission hold remains active (`muse`/`vesper` verified at 5-min `poll_only`, `wake_authority="NONE"`).
-- `deploy/ldw-relay-beats01.service.template` remains disabled by default in-repo (live host `ldw-beats-01` runs port `8788` with `RELAY_MASTER_SECRET` via `setup_relay_server.sh`).
 - `deploy/cf-signal-worker/` is live on Cloudflare Workers free tier (`$0/mo`), wired via `deploy/wire_cf_signal.sh`.
-- Grokbot webhook variant (`whsec_` HMAC-SHA256 vs. Cursor-hosted `Authorization: Bearer`) remains flagged for Eddie before live wake admission; both verifiers are ready offline in `webhook_verify.py`.
 - Rerun and Tailscale ACL tightening remain deferred.

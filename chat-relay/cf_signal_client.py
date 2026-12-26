@@ -41,6 +41,45 @@ DEFAULT_TIMEOUT_S = 10.0
 MAX_TIMEOUT_S = 30.0
 MAX_RESPONSE_BYTES = 16_384
 USER_AGENT = "ldw-relay-cf-signal-client/v0"
+_REDIRECT_STATUS_CODES = frozenset({301, 302, 303, 307, 308})
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Fail closed on HTTP 3xx redirects so auth headers are never forwarded."""
+
+    def _refuse(self, req: urllib.request.Request, fp: Any, code: int, headers: Any) -> Any:
+        raise urllib.error.HTTPError(
+            req.full_url,
+            int(code),
+            "REDIRECT_REFUSED",
+            headers,
+            fp,
+        )
+
+    def redirect_request(self, req: urllib.request.Request, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+        return self._refuse(req, fp, code, headers)
+
+    def http_error_301(self, req: urllib.request.Request, fp: Any, code: int, msg: str, headers: Any) -> Any:
+        return self._refuse(req, fp, code, headers)
+
+    def http_error_302(self, req: urllib.request.Request, fp: Any, code: int, msg: str, headers: Any) -> Any:
+        return self._refuse(req, fp, code, headers)
+
+    def http_error_303(self, req: urllib.request.Request, fp: Any, code: int, msg: str, headers: Any) -> Any:
+        return self._refuse(req, fp, code, headers)
+
+    def http_error_307(self, req: urllib.request.Request, fp: Any, code: int, msg: str, headers: Any) -> Any:
+        return self._refuse(req, fp, code, headers)
+
+    def http_error_308(self, req: urllib.request.Request, fp: Any, code: int, msg: str, headers: Any) -> Any:
+        return self._refuse(req, fp, code, headers)
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+
+
+def _default_urlopen(req: urllib.request.Request, timeout: float = DEFAULT_TIMEOUT_S) -> Any:
+    return _NO_REDIRECT_OPENER.open(req, timeout=timeout)
 
 
 def validate_user_agent(user_agent: str) -> str:
@@ -114,32 +153,54 @@ def validate_poke_dict(payload: dict[str, Any], room_id: str) -> dict[str, Any]:
     }
 
 
+def parse_room_seq(data: Any, room_id: str) -> tuple[int | None, str | None]:
+    """Strictly parse non-negative integer ``seq`` for ``room_id``.
+
+    Returns ``(seq, None)`` for valid snapshots or ``(None, error_code)`` when the
+    payload is non-object, missing the target room/sequence, or malformed.
+    Supports canonical ``worker.js`` snapshots (``{"rooms": {room_id: {"seq": N}}}``)
+    plus ``{"signal": {"seq": N}}`` and top-level ``{"seq": N}``.
+    """
+    if type(data) is not dict:
+        return None, "INVALID_SIGNAL_RESPONSE"
+    norm_room = _normalize_room_id(room_id)
+    if "rooms" in data:
+        rooms = data.get("rooms")
+        if type(rooms) is not dict:
+            return None, "INVALID_SIGNAL_RESPONSE"
+        if norm_room not in rooms:
+            return None, "ROOM_NOT_FOUND"
+        entry = rooms.get(norm_room)
+        if type(entry) is not dict:
+            return None, "INVALID_SIGNAL_RESPONSE"
+        raw_seq = entry.get("seq")
+        if type(raw_seq) is int and raw_seq >= 0:
+            return raw_seq, None
+        return None, "INVALID_SIGNAL_SEQ"
+    if "signal" in data:
+        signal_obj = data.get("signal")
+        if type(signal_obj) is not dict:
+            return None, "INVALID_SIGNAL_RESPONSE"
+        raw_seq = signal_obj.get("seq")
+        if type(raw_seq) is int and raw_seq >= 0:
+            return raw_seq, None
+        return None, "INVALID_SIGNAL_SEQ"
+    if "seq" in data:
+        raw_seq = data.get("seq")
+        if type(raw_seq) is int and raw_seq >= 0:
+            return raw_seq, None
+        return None, "INVALID_SIGNAL_SEQ"
+    return None, "MISSING_SIGNAL_SEQ"
+
+
 def extract_room_seq(data: Any, room_id: str) -> int:
     """Extract current non-negative integer ``seq`` for ``room_id`` from a Worker snapshot.
 
-    Supports canonical ``worker.js`` snapshots (``{"rooms": {room_id: {"seq": N}}}``)
-    and defensively falls back to ``{"signal": {"seq": N}}`` or top-level ``{"seq": N}``.
-    Returns ``0`` when absent or malformed.
+    Returns ``0`` when absent or malformed. Prefer ``parse_room_seq()`` when callers
+    must distinguish valid ``seq=0`` from missing or invalid payloads.
     """
-    if not isinstance(data, dict):
-        return 0
-    norm_room = _normalize_room_id(room_id)
-    rooms = data.get("rooms")
-    if isinstance(rooms, dict):
-        entry = rooms.get(norm_room)
-        if isinstance(entry, dict):
-            raw_seq = entry.get("seq")
-            if type(raw_seq) is int and raw_seq >= 0:
-                return raw_seq
-    signal_obj = data.get("signal")
-    if isinstance(signal_obj, dict):
-        raw_seq = signal_obj.get("seq")
-        if type(raw_seq) is int and raw_seq >= 0:
-            return raw_seq
-    raw_seq = data.get("seq")
-    if type(raw_seq) is int and raw_seq >= 0:
-        return raw_seq
-    return 0
+    seq, err = parse_room_seq(data, room_id)
+    return seq if err is None and seq is not None else 0
 
 
 @dataclass(frozen=True)
@@ -212,7 +273,7 @@ class CfSignalClient:
         self.user_agent = validate_user_agent(user_agent)
         self._write_token = write_token.strip() if isinstance(write_token, str) and write_token.strip() else None
         self.timeout_s = float(timeout_s)
-        self._urlopen = urlopen or urllib.request.urlopen
+        self._urlopen = urlopen or _default_urlopen
 
     def __repr__(self) -> str:
         return (
@@ -262,7 +323,23 @@ class CfSignalClient:
                         etag=etag,
                         error_code="RESPONSE_TOO_LARGE",
                     )
+                if 300 <= status < 400 and status != 304:
+                    return SignalClientResult(
+                        ok=False,
+                        status_code=status,
+                        decision="ERROR",
+                        etag=etag,
+                        error_code="REDIRECT_REFUSED",
+                    )
                 parsed = json.loads(raw.decode("utf-8"), parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c))) if raw else {}
+                if type(parsed) is not dict:
+                    return SignalClientResult(
+                        ok=False,
+                        status_code=status,
+                        decision="ERROR",
+                        etag=etag,
+                        error_code="INVALID_SIGNAL_RESPONSE",
+                    )
                 decision = str(parsed.get("decision") or ("OK" if 200 <= status < 300 else "ERROR"))
                 return SignalClientResult(
                     ok=200 <= status < 300,
@@ -276,12 +353,28 @@ class CfSignalClient:
             resp_headers = getattr(exc, "headers", {}) or {}
             etag = resp_headers.get("ETag")
             if status == 304:
+                try:
+                    exc.close()
+                except Exception:
+                    pass
                 return SignalClientResult(
                     ok=True,
                     status_code=304,
                     decision="NOT_MODIFIED",
                     etag=etag,
                     not_modified=True,
+                )
+            if status in _REDIRECT_STATUS_CODES or (300 <= status < 400):
+                try:
+                    exc.close()
+                except Exception:
+                    pass
+                return SignalClientResult(
+                    ok=False,
+                    status_code=status,
+                    decision="ERROR",
+                    etag=etag,
+                    error_code="REDIRECT_REFUSED",
                 )
             err_code = f"HTTP_{status}"
             try:
@@ -370,13 +463,45 @@ class CfSignalClient:
                 not_modified=True,
                 advanced=False,
             )
-        seq = extract_room_seq(res.data, room_id)
+        seq, parse_err = parse_room_seq(res.data, room_id)
+        if parse_err is not None or seq is None:
+            return SignalPollResult(
+                ok=False,
+                decision="ERROR",
+                seq=last_seq,
+                etag=last_etag,
+                status_code=res.status_code,
+                not_modified=False,
+                advanced=False,
+                error_code=parse_err or "INVALID_SIGNAL_RESPONSE",
+            )
+        # Preserve monotonic high-water (seq, etag): never regress on stale-cache reads.
+        if last_seq is not None and seq < last_seq:
+            return SignalPollResult(
+                ok=True,
+                decision="IDLE",
+                seq=last_seq,
+                etag=last_etag,
+                status_code=res.status_code,
+                not_modified=False,
+                advanced=False,
+            )
+        if last_seq is not None and seq == last_seq:
+            return SignalPollResult(
+                ok=True,
+                decision="IDLE",
+                seq=last_seq,
+                etag=res.etag or last_etag,
+                status_code=res.status_code,
+                not_modified=False,
+                advanced=False,
+            )
         advanced = seq > last_seq if last_seq is not None else seq > 0
         return SignalPollResult(
             ok=True,
             decision="ADVANCE" if advanced else "IDLE",
             seq=seq,
-            etag=res.etag,
+            etag=res.etag if advanced or last_etag is None else (res.etag or last_etag),
             status_code=res.status_code,
             not_modified=False,
             advanced=advanced,

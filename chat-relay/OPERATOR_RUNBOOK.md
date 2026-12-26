@@ -1,6 +1,6 @@
 # CrewStew (formerly CrewSwitchboard / LDW Relay) — Operator Runbook & Pre-Admission Checklist
 
-**Status:** Internal development baseline (**Releases A–AF + PRs `#398`–`#439`**, zero external deps, `$0` spend, **live `ldw-beats-01` (`d5e1eebb`) & CF Signal Worker; Grokbot webhook disabled-by-default**).  
+**Status:** Internal development baseline (**Releases A–AF + PRs `#398`–`#440` + TR-fix PR**, zero external deps, `$0` spend, **live `ldw-beats-01` at `8ef0276` (`GROKBOT_WEBHOOK_ENABLED=true`, `active`, `ok: true`, `29/29` modules, `READY_READ_ONLY`, verified 2026-12-26 00:20 ET) & CF Signal Worker**).  
 **Owner action checklist:** See [`OWNER_STEPS.md`](OWNER_STEPS.md) for the two 1-command setup scripts.
 
 Use this runbook when verifying `chat-relay/` locally, on `ldw-beats-01`, or before admitting a Stage 3 pilot surface.
@@ -105,5 +105,8 @@ PYTHONPATH=chat-relay python3 chat-relay/health_report.py --check-backup-dir /pa
 ## 6. Reconciliation & Rollback Rules
 
 - **Unknown outcome (`HOLD`):** Never blind-resend on timeout, partial commit, or witness mismatch (`cf_signal_client.py` returns `HOLD_UNKNOWN_TIMEOUT` with zero retries). Reconcile exact `message_id` / `event_id` / `seq` first.
+- **Redirects refused:** Both `cf_signal_client.py` and `grokbot_webhook.py` use `_NoRedirectHandler` and fail closed with `REDIRECT_REFUSED` on `301`/`302`/`303`/`307`/`308` without retrying or forwarding `Authorization: Bearer` headers.
+- **Monotonic checkpoint:** `CfSignalClient.poll_room_once()` retains the highest observed `(seq, etag)` on stale-cache reads and returns structured `ERROR` on malformed/missing room payloads without lowering `last_seq`.
+- **Single-path cutover & Agent Relay retirement:** Do **not** retire Agent Relay `get_event` silently. Retirement requires a verified receiver-side CrewStew webhook/API path (authorized receiver readback, `eventId`/`messageId` idempotency, replay suppression across restart, and fresh author-excluded IR). Keep only one live wake trigger path active; roll back to `poll_only` (`wake_authority="NONE"`) and prior transport on failure.
 - **DLQ triage:** Inspect FIFO entries with `DeadLetterQueue.list_items()` and `quarantine_summary()`.
 - **Deferred items:** Rerun & Tailscale ACL remain deferred until separately scheduled.
