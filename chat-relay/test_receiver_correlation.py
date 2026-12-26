@@ -762,5 +762,45 @@ class ReceiverCorrelationTests(unittest.TestCase):
                 ReceiverCorrelationStore(bad_unknown)
             self.assertEqual(ctx.exception.code, "CORRELATION_PRUNED_DUPLICATE_COUNT_INVALID")
 
+    def test_known_new_cannot_bypass_legacy_tombstone_or_prove_pruned_newness(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            legacy = Path(tmp) / "legacy_pruned.json"
+            digest = hash_event_id("evt-legacy-retained")
+            legacy.write_text(
+                json.dumps({
+                    "schema": CORRELATION_SCHEMA,
+                    "updated_at": 1_798_260_400.0,
+                    "records": {},
+                    "tombstones": {
+                        digest: {
+                            "evicted_at": 1_798_260_390.0,
+                            "replay_until": 1_798_260_450.0,
+                            "terminal_status": "COMPLETED",
+                        }
+                    },
+                    "history_pruned_through": 1_798_260_350.0,
+                    "pruned_tombstone_count": 1,
+                    "pruned_duplicate_total": 0,
+                    "pruned_duplicate_count_unknown": 1,
+                }),
+                encoding="utf-8",
+            )
+            if os.name == "posix":
+                os.chmod(legacy, 0o600)
+            store = ReceiverCorrelationStore(legacy, clock=lambda: 1_798_260_400.0)
+            # Even with known_new=True, a retained legacy tombstone blocks re-admission.
+            with self.assertRaises(RelayError) as ctx:
+                store.record_receipt("evt-legacy-retained", known_new=True)
+            self.assertEqual(ctx.exception.code, "CORRELATION_REPLAY_TOMBSTONED")
+            # Absent ID with pruned history still fails closed when known_new=False.
+            with self.assertRaises(RelayError) as ctx:
+                store.record_receipt("evt-absent-unknown")
+            self.assertEqual(ctx.exception.code, "CORRELATION_HISTORY_EXHAUSTED")
+            self.assertEqual(
+                store.evaluate_recovery_state("evt-absent-unknown", sender_dispatched=False)["classification"],
+                RECOVERY_HISTORY_EXHAUSTED_HOLD,
+            )
+
+
 if __name__ == "__main__":
     unittest.main()
