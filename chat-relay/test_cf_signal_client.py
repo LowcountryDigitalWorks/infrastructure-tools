@@ -241,7 +241,7 @@ class CfSignalClientTests(unittest.TestCase):
 
         buf = io.StringIO()
         with mock.patch.dict(os.environ, {"LDW_SIGNAL_WRITE_TOKEN": secret}, clear=False), mock.patch(
-            "urllib.request.urlopen", side_effect=fake_open
+            "cf_signal_client._default_urlopen", side_effect=fake_open
         ), redirect_stdout(buf):
             rc = cf_signal_client.main(
                 ["--url", "https://relay.example.workers.dev", "--format", "json", "poke", "pilot-room"]
@@ -272,7 +272,7 @@ class CfSignalClientTests(unittest.TestCase):
 
         buf2 = io.StringIO()
         with mock.patch.dict(os.environ, {"LDW_SIGNAL_WRITE_TOKEN": "tok-temp"}, clear=False), mock.patch(
-            "urllib.request.urlopen", side_effect=fake_get_timeout
+            "cf_signal_client._default_urlopen", side_effect=fake_get_timeout
         ), redirect_stdout(buf2):
             rc2 = cf_signal_client.main(
                 ["--url", "https://relay.example.workers.dev", "--format", "json", "poke", "pilot-room"]
@@ -389,6 +389,147 @@ class CfSignalClientTests(unittest.TestCase):
         self.assertEqual(p4.decision, "ERROR")
         self.assertEqual(p4.status_code, 403)
         self.assertEqual(p4.seq, 1)
+
+    def test_poll_room_once_monotonic_high_water_on_stale_cache(self) -> None:
+        """Stale-cache seq=1 after seq=2 must NOT lower seq/etag or re-emit ADVANCE/2."""
+        responses = iter([
+            _FakeResponse(
+                200,
+                {"contract_version": "v0", "rooms": {"pilot-room": {"seq": 1}}},
+                headers={"ETag": '"etag-1"'},
+            ),
+            _FakeResponse(
+                200,
+                {"contract_version": "v0", "rooms": {"pilot-room": {"seq": 2}}},
+                headers={"ETag": '"etag-2"'},
+            ),
+            urllib.error.HTTPError("https://relay.example.workers.dev/signal/pilot-room", 304, "Not Modified", Message(), None),
+            _FakeResponse(
+                200,
+                {"contract_version": "v0", "rooms": {"pilot-room": {"seq": 3}}},
+                headers={"ETag": '"etag-3"'},
+            ),
+        ])
+
+        def fake_open(req, timeout=10.0):
+            nxt = next(responses)
+            if isinstance(nxt, BaseException):
+                raise nxt
+            return nxt
+
+        client = cf_signal_client.CfSignalClient(
+            "https://relay.example.workers.dev",
+            user_agent="CrewStewPoller/0.1",
+            urlopen=fake_open,
+        )
+        # Start at persisted checkpoint (seq=2, etag='"etag-2"').
+        last_seq = 2
+        last_etag = '"etag-2"'
+
+        stale = client.poll_room_once("pilot-room", last_etag=last_etag, last_seq=last_seq)
+        self.assertTrue(stale.ok)
+        self.assertEqual(stale.decision, "IDLE")
+        self.assertFalse(stale.advanced)
+        self.assertEqual(stale.seq, 2)
+        self.assertEqual(stale.etag, '"etag-2"')
+        last_seq, last_etag = stale.seq, stale.etag
+
+        settled = client.poll_room_once("pilot-room", last_etag=last_etag, last_seq=last_seq)
+        self.assertTrue(settled.ok)
+        self.assertEqual(settled.decision, "IDLE")
+        self.assertFalse(settled.advanced)
+        self.assertEqual(settled.seq, 2)
+        self.assertEqual(settled.etag, '"etag-2"')
+        last_seq, last_etag = settled.seq, settled.etag
+
+        not_mod = client.poll_room_once("pilot-room", last_etag=last_etag, last_seq=last_seq)
+        self.assertTrue(not_mod.ok)
+        self.assertEqual(not_mod.decision, "IDLE")
+        self.assertTrue(not_mod.not_modified)
+        self.assertEqual(not_mod.seq, 2)
+        self.assertEqual(not_mod.etag, '"etag-2"')
+        last_seq, last_etag = not_mod.seq, not_mod.etag
+
+        adv = client.poll_room_once("pilot-room", last_etag=last_etag, last_seq=last_seq)
+        self.assertTrue(adv.ok)
+        self.assertEqual(adv.decision, "ADVANCE")
+        self.assertTrue(adv.advanced)
+        self.assertEqual(adv.seq, 3)
+        self.assertEqual(adv.etag, '"etag-3"')
+
+    def test_poll_room_once_malformed_and_missing_target_fail_closed(self) -> None:
+        bad_payloads = [
+            (["not", "an", "object"], "INVALID_SIGNAL_RESPONSE"),
+            ({"rooms": {}}, "ROOM_NOT_FOUND"),
+            ({"rooms": {"pilot-room": "bad"}}, "INVALID_SIGNAL_RESPONSE"),
+            ({"rooms": {"pilot-room": {"seq": "2"}}}, "INVALID_SIGNAL_SEQ"),
+            ({"rooms": {"pilot-room": {"seq": True}}}, "INVALID_SIGNAL_SEQ"),
+            ({"rooms": {"pilot-room": {"seq": -1}}}, "INVALID_SIGNAL_SEQ"),
+            ({"unexpected": 1}, "MISSING_SIGNAL_SEQ"),
+        ]
+        for payload, expected_err in bad_payloads:
+            with self.subTest(payload=payload):
+                client = cf_signal_client.CfSignalClient(
+                    "https://relay.example.workers.dev",
+                    urlopen=lambda req, timeout=10.0, p=payload: _FakeResponse(200, p, headers={"ETag": '"bad"'}),
+                )
+                res = client.poll_room_once("pilot-room", last_etag='"etag-5"', last_seq=5)
+                self.assertFalse(res.ok)
+                self.assertEqual(res.decision, "ERROR")
+                self.assertFalse(res.advanced)
+                self.assertEqual(res.seq, 5)
+                self.assertEqual(res.etag, '"etag-5"')
+                self.assertEqual(res.error_code, expected_err)
+
+    def test_redirects_refused_without_forwarding_auth(self) -> None:
+        import http.server
+        import threading
+
+        seen_targets: list[tuple[str, str | None]] = []
+
+        class _RedirectServer(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args) -> None:  # noqa: A002
+                return
+
+            def do_POST(self) -> None:
+                seen_targets.append((self.path, self.headers.get("Authorization")))
+                if self.path.startswith("/signal/redirect-"):
+                    code = int(self.path.rsplit("-", 1)[1])
+                    self.send_response(code)
+                    self.send_header("Location", "/leaked-target")
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"decision":"EMIT"}')
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), _RedirectServer)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            client = cf_signal_client.CfSignalClient(
+                f"http://127.0.0.1:{port}",
+                write_token="synthetic-token-never-forwarded",
+            )
+            for code in (301, 302, 303, 307, 308):
+                with self.subTest(status=code):
+                    seen_targets.clear()
+                    res = client.post_poke(
+                        f"redirect-{code}",
+                        seq=1,
+                        changed_at="2026-12-26T00:00:00Z",
+                        event_type="message_persisted",
+                    )
+                    self.assertFalse(res.ok)
+                    self.assertEqual(res.status_code, code)
+                    self.assertEqual(res.error_code, "REDIRECT_REFUSED")
+                    self.assertEqual(len(seen_targets), 1)
+                    self.assertTrue(seen_targets[0][0].startswith(f"/signal/redirect-{code}"))
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2.0)
 
 if __name__ == "__main__":
     unittest.main()
