@@ -20,11 +20,22 @@ fixes (``#207#issuecomment-8089169462``):
   HTTP ``507`` (``CORRELATION_CAPACITY_EXHAUSTED``).
 - Evicted ``REPLY`` records transition into bounded, durable, digest-only
   tombstones carrying an explicit replay horizon (``evicted_at`` /
-  ``replay_until`` / ``terminal_status``). Replays and recovery lookups for
+  ``replay_until`` / ``terminal_status``) and the recorded ``duplicate_count``
+  (legacy tombstones missing that field load as ``None`` so unavailable is
+  never conflated with measured ``0``). Replays and recovery lookups for
   tombstoned digests fail closed rather than silently disappearing or
-  resetting to ``POST_DISPATCH_PENDING``. Tombstone capacity pruning only
-  drops expired tombstones and fails closed with ``507``
-  (``CORRELATION_TOMBSTONE_CAPACITY_EXHAUSTED``) when full of active ones.
+  resetting to ``POST_DISPATCH_PENDING``.
+- Tombstone capacity pruning only drops expired tombstones and fails closed
+  with ``507`` (``CORRELATION_TOMBSTONE_CAPACITY_EXHAUSTED``) when full of
+  active ones. Whenever expired tombstones are pruned, the store records a
+  durable monotonic ``history_pruned_through`` watermark,
+  ``pruned_tombstone_count``, and pruned duplicate totals. Once history has
+  been pruned, absent digests fail closed as ``HISTORY_EXHAUSTED_HOLD``
+  (``safe_to_rollback=False``, ``duplicate_count=None``) and
+  ``record_receipt`` refuses absent digests with ``409``
+  (``CORRELATION_HISTORY_EXHAUSTED``) unless the caller supplies explicit
+  ``known_new=True`` admission proof (which still never bypasses retained
+  records or tombstones).
 - Enforces monotonic stage timestamps (``stage_ts >= prior_stage_ts``),
   complete prerequisite stage history, and timestamp-envelope binding
   (``created_at == RECEIVED`` and ``updated_at >= latest stage``) both during
@@ -88,6 +99,7 @@ RECOVERY_POST_DISPATCH_IN_FLIGHT = "POST_DISPATCH_IN_FLIGHT"
 RECOVERY_POST_DISPATCH_TERMINAL = "POST_DISPATCH_TERMINAL"
 RECOVERY_TOMBSTONED_HOLD = "TOMBSTONED_HOLD"
 RECOVERY_HORIZON_EXPIRED_HOLD = "HORIZON_EXPIRED_HOLD"
+RECOVERY_HISTORY_EXHAUSTED_HOLD = "HISTORY_EXHAUSTED_HOLD"
 
 
 def _is_sha256_hex(value: Any) -> bool:
@@ -200,10 +212,21 @@ class ReceiverCorrelationStore:
         self._thread_lock = threading.Lock()
         self._records: dict[str, dict[str, Any]] = {}
         self._tombstones: dict[str, dict[str, Any]] = {}
+        self._history_pruned_through: float | None = None
+        self._pruned_tombstone_count = 0
+        self._pruned_duplicate_total = 0
+        self._pruned_duplicate_count_unknown = 0
 
         if self._path is not None and self._path.exists():
             with self._lock_context():
-                self._records, self._tombstones = self._load_unlocked(now=self._now())
+                (
+                    self._records,
+                    self._tombstones,
+                    self._history_pruned_through,
+                    self._pruned_tombstone_count,
+                    self._pruned_duplicate_total,
+                    self._pruned_duplicate_count_unknown,
+                ) = self._load_unlocked(now=self._now())
         elif self._path is not None and self._path.is_symlink():
             raise RelayError(403, "SYMLINK_REFUSED")
 
@@ -222,9 +245,24 @@ class ReceiverCorrelationStore:
         tombstones: dict[str, dict[str, Any]],
         *,
         now: float,
-    ) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+        history_pruned_through: float | None = None,
+        pruned_tombstone_count: int = 0,
+        pruned_duplicate_total: int = 0,
+        pruned_duplicate_count_unknown: int = 0,
+    ) -> tuple[
+        dict[str, dict[str, Any]],
+        dict[str, dict[str, Any]],
+        float | None,
+        int,
+        int,
+        int,
+    ]:
         next_records = records
         next_tombstones = dict(tombstones)
+        next_pruned_through = history_pruned_through
+        next_pruned_count = pruned_tombstone_count
+        next_pruned_dups = pruned_duplicate_total
+        next_pruned_unknown = pruned_duplicate_count_unknown
 
         if len(records) > self._max_records:
             need_to_evict = len(records) - self._max_records
@@ -246,6 +284,7 @@ class ReceiverCorrelationStore:
                     "evicted_at": now,
                     "replay_until": replay_until,
                     "terminal_status": rec["terminal_status"],
+                    "duplicate_count": rec["duplicate_count"],
                 }
             next_records = {
                 digest: rec for digest, rec in records.items() if digest not in evict_keys
@@ -261,14 +300,32 @@ class ReceiverCorrelationStore:
             if len(expired) < need_tomb_evict:
                 raise RelayError(507, "CORRELATION_TOMBSTONE_CAPACITY_EXHAUSTED")
             expired.sort(key=lambda item: (item[1]["replay_until"], item[0]))
-            expired_keys = {digest for digest, _ in expired[:need_tomb_evict]}
+            dropped = expired[:need_tomb_evict]
+            expired_keys = {digest for digest, _ in dropped}
+            max_dropped_until = max(tomb["replay_until"] for _, tomb in dropped)
+            if next_pruned_through is None or max_dropped_until > next_pruned_through:
+                next_pruned_through = max_dropped_until
+            next_pruned_count += len(dropped)
+            for _, tomb in dropped:
+                dc = tomb["duplicate_count"]
+                if dc is None:
+                    next_pruned_unknown += 1
+                else:
+                    next_pruned_dups += dc
             next_tombstones = {
                 digest: tomb
                 for digest, tomb in next_tombstones.items()
                 if digest not in expired_keys
             }
 
-        return next_records, next_tombstones
+        return (
+            next_records,
+            next_tombstones,
+            next_pruned_through,
+            next_pruned_count,
+            next_pruned_dups,
+            next_pruned_unknown,
+        )
 
     def _validate_record(self, digest: str, rec: Any) -> dict[str, Any]:
         if not _is_sha256_hex(digest):
@@ -339,10 +396,16 @@ class ReceiverCorrelationStore:
         terminal_status = tomb.get("terminal_status")
         if terminal_status not in TERMINAL_STATUSES:
             raise RelayError(400, "CORRELATION_TERMINAL_STATUS_INVALID")
+        raw_dup_count = tomb.get("duplicate_count", None)
+        if raw_dup_count is None:
+            dup_count: int | None = None
+        else:
+            dup_count = _validate_nonneg_int(raw_dup_count, "CORRELATION_DUPLICATE_COUNT_INVALID")
         return {
             "evicted_at": evicted_at,
             "replay_until": replay_until,
             "terminal_status": terminal_status,
+            "duplicate_count": dup_count,
         }
 
     def _check_tombstone_replay(
@@ -362,12 +425,19 @@ class ReceiverCorrelationStore:
         self,
         *,
         now: float,
-    ) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    ) -> tuple[
+        dict[str, dict[str, Any]],
+        dict[str, dict[str, Any]],
+        float | None,
+        int,
+        int,
+        int,
+    ]:
         assert self._path is not None
         if self._path.is_symlink():
             raise RelayError(403, "SYMLINK_REFUSED")
         if not self._path.exists():
-            return {}, {}
+            return {}, {}, None, 0, 0, 0
         raw = _read_regular_private_bytes(self._path)
         try:
             doc = json.loads(
@@ -387,6 +457,27 @@ class ReceiverCorrelationStore:
         raw_tombstones = doc.get("tombstones", {})
         if not isinstance(raw_tombstones, dict):
             raise RelayError(400, "CORRELATION_SCHEMA_INVALID")
+        raw_pruned_through = doc.get("history_pruned_through", None)
+        if raw_pruned_through is None:
+            pruned_through: float | None = None
+        else:
+            pruned_through = _validate_finite_timestamp(
+                raw_pruned_through, "CORRELATION_PRUNED_HORIZON_INVALID"
+            )
+        pruned_count = _validate_nonneg_int(
+            doc.get("pruned_tombstone_count", 0), "CORRELATION_PRUNED_COUNT_INVALID"
+        )
+        pruned_dups = _validate_nonneg_int(
+            doc.get("pruned_duplicate_total", 0), "CORRELATION_PRUNED_DUPLICATE_COUNT_INVALID"
+        )
+        pruned_unknown = _validate_nonneg_int(
+            doc.get("pruned_duplicate_count_unknown", 0),
+            "CORRELATION_PRUNED_DUPLICATE_COUNT_INVALID",
+        )
+        if pruned_count > 0 and pruned_through is None:
+            raise RelayError(400, "CORRELATION_PRUNED_HORIZON_INVALID")
+        if pruned_unknown > pruned_count:
+            raise RelayError(400, "CORRELATION_PRUNED_DUPLICATE_COUNT_INVALID")
         parsed_records = {
             digest: self._validate_record(digest, rec)
             for digest, rec in raw_records.items()
@@ -397,7 +488,15 @@ class ReceiverCorrelationStore:
         }
         if any(digest in parsed_records for digest in parsed_tombstones):
             raise RelayError(400, "CORRELATION_TOMBSTONE_CONFLICT")
-        return self._prune_unlocked(parsed_records, parsed_tombstones, now=now)
+        return self._prune_unlocked(
+            parsed_records,
+            parsed_tombstones,
+            now=now,
+            history_pruned_through=pruned_through,
+            pruned_tombstone_count=pruned_count,
+            pruned_duplicate_total=pruned_dups,
+            pruned_duplicate_count_unknown=pruned_unknown,
+        )
 
     def _save_unlocked(
         self,
@@ -405,6 +504,10 @@ class ReceiverCorrelationStore:
         tombstones: dict[str, dict[str, Any]],
         *,
         now: float,
+        history_pruned_through: float | None,
+        pruned_tombstone_count: int,
+        pruned_duplicate_total: int,
+        pruned_duplicate_count_unknown: int,
     ) -> None:
         assert self._path is not None
         payload = {
@@ -413,6 +516,10 @@ class ReceiverCorrelationStore:
             "max_records": self._max_records,
             "max_tombstones": self._max_tombstones,
             "tombstone_ttl_s": self._tombstone_ttl_s,
+            "history_pruned_through": history_pruned_through,
+            "pruned_tombstone_count": pruned_tombstone_count,
+            "pruned_duplicate_total": pruned_duplicate_total,
+            "pruned_duplicate_count_unknown": pruned_duplicate_count_unknown,
             "records": dict(sorted(records.items())),
             "tombstones": dict(sorted(tombstones.items())),
         }
@@ -446,28 +553,100 @@ class ReceiverCorrelationStore:
                     digest: dict(tomb)
                     for digest, tomb in self._tombstones.items()
                 }
-                result = fn(records, tombstones, now)
-                records, tombstones = self._prune_unlocked(records, tombstones, now=now)
+                pruned_through = self._history_pruned_through
+                pruned_count = self._pruned_tombstone_count
+                pruned_dups = self._pruned_duplicate_total
+                pruned_unknown = self._pruned_duplicate_count_unknown
+                result = fn(records, tombstones, now, pruned_through)
+                (
+                    records,
+                    tombstones,
+                    pruned_through,
+                    pruned_count,
+                    pruned_dups,
+                    pruned_unknown,
+                ) = self._prune_unlocked(
+                    records,
+                    tombstones,
+                    now=now,
+                    history_pruned_through=pruned_through,
+                    pruned_tombstone_count=pruned_count,
+                    pruned_duplicate_total=pruned_dups,
+                    pruned_duplicate_count_unknown=pruned_unknown,
+                )
                 self._records = records
                 self._tombstones = tombstones
+                self._history_pruned_through = pruned_through
+                self._pruned_tombstone_count = pruned_count
+                self._pruned_duplicate_total = pruned_dups
+                self._pruned_duplicate_count_unknown = pruned_unknown
                 return result
             with self._lock_context():
-                records, tombstones = self._load_unlocked(now=now)
-                result = fn(records, tombstones, now)
-                records, tombstones = self._prune_unlocked(records, tombstones, now=now)
-                self._save_unlocked(records, tombstones, now=now)
+                (
+                    records,
+                    tombstones,
+                    pruned_through,
+                    pruned_count,
+                    pruned_dups,
+                    pruned_unknown,
+                ) = self._load_unlocked(now=now)
+                result = fn(records, tombstones, now, pruned_through)
+                (
+                    records,
+                    tombstones,
+                    pruned_through,
+                    pruned_count,
+                    pruned_dups,
+                    pruned_unknown,
+                ) = self._prune_unlocked(
+                    records,
+                    tombstones,
+                    now=now,
+                    history_pruned_through=pruned_through,
+                    pruned_tombstone_count=pruned_count,
+                    pruned_duplicate_total=pruned_dups,
+                    pruned_duplicate_count_unknown=pruned_unknown,
+                )
+                self._save_unlocked(
+                    records,
+                    tombstones,
+                    now=now,
+                    history_pruned_through=pruned_through,
+                    pruned_tombstone_count=pruned_count,
+                    pruned_duplicate_total=pruned_dups,
+                    pruned_duplicate_count_unknown=pruned_unknown,
+                )
                 self._records = records
                 self._tombstones = tombstones
+                self._history_pruned_through = pruned_through
+                self._pruned_tombstone_count = pruned_count
+                self._pruned_duplicate_total = pruned_dups
+                self._pruned_duplicate_count_unknown = pruned_unknown
                 return result
 
-    def record_receipt(self, event_id: str) -> CorrelationReceipt:
-        """Record webhook receipt or increment ``duplicate_count`` on replay."""
+    def record_receipt(
+        self,
+        event_id: str,
+        *,
+        known_new: bool = False,
+    ) -> CorrelationReceipt:
+        """Record webhook receipt or increment ``duplicate_count`` on replay.
+
+        Once expired tombstones have been pruned (``history_pruned_through`` is
+        not ``None``), an absent ``event_id`` is ambiguous and fails closed with
+        ``409 CORRELATION_HISTORY_EXHAUSTED`` unless the caller supplies
+        explicit ``known_new=True`` admission proof. Retained records and
+        tombstones are always checked first regardless of ``known_new``.
+        """
+        if type(known_new) is not bool:
+            raise RelayError(400, "INVALID_KNOWN_NEW_FLAG")
         digest = hash_event_id(event_id)
 
         def _op(
             records: dict[str, dict[str, Any]],
             tombstones: dict[str, dict[str, Any]],
             now: float,
+            pruned_through: float | None,
         ) -> CorrelationReceipt:
             self._check_tombstone_replay(tombstones, digest, now)
             existing = records.get(digest)
@@ -475,6 +654,8 @@ class ReceiverCorrelationStore:
                 existing["duplicate_count"] += 1
                 existing["updated_at"] = max(existing["updated_at"], now)
                 return self._receipt(digest, existing, duplicate=True)
+            if pruned_through is not None and not known_new:
+                raise RelayError(409, "CORRELATION_HISTORY_EXHAUSTED")
             rec: dict[str, Any] = {
                 "stage": STAGE_RECEIVED,
                 "duplicate_count": 0,
@@ -510,6 +691,7 @@ class ReceiverCorrelationStore:
             records: dict[str, dict[str, Any]],
             tombstones: dict[str, dict[str, Any]],
             now: float,
+            _pruned_through: float | None,
         ) -> CorrelationReceipt:
             self._check_tombstone_replay(tombstones, digest, now)
             rec = records.get(digest)
@@ -540,21 +722,53 @@ class ReceiverCorrelationStore:
         self,
         *,
         now: float,
-    ) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    ) -> tuple[
+        dict[str, dict[str, Any]],
+        dict[str, dict[str, Any]],
+        float | None,
+        int,
+        int,
+        int,
+    ]:
         if self._path is not None:
             with self._lock_context():
-                records, tombstones = self._load_unlocked(now=now)
+                (
+                    records,
+                    tombstones,
+                    pruned_through,
+                    pruned_count,
+                    pruned_dups,
+                    pruned_unknown,
+                ) = self._load_unlocked(now=now)
                 self._records = records
                 self._tombstones = tombstones
-                return records, tombstones
-        return self._records, self._tombstones
+                self._history_pruned_through = pruned_through
+                self._pruned_tombstone_count = pruned_count
+                self._pruned_duplicate_total = pruned_dups
+                self._pruned_duplicate_count_unknown = pruned_unknown
+                return (
+                    records,
+                    tombstones,
+                    pruned_through,
+                    pruned_count,
+                    pruned_dups,
+                    pruned_unknown,
+                )
+        return (
+            self._records,
+            self._tombstones,
+            self._history_pruned_through,
+            self._pruned_tombstone_count,
+            self._pruned_duplicate_total,
+            self._pruned_duplicate_count_unknown,
+        )
 
     def get_receipt(self, event_id: str) -> CorrelationReceipt | None:
         """Read correlation status for ``event_id`` without mutating state."""
         digest = hash_event_id(event_id)
         now = self._now()
         with self._thread_lock:
-            records, _ = self._read_state_unlocked(now=now)
+            records, _, _, _, _, _ = self._read_state_unlocked(now=now)
             rec = records.get(digest)
             if rec is None:
                 return None
@@ -567,7 +781,14 @@ class ReceiverCorrelationStore:
         digest = hash_event_id(event_id)
         now = self._now()
         with self._thread_lock:
-            records, tombstones = self._read_state_unlocked(now=now)
+            (
+                records,
+                tombstones,
+                pruned_through,
+                pruned_count,
+                _pruned_dups,
+                _pruned_unknown,
+            ) = self._read_state_unlocked(now=now)
             rec = records.get(digest)
             tomb = tombstones.get(digest)
 
@@ -583,7 +804,17 @@ class ReceiverCorrelationStore:
                     "stage": STAGE_REPLY,
                     "terminal_status": tomb["terminal_status"],
                     "replay_until": tomb["replay_until"],
-                    "duplicate_count": 0,
+                    "duplicate_count": tomb["duplicate_count"],
+                }
+            if pruned_through is not None:
+                return {
+                    "classification": RECOVERY_HISTORY_EXHAUSTED_HOLD,
+                    "safe_to_rollback": False,
+                    "safe_to_blind_retry": False,
+                    "stage": None,
+                    "duplicate_count": None,
+                    "history_pruned_through": pruned_through,
+                    "pruned_tombstone_count": pruned_count,
                 }
             if not sender_dispatched:
                 return {
@@ -620,12 +851,27 @@ class ReceiverCorrelationStore:
         """Return redacted aggregate metrics (no digests or raw event IDs)."""
         now = self._now()
         with self._thread_lock:
-            records, tombstones = self._read_state_unlocked(now=now)
+            (
+                records,
+                tombstones,
+                pruned_through,
+                pruned_count,
+                pruned_dups,
+                pruned_unknown,
+            ) = self._read_state_unlocked(now=now)
             stage_counts = {stage: 0 for stage in STAGE_ORDER}
             total_duplicates = 0
             for rec in records.values():
                 stage_counts[rec["stage"]] += 1
                 total_duplicates += rec["duplicate_count"]
+            tombstone_duplicates = 0
+            tombstone_dup_unknown = 0
+            for tomb in tombstones.values():
+                dc = tomb["duplicate_count"]
+                if dc is None:
+                    tombstone_dup_unknown += 1
+                else:
+                    tombstone_duplicates += dc
             return {
                 "schema": CORRELATION_SCHEMA,
                 "record_count": len(records),
@@ -633,6 +879,12 @@ class ReceiverCorrelationStore:
                 "max_tombstones": self._max_tombstones,
                 "tombstone_ttl_s": self._tombstone_ttl_s,
                 "total_duplicates": total_duplicates,
+                "tombstone_duplicates": tombstone_duplicates,
+                "tombstone_duplicate_count_unknown": tombstone_dup_unknown,
+                "history_pruned_through": pruned_through,
+                "pruned_tombstone_count": pruned_count,
+                "pruned_duplicate_total": pruned_dups,
+                "pruned_duplicate_count_unknown": pruned_unknown,
                 "stage_counts": stage_counts,
                 "persisted": self._path is not None,
             }

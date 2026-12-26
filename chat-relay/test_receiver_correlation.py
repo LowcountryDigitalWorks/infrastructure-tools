@@ -15,6 +15,7 @@ if str(HERE) not in sys.path:
 
 from receiver_correlation import (
     CORRELATION_SCHEMA,
+    RECOVERY_HISTORY_EXHAUSTED_HOLD,
     RECOVERY_HORIZON_EXPIRED_HOLD,
     RECOVERY_POST_DISPATCH_IN_FLIGHT,
     RECOVERY_POST_DISPATCH_PENDING,
@@ -570,6 +571,196 @@ class ReceiverCorrelationTests(unittest.TestCase):
                 ReceiverCorrelationStore(extra_path)
             self.assertEqual(ctx.exception.code, "CORRELATION_STAGE_HISTORY_INVALID")
 
+
+    def test_post_expiry_pruning_fails_closed_and_preserves_duplicate_count(self) -> None:
+        now = [1_798_260_300.0]
+
+        def clock() -> float:
+            return now[0]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "post_horizon.json"
+            store = ReceiverCorrelationStore(
+                path,
+                max_records=1,
+                max_tombstones=1,
+                tombstone_ttl_s=60.0,
+                clock=clock,
+            )
+            # Replay evt-first once so duplicate_count == 1 before eviction.
+            r0 = store.record_receipt("evt-first")
+            self.assertEqual(r0.duplicate_count, 0)
+            r_dup = store.record_receipt("evt-first")
+            self.assertEqual(r_dup.duplicate_count, 1)
+            for stage, kw in (
+                (STAGE_ACK, {}),
+                (STAGE_START, {}),
+                (STAGE_TERMINAL, {"terminal_status": "COMPLETED"}),
+                (STAGE_REPLY, {}),
+            ):
+                now[0] += 1.0
+                store.advance_stage("evt-first", stage, **kw)
+
+            # Evict evt-first into tombstone by admitting evt-second.
+            now[0] += 1.0
+            store.record_receipt("evt-second")
+            restarted = ReceiverCorrelationStore(
+                path,
+                max_records=1,
+                max_tombstones=1,
+                tombstone_ttl_s=60.0,
+                clock=clock,
+            )
+            tomb_state = restarted.evaluate_recovery_state("evt-first", sender_dispatched=False)
+            self.assertEqual(tomb_state["classification"], RECOVERY_TOMBSTONED_HOLD)
+            self.assertEqual(tomb_state["duplicate_count"], 1)
+            self.assertEqual(restarted.summary()["tombstone_duplicates"], 1)
+            self.assertEqual(restarted.summary()["tombstone_duplicate_count_unknown"], 0)
+            self.assertIsNone(restarted.summary()["history_pruned_through"])
+
+            # Complete evt-second through REPLY, advance past evt-first TTL, and admit evt-third
+            # so expired evt-first tombstone is pruned durably.
+            for stage, kw in (
+                (STAGE_ACK, {}),
+                (STAGE_START, {}),
+                (STAGE_TERMINAL, {"terminal_status": "COMPLETED"}),
+                (STAGE_REPLY, {}),
+            ):
+                now[0] += 1.0
+                restarted.advance_stage("evt-second", stage, **kw)
+            now[0] += 61.0
+            restarted.record_receipt("evt-third")
+
+            # Restart and verify pruned history disposition fails closed for evt-first.
+            after_prune = ReceiverCorrelationStore(
+                path,
+                max_records=1,
+                max_tombstones=1,
+                tombstone_ttl_s=60.0,
+                clock=clock,
+            )
+            s = after_prune.summary()
+            self.assertIsNotNone(s["history_pruned_through"])
+            self.assertEqual(s["pruned_tombstone_count"], 1)
+            self.assertEqual(s["pruned_duplicate_total"], 1)
+            self.assertEqual(s["pruned_duplicate_count_unknown"], 0)
+
+            for dispatched in (False, True):
+                rec_state = after_prune.evaluate_recovery_state(
+                    "evt-first", sender_dispatched=dispatched
+                )
+                self.assertEqual(rec_state["classification"], RECOVERY_HISTORY_EXHAUSTED_HOLD)
+                self.assertFalse(rec_state["safe_to_rollback"])
+                self.assertFalse(rec_state["safe_to_blind_retry"])
+                self.assertIsNone(rec_state["duplicate_count"])
+                self.assertEqual(rec_state["pruned_tombstone_count"], 1)
+
+            # Re-admitting absent digest without known_new proof fails closed (409).
+            with self.assertRaises(RelayError) as ctx:
+                after_prune.record_receipt("evt-first")
+            self.assertEqual(ctx.exception.status, 409)
+            self.assertEqual(ctx.exception.code, "CORRELATION_HISTORY_EXHAUSTED")
+
+            # known_new=True still never bypasses retained tombstones or active records.
+            with self.assertRaises(RelayError) as ctx:
+                after_prune.record_receipt("evt-second", known_new=True)
+            self.assertEqual(ctx.exception.status, 409)
+            self.assertEqual(ctx.exception.code, "CORRELATION_REPLAY_TOMBSTONED")
+
+            dup_active = after_prune.record_receipt("evt-third", known_new=True)
+            self.assertTrue(dup_active.duplicate)
+            self.assertEqual(dup_active.duplicate_count, 1)
+
+            # Explicit known_new=True admits a genuinely new event after completing evt-third.
+            for stage, kw in (
+                (STAGE_ACK, {}),
+                (STAGE_START, {}),
+                (STAGE_TERMINAL, {"terminal_status": "COMPLETED"}),
+                (STAGE_REPLY, {}),
+            ):
+                now[0] += 1.0
+                after_prune.advance_stage("evt-third", stage, **kw)
+            # With max_tombstones=1 still holding unexpired evt-second, evicting evt-third hits 507;
+            # advance past evt-second TTL first.
+            now[0] += 61.0
+            fresh = after_prune.record_receipt("evt-fourth", known_new=True)
+            self.assertFalse(fresh.duplicate)
+            self.assertEqual(fresh.stage, STAGE_RECEIVED)
+            self.assertEqual(after_prune.summary()["pruned_tombstone_count"], 2)
+
+            # Invalid known_new flag rejected.
+            with self.assertRaises(RelayError) as ctx:
+                after_prune.record_receipt("evt-bad-flag", known_new="yes")  # type: ignore[arg-type]
+            self.assertEqual(ctx.exception.code, "INVALID_KNOWN_NEW_FLAG")
+
+    def test_legacy_tombstone_duplicate_count_is_unknown_and_corrupt_pruned_meta_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            digest = hash_event_id("evt-legacy")
+            legacy = Path(tmp) / "legacy.json"
+            legacy.write_text(
+                json.dumps({
+                    "schema": CORRELATION_SCHEMA,
+                    "updated_at": 1_798_260_400.0,
+                    "max_records": 2,
+                    "max_tombstones": 2,
+                    "tombstone_ttl_s": 60.0,
+                    "records": {},
+                    "tombstones": {
+                        digest: {
+                            "evicted_at": 1_798_260_390.0,
+                            "replay_until": 1_798_260_450.0,
+                            "terminal_status": "COMPLETED",
+                        }
+                    },
+                }),
+                encoding="utf-8",
+            )
+            if os.name == "posix":
+                os.chmod(legacy, 0o600)
+            store = ReceiverCorrelationStore(legacy, clock=lambda: 1_798_260_400.0)
+            state = store.evaluate_recovery_state("evt-legacy", sender_dispatched=False)
+            self.assertEqual(state["classification"], RECOVERY_TOMBSTONED_HOLD)
+            self.assertIsNone(state["duplicate_count"])
+            self.assertEqual(store.summary()["tombstone_duplicate_count_unknown"], 1)
+
+            # pruned_tombstone_count > 0 without history_pruned_through fails closed.
+            bad_horizon = Path(tmp) / "bad_horizon.json"
+            bad_horizon.write_text(
+                json.dumps({
+                    "schema": CORRELATION_SCHEMA,
+                    "updated_at": 1_798_260_400.0,
+                    "records": {},
+                    "tombstones": {},
+                    "history_pruned_through": None,
+                    "pruned_tombstone_count": 1,
+                }),
+                encoding="utf-8",
+            )
+            if os.name == "posix":
+                os.chmod(bad_horizon, 0o600)
+            with self.assertRaises(RelayError) as ctx:
+                ReceiverCorrelationStore(bad_horizon)
+            self.assertEqual(ctx.exception.code, "CORRELATION_PRUNED_HORIZON_INVALID")
+
+            # pruned_duplicate_count_unknown > pruned_tombstone_count fails closed.
+            bad_unknown = Path(tmp) / "bad_unknown.json"
+            bad_unknown.write_text(
+                json.dumps({
+                    "schema": CORRELATION_SCHEMA,
+                    "updated_at": 1_798_260_400.0,
+                    "records": {},
+                    "tombstones": {},
+                    "history_pruned_through": 1_798_260_350.0,
+                    "pruned_tombstone_count": 1,
+                    "pruned_duplicate_count_unknown": 2,
+                }),
+                encoding="utf-8",
+            )
+            if os.name == "posix":
+                os.chmod(bad_unknown, 0o600)
+            with self.assertRaises(RelayError) as ctx:
+                ReceiverCorrelationStore(bad_unknown)
+            self.assertEqual(ctx.exception.code, "CORRELATION_PRUNED_DUPLICATE_COUNT_INVALID")
 
 if __name__ == "__main__":
     unittest.main()
