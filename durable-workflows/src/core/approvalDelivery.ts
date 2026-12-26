@@ -11,7 +11,12 @@ export function isApprovalApplied(status: ApprovalRequestRecord["status"]): bool
 export function isApprovalAwaitingDelivery(
   status: ApprovalRequestRecord["status"],
 ): boolean {
-  return status === "accepted" || status === "dispatch_unknown";
+  return (
+    status === "accepted" ||
+    status === "dispatch_unknown" ||
+    status === "delivering" ||
+    status === "delivered"
+  );
 }
 
 export function expectedApprovalTokenHash(

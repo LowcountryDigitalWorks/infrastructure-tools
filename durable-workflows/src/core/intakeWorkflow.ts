@@ -273,10 +273,12 @@ export async function runIntakeWorkflow(
 export type InboundEventDisposition =
   | { kind: "start"; record: ProcessedEventRecord }
   | { kind: "retry_start"; record: ProcessedEventRecord }
-  | { kind: "duplicate"; record: ProcessedEventRecord };
+  | { kind: "duplicate"; record: ProcessedEventRecord }
+  | { kind: "hold"; record: ProcessedEventRecord };
 
 export function isWorkflowStartConfirmed(status: string): boolean {
-  return status === "started" || status === "accepted";
+  // Legacy "accepted" was written before a create was confirmed, so it is not proof of a start.
+  return status === "started";
 }
 
 async function findExistingInboundEvent(
@@ -348,7 +350,8 @@ export async function recordInboundEvent(
   if (inserted === "duplicate") {
     const raced = await findExistingInboundEvent(store, event, payloadSha256);
     if (!raced) {
-      return { kind: "duplicate", record };
+      // Insertion conflicted but no existing matching record could be read: hold, do not claim duplicate.
+      return { kind: "hold", record };
     }
     return dispositionForExisting(raced);
   }

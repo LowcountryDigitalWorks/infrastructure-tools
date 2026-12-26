@@ -385,7 +385,30 @@ export class D1WorkflowStore implements WorkflowStore {
       .prepare(
         `UPDATE approval_requests
          SET status = 'dispatch_unknown'
-         WHERE approval_id = ? AND status IN ('accepted', 'dispatch_unknown')`,
+         WHERE approval_id = ? AND status IN ('accepted', 'delivering', 'dispatch_unknown')`,
+      )
+      .bind(approvalId)
+      .run();
+  }
+
+  async claimApprovalDelivery(approvalId: string): Promise<boolean> {
+    const result = await this.db
+      .prepare(
+        `UPDATE approval_requests
+         SET status = 'delivering'
+         WHERE approval_id = ? AND status = 'accepted'`,
+      )
+      .bind(approvalId)
+      .run();
+    return (result.meta?.changes ?? 0) === 1;
+  }
+
+  async markApprovalDelivered(approvalId: string): Promise<void> {
+    await this.db
+      .prepare(
+        `UPDATE approval_requests
+         SET status = 'delivered'
+         WHERE approval_id = ? AND status = 'delivering'`,
       )
       .bind(approvalId)
       .run();
@@ -396,7 +419,7 @@ export class D1WorkflowStore implements WorkflowStore {
       .prepare(
         `UPDATE approval_requests
          SET status = 'applied', consumed_at = COALESCE(consumed_at, ?)
-         WHERE approval_id = ? AND status IN ('accepted', 'dispatch_unknown', 'applied', 'consumed')`,
+         WHERE approval_id = ? AND status IN ('accepted', 'delivering', 'delivered', 'dispatch_unknown', 'applied', 'consumed')`,
       )
       .bind(appliedAt, approvalId)
       .run();
@@ -406,7 +429,7 @@ export class D1WorkflowStore implements WorkflowStore {
     const result = await this.db
       .prepare(
         `SELECT * FROM approval_requests
-         WHERE status IN ('accepted', 'dispatch_unknown')`,
+         WHERE status IN ('accepted', 'dispatch_unknown', 'delivering', 'delivered')`,
       )
       .all<ApprovalRequestRecord>();
     return result.results.filter((record) =>

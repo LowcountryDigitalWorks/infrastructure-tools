@@ -234,9 +234,10 @@ describe("worker HTTP adapter", () => {
       store,
     );
     expect(first.status).toBe(200);
-    expect(second.status).toBe(409);
+    // Delivered over transport, but no application receipt exists yet: not applied, and no resend.
+    expect(second.status).toBe(503);
     expect(sent).toHaveLength(1);
-    expect((await store.getApprovalRequest(pair.approval_id))?.status).toBe("applied");
+    expect((await store.getApprovalRequest(pair.approval_id))?.status).toBe("delivered");
   });
 
   it("retries workflow start after a transient create failure instead of dropping intake", async () => {
@@ -281,6 +282,7 @@ describe("worker HTTP adapter", () => {
   it("correlates a lost create response when the instance already exists", async () => {
     const store = new InMemoryWorkflowStore();
     let attempts = 0;
+    const gets: string[] = [];
     const env = fakeEnv({
       async create(options) {
         attempts += 1;
@@ -289,8 +291,11 @@ describe("worker HTTP adapter", () => {
         }
         throw new Error("workflow instance already exists");
       },
-      async get() {
-        throw new Error("unused");
+      async get(id: string) {
+        gets.push(id);
+        return {
+          async sendEvent() {},
+        };
       },
     });
     const event = sampleEvent();
@@ -301,6 +306,7 @@ describe("worker HTTP adapter", () => {
     ).toBe("start_pending");
 
     const retry = await handleWebhook(await signedWebhookRequest(event), env, store);
+    expect(gets).toEqual(["evt_synth_001"]);
     expect(retry.status).toBe(200);
     expect(retry.headers.get("x-ldw-intake-status")).toBe("accepted");
     expect(
@@ -410,9 +416,11 @@ describe("worker HTTP adapter", () => {
       pair.approve_token,
       store,
     );
-    expect(retry.status).toBe(200);
-    expect(sent).toHaveLength(1);
-    expect((await store.getApprovalRequest(pair.approval_id))?.status).toBe("applied");
+    // dispatch_unknown may already have been delivered: no blind resend without an application receipt.
+    expect(retry.status).toBe(503);
+    expect(deliveries).toBe(1);
+    expect(sent).toHaveLength(0);
+    expect((await store.getApprovalRequest(pair.approval_id))?.status).toBe("dispatch_unknown");
 
     const replay = await handleApproval(
       new Request("https://example.invalid/approvals/token", { method: "POST" }),

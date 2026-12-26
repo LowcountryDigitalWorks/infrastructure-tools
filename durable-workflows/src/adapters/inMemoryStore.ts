@@ -211,10 +211,34 @@ export class InMemoryWorkflowStore implements WorkflowStore {
 
   async markApprovalDispatchUnknown(approvalId: string): Promise<void> {
     const current = this.approvals.get(approvalId);
-    if (!current || current.status === "applied" || current.status === "consumed") {
+    if (
+      !current ||
+      !["accepted", "delivering", "dispatch_unknown"].includes(current.status)
+    ) {
       return;
     }
     const updated = { ...current, status: "dispatch_unknown" as const };
+    this.approvals.set(approvalId, updated);
+    this.approvalsByWorkflow.set(updated.workflow_id, updated);
+  }
+
+  async claimApprovalDelivery(approvalId: string): Promise<boolean> {
+    const current = this.approvals.get(approvalId);
+    if (!current || current.status !== "accepted") {
+      return false;
+    }
+    const updated = { ...current, status: "delivering" as const };
+    this.approvals.set(approvalId, updated);
+    this.approvalsByWorkflow.set(updated.workflow_id, updated);
+    return true;
+  }
+
+  async markApprovalDelivered(approvalId: string): Promise<void> {
+    const current = this.approvals.get(approvalId);
+    if (!current || current.status !== "delivering") {
+      return;
+    }
+    const updated = { ...current, status: "delivered" as const };
     this.approvals.set(approvalId, updated);
     this.approvalsByWorkflow.set(updated.workflow_id, updated);
   }

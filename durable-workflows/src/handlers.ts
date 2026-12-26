@@ -12,6 +12,7 @@ import {
   type ApprovalEventPayload,
 } from "./core/intakeWorkflow.js";
 import { APPROVAL_EVENT_TYPE } from "./core/workflowContract.js";
+import { PROCESSED_EVENT_ACCEPTED_LEGACY } from "./core/types.js";
 import {
   FORMALOO_TOKEN_HEADER,
   parseFormalooWebhookPayload,
@@ -157,12 +158,21 @@ export async function handleWebhook(
   if (recorded.kind === "duplicate") {
     return emptyOk("duplicate-ignored");
   }
+  if (recorded.kind === "hold") {
+    return json({ error: "inbound_identity_unconfirmed" }, 500);
+  }
 
+  // A retry (start_pending or legacy accepted) reuses the originally stored payload and identity,
+  // never the latest inbound body.
+  const startParams =
+    recorded.kind === "retry_start"
+      ? processedEventToWorkflowParams(recorded.record)
+      : { rawBody, event: validation.event };
   const started = await startIntakeWorkflow(env, store, {
     workflowId: recorded.record.workflow_id,
     dedupeKey: recorded.record.dedupe_key,
-    rawBody,
-    event: validation.event,
+    rawBody: startParams.rawBody,
+    event: startParams.event,
   });
   if (!started.ok) {
     return json({ error: "workflow_create_failed" }, 500);
@@ -171,6 +181,15 @@ export async function handleWebhook(
     return emptyOk("accepted");
   }
   return emptyOk("accepted");
+}
+
+async function workflowInstanceExists(env: Env, workflowId: string): Promise<boolean> {
+  try {
+    const instance = await env.INTAKE_WORKFLOW.get(workflowId);
+    return Boolean(instance);
+  } catch {
+    return false;
+  }
 }
 
 async function startIntakeWorkflow(
@@ -196,8 +215,12 @@ async function startIntakeWorkflow(
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     if (/already exists|duplicate/i.test(message)) {
-      await store.updateProcessedEventStatus(input.dedupeKey, "started");
-      return { ok: true, alreadyExisted: true };
+      // Error text alone is not proof. Positively read the instance with this exact workflow id.
+      if (await workflowInstanceExists(env, input.workflowId)) {
+        await store.updateProcessedEventStatus(input.dedupeKey, "started");
+        return { ok: true, alreadyExisted: true };
+      }
+      return { ok: false };
     }
     return { ok: false };
   }
@@ -207,11 +230,22 @@ export async function recoverPendingIntakeStarts(
   env: Env,
   store: WorkflowStore = createStore(env),
 ): Promise<number> {
-  const pending = await store.listProcessedEventsByStatus("start_pending");
+  const pending = [
+    ...(await store.listProcessedEventsByStatus("start_pending")),
+    // Legacy accepted rows are reconciled, not assumed started.
+    ...(await store.listProcessedEventsByStatus(PROCESSED_EVENT_ACCEPTED_LEGACY)),
+  ];
   let recovered = 0;
   for (const record of pending) {
     if (isWorkflowStartConfirmed(record.status)) {
       continue;
+    }
+    if (record.status === PROCESSED_EVENT_ACCEPTED_LEGACY) {
+      if (await workflowInstanceExists(env, record.workflow_id)) {
+        await store.updateProcessedEventStatus(record.dedupe_key, "started");
+        recovered += 1;
+        continue;
+      }
     }
     const params = processedEventToWorkflowParams(record);
     const started = await startIntakeWorkflow(env, store, {
@@ -294,15 +328,37 @@ async function deliverAcceptedApproval(
     deliveredAt: string;
   },
 ): Promise<{ ok: true } | { ok: false }> {
-  const receipt = await store.getReceiptByWorkflowId(input.workflowId);
-  if (
-    approvalApplicationObserved({
+  const applicationObserved = async (): Promise<boolean> => {
+    const approval = await store.getApprovalRequest(input.approvalId);
+    // Correlate the stored approval id, workflow and decision before trusting the receipt.
+    if (
+      !approval ||
+      approval.approval_id !== input.approvalId ||
+      approval.workflow_id !== input.workflowId ||
+      approval.decision !== input.decision
+    ) {
+      return false;
+    }
+    const receipt = await store.getReceiptByWorkflowId(input.workflowId);
+    return approvalApplicationObserved({
       decision: input.decision,
       receiptStatus: receipt?.status ?? null,
-    })
-  ) {
+    });
+  };
+
+  if (await applicationObserved()) {
     await store.markApprovalApplied(input.approvalId, input.deliveredAt);
     return { ok: true };
+  }
+
+  // Durable delivery ownership. Only an approval still in "accepted" may be sent,
+  // and only by the single request that wins the accepted -> delivering transition.
+  // dispatch_unknown, delivering, and delivered are never blindly resent: the
+  // provider has no documented idempotent delivery, so they wait for a
+  // positively correlated application receipt (checked above and by reconciliation).
+  const claimed = await store.claimApprovalDelivery(input.approvalId);
+  if (!claimed) {
+    return { ok: false };
   }
 
   try {
@@ -319,7 +375,11 @@ async function deliverAcceptedApproval(
     return { ok: false };
   }
 
-  await store.markApprovalApplied(input.approvalId, input.deliveredAt);
+  // Transport success is delivery, not application.
+  await store.markApprovalDelivered(input.approvalId);
+  if (await applicationObserved()) {
+    await store.markApprovalApplied(input.approvalId, input.deliveredAt);
+  }
   return { ok: true };
 }
 

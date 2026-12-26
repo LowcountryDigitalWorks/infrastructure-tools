@@ -100,6 +100,8 @@ export const APPROVAL_REQUEST_STATUSES = [
   "pending",
   "accepted",
   "dispatch_unknown",
+  "delivering",
+  "delivered",
   "applied",
   "consumed",
   "expired",
@@ -108,7 +110,7 @@ export type ApprovalRequestStatus = (typeof APPROVAL_REQUEST_STATUSES)[number];
 
 export const PROCESSED_EVENT_START_PENDING = "start_pending";
 export const PROCESSED_EVENT_STARTED = "started";
-/** Legacy status written before start confirmation existed. Treat as started. */
+/** Legacy status written before start confirmation existed. Not proof of a created instance; reconcile before treating as started. */
 export const PROCESSED_EVENT_ACCEPTED_LEGACY = "accepted";
 
 export interface ApprovalRequestRecord {
@@ -245,6 +247,10 @@ export interface WorkflowStore {
     acceptedAt: string;
   }): Promise<AcceptApprovalResult>;
   markApprovalDispatchUnknown(approvalId: string): Promise<void>;
+  /** Durable delivery ownership: atomically moves accepted -> delivering. True only for the single owner. */
+  claimApprovalDelivery(approvalId: string): Promise<boolean>;
+  /** Transport returned successfully. delivering -> delivered. Not application. */
+  markApprovalDelivered(approvalId: string): Promise<void>;
   markApprovalApplied(approvalId: string, appliedAt: string): Promise<void>;
   listApprovalsAwaitingDelivery(): Promise<ApprovalRequestRecord[]>;
   insertReconciliationRun(record: ReconciliationRunRecord): Promise<void>;
