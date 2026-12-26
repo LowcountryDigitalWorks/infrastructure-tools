@@ -358,9 +358,13 @@ class OAuthTokenFamilyTracker:
         for digest in expired_codes:
             del self._codes[digest]
 
+        # Retain families (including rotated-refresh replay history and revoked state)
+        # through absolute_expires_at so purge_expired() never drops replay tombstones
+        # early and never invalidates an access token that verify_access_token() still
+        # accepts at the same clock timestamp (e.g. when access_ttl_s > refresh_ttl_s).
         expired_families = [
             fid for fid, fam in self._families.items()
-            if now >= fam.refresh_expires_at or now >= fam.absolute_expires_at
+            if now >= fam.absolute_expires_at
         ]
         for fid in expired_families:
             fam = self._families.pop(fid)
@@ -369,12 +373,15 @@ class OAuthTokenFamilyTracker:
             for old_rt in fam.rotated_refresh_sha256s:
                 self._refresh_index.pop(old_rt, None)
 
-        # Drop any stale access-token index entries pointing to purged or revoked families.
+        # Drop stale or expired access-token index entries; only remove entries that
+        # verify_access_token() already rejects at `now`.
         stale_access = [
             digest for digest, fid in self._access_index.items()
             if fid not in self._families
             or self._families[fid].revoked
             or not hmac.compare_digest(digest, self._families[fid].active_access_sha256)
+            or now >= self._families[fid].access_expires_at
+            or now >= self._families[fid].absolute_expires_at
         ]
         for digest in stale_access:
             del self._access_index[digest]
@@ -386,7 +393,7 @@ class OAuthTokenFamilyTracker:
         }
 
     def purge_expired(self) -> dict[str, int]:
-        """Remove used/expired authorization codes, expired token families, and stale access indexes."""
+        """Remove used/expired authorization codes, families past absolute_expires_at, and stale/expired access indexes."""
         with self._lock:
             return self._purge_expired_unlocked(self._now())
 
