@@ -35,6 +35,7 @@ class TestDurableOAuthStore(unittest.TestCase):
             )
             self.assertIsInstance(pol, ClientPolicy)
             self.assertEqual(pol.allowed_scopes, ("relay:send", "relay:signal"))
+            self.assertEqual(pol.policy_version, 1)
 
             # Duplicate registration refused unless replace=True.
             with self.assertRaises(oauth_pkce.OAuthError) as ctx:
@@ -172,6 +173,7 @@ class TestDurableOAuthStore(unittest.TestCase):
 
             claims = s3.verify_access_token(pair1.access_token, required_scopes=["relay:send"])
             self.assertEqual(claims["client_id"], "panel-a")
+            self.assertEqual(claims["policy_version"], 1)
             with self.assertRaises(oauth_pkce.OAuthError) as ctx:
                 s3.verify_access_token(pair1.access_token, required_scopes=["relay:admin"])
             self.assertEqual(ctx.exception.code, "insufficient_scope")
@@ -217,11 +219,25 @@ class TestDurableOAuthStore(unittest.TestCase):
             self.assertEqual(s5.index_stats()["refresh_index_size"], 2)
 
             # Past both refresh_ttl_s and access_ttl_s, still before absolute_expires_at (120s):
-            # rotated-refresh replay MUST still be detected and persist revocation across restart.
+            # purge removes expired access AND reopened store keeps access_index_size == 0.
             now[0] += 60.0  # t + 105s < 120s
-            self.assertEqual(s5.purge_expired()["purged_families"], 0)
+            purged_mid = s5.purge_expired()
+            self.assertEqual(purged_mid["purged_families"], 0)
+            self.assertEqual(purged_mid["purged_stale_access"], 1)
+            self.assertEqual(s5.index_stats()["access_index_size"], 0)
+
+            s5_reopened = DurableOAuthStore(
+                path,
+                clock=lambda: now[0],
+                access_ttl_s=90.0,
+                refresh_ttl_s=30.0,
+                max_family_lifetime_s=120.0,
+            )
+            self.assertEqual(s5_reopened.index_stats()["access_index_size"], 0)
+            self.assertFalse(s5_reopened.family_status(pair2.family_id)["access_active"])
+            # Rotated-refresh replay MUST still be detected and persist revocation across restart.
             with self.assertRaises(oauth_pkce.OAuthError) as ctx:
-                s5.rotate_refresh_token(refresh_token=pair1.refresh_token, client_id="panel-a")
+                s5_reopened.rotate_refresh_token(refresh_token=pair1.refresh_token, client_id="panel-a")
             self.assertEqual(ctx.exception.code, "refresh_token_reused")
 
             s6 = DurableOAuthStore(
@@ -249,6 +265,148 @@ class TestDurableOAuthStore(unittest.TestCase):
             )
             self.assertEqual(s7.index_stats()["active_families"], 0)
             self.assertEqual(s7.index_stats()["refresh_index_size"], 0)
+
+    def test_replace_client_policy_invalidates_prior_codes_and_token_families(self) -> None:
+        now = [1_798_301_500.0]
+        redirect = "https://lowcountrydigitalworks.com/oauth/cb"
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "oauth_store.json"
+            store = DurableOAuthStore(path, clock=lambda: now[0])
+            p1 = store.register_client(
+                client_id="panel-pol",
+                redirect_uris=[redirect],
+                allowed_scopes=["relay:read", "relay:send"],
+            )
+            self.assertEqual(p1.policy_version, 1)
+
+            v1 = oauth_pkce.generate_code_verifier()
+            c1 = store.issue_authorization_code(
+                client_id="panel-pol",
+                redirect_uri=redirect,
+                code_challenge=oauth_pkce.derive_code_challenge(v1),
+                scopes=["relay:read", "relay:send"],
+            )
+            pair1 = store.exchange_authorization_code(
+                code=c1,
+                client_id="panel-pol",
+                redirect_uri=redirect,
+                code_verifier=v1,
+            )
+
+            v2 = oauth_pkce.generate_code_verifier()
+            pending_code = store.issue_authorization_code(
+                client_id="panel-pol",
+                redirect_uri=redirect,
+                code_challenge=oauth_pkce.derive_code_challenge(v2),
+                scopes=["relay:read"],
+            )
+
+            # Replace client policy -> increments policy_version and invalidates prior grants.
+            p2 = store.register_client(
+                client_id="panel-pol",
+                redirect_uris=[redirect],
+                allowed_scopes=["relay:read"],
+                replace=True,
+            )
+            self.assertEqual(p2.policy_version, 2)
+
+            reloaded = DurableOAuthStore(path, clock=lambda: now[0])
+            # Prior unused auth code is rejected.
+            with self.assertRaises(oauth_pkce.OAuthError) as ctx:
+                reloaded.exchange_authorization_code(
+                    code=pending_code,
+                    client_id="panel-pol",
+                    redirect_uri=redirect,
+                    code_verifier=v2,
+                )
+            self.assertEqual(ctx.exception.code, "invalid_grant")
+
+            # Prior access token is rejected.
+            with self.assertRaises(oauth_pkce.OAuthError) as ctx:
+                reloaded.verify_access_token(pair1.access_token)
+            self.assertEqual(ctx.exception.code, "invalid_token")
+
+            # Prior refresh token is rejected and family is revoked.
+            with self.assertRaises(oauth_pkce.OAuthError) as ctx:
+                reloaded.rotate_refresh_token(refresh_token=pair1.refresh_token, client_id="panel-pol")
+            self.assertEqual(ctx.exception.code, "invalid_grant")
+            self.assertTrue(reloaded.family_status(pair1.family_id)["revoked"])
+
+            # Fresh grant under policy_version=2 works cleanly.
+            v3 = oauth_pkce.generate_code_verifier()
+            c3 = reloaded.issue_authorization_code(
+                client_id="panel-pol",
+                redirect_uri=redirect,
+                code_challenge=oauth_pkce.derive_code_challenge(v3),
+                scopes=["relay:read"],
+            )
+            pair3 = reloaded.exchange_authorization_code(
+                code=c3,
+                client_id="panel-pol",
+                redirect_uri=redirect,
+                code_verifier=v3,
+            )
+            claims = reloaded.verify_access_token(pair3.access_token)
+            self.assertEqual(claims["policy_version"], 2)
+
+    def test_bootstrap_marker_and_missing_initialized_store_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "oauth_store.json"
+            store = DurableOAuthStore(path, clock=lambda: 1000.0, bootstrap=True)
+            self.assertTrue(path.exists())
+            doc = json.loads(path.read_text(encoding="utf-8"))
+            self.assertIs(doc["bootstrapped"], True)
+
+            # Missing bootstrap marker fails closed.
+            bad = dict(doc, bootstrapped=False)
+            path.write_text(json.dumps(bad), encoding="utf-8")
+            os.chmod(path, 0o600)
+            with self.assertRaises(oauth_pkce.OAuthError) as ctx:
+                DurableOAuthStore(path, clock=lambda: 1000.0)
+            self.assertEqual(ctx.exception.code, "corrupt_state")
+
+            # Previously initialized store deleted while lock file remains fails closed.
+            path.unlink()
+            with self.assertRaises(oauth_pkce.OAuthError) as ctx:
+                DurableOAuthStore(path, clock=lambda: 1000.0)
+            self.assertEqual(ctx.exception.code, "corrupt_state")
+
+            # Existing in-process handle also fails closed if file disappears.
+            with self.assertRaises(oauth_pkce.OAuthError) as ctx:
+                store.list_client_ids()
+            self.assertEqual(ctx.exception.code, "corrupt_state")
+
+    def test_clock_sampled_inside_lock(self) -> None:
+        events: list[str] = []
+
+        def tracked_clock() -> float:
+            events.append("clock")
+            return 1000.0
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "oauth_store.json"
+            store = DurableOAuthStore(path, clock=tracked_clock)
+            orig_lock = store._lock_context
+
+            class _TrackedLock:
+                def __init__(self, inner) -> None:
+                    self._inner = inner
+
+                def __enter__(self):
+                    events.append("lock_enter")
+                    return self._inner.__enter__()
+
+                def __exit__(self, *args):
+                    events.append("lock_exit")
+                    return self._inner.__exit__(*args)
+
+            store._lock_context = lambda: _TrackedLock(orig_lock())  # type: ignore[method-assign]
+            store.register_client(
+                client_id="clock-client",
+                redirect_uris=["https://lowcountrydigitalworks.com/cb"],
+                allowed_scopes=["relay:read"],
+            )
+            self.assertEqual(events, ["lock_enter", "clock", "lock_exit"])
 
     def test_failed_exchange_consumes_code_durably(self) -> None:
         now = [1_798_302_000.0]
