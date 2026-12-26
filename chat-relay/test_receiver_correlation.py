@@ -15,10 +15,12 @@ if str(HERE) not in sys.path:
 
 from receiver_correlation import (
     CORRELATION_SCHEMA,
+    RECOVERY_HORIZON_EXPIRED_HOLD,
     RECOVERY_POST_DISPATCH_IN_FLIGHT,
     RECOVERY_POST_DISPATCH_PENDING,
     RECOVERY_POST_DISPATCH_TERMINAL,
     RECOVERY_PRE_DISPATCH_ROLLBACK,
+    RECOVERY_TOMBSTONED_HOLD,
     STAGE_ACK,
     STAGE_RECEIVED,
     STAGE_REPLY,
@@ -84,6 +86,7 @@ class ReceiverCorrelationTests(unittest.TestCase):
 
             summary = restarted.summary()
             self.assertEqual(summary["record_count"], 1)
+            self.assertEqual(summary["tombstone_count"], 0)
             self.assertEqual(summary["total_duplicates"], 2)
             self.assertEqual(summary["stage_counts"][STAGE_REPLY], 1)
             self.assertTrue(summary["persisted"])
@@ -194,7 +197,7 @@ class ReceiverCorrelationTests(unittest.TestCase):
             now[0] += 1.0
             return now[0]
 
-        # 1) Unresolved older START must survive when a newer COMPLETED record exists.
+        # 1) Unresolved older START must survive when a newer fully completed REPLY record exists.
         store = ReceiverCorrelationStore(max_records=2, clock=clock)
         store.record_receipt("evt-inflight")
         store.advance_stage("evt-inflight", STAGE_ACK)
@@ -204,8 +207,9 @@ class ReceiverCorrelationTests(unittest.TestCase):
         store.advance_stage("evt-done", STAGE_ACK)
         store.advance_stage("evt-done", STAGE_START)
         store.advance_stage("evt-done", STAGE_TERMINAL, terminal_status="COMPLETED")
+        store.advance_stage("evt-done", STAGE_REPLY)
 
-        # Admitting a third event must evict evt-done (resolved), never evt-inflight.
+        # Admitting a third event must evict evt-done (REPLY reached), never evt-inflight.
         store.record_receipt("evt-new")
         self.assertIsNotNone(store.get_receipt("evt-inflight"))
         self.assertEqual(store.get_receipt("evt-inflight").stage, STAGE_START)
@@ -259,6 +263,128 @@ class ReceiverCorrelationTests(unittest.TestCase):
                 ReceiverCorrelationStore(path, max_records=1, clock=clock)
             self.assertEqual(ctx.exception.code, "CORRELATION_CAPACITY_EXHAUSTED")
 
+    def test_terminal_awaiting_reply_is_not_evictable(self) -> None:
+        now = [1_798_260_000.0]
+
+        def clock() -> float:
+            now[0] += 1.0
+            return now[0]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "terminal_hold.json"
+            store = ReceiverCorrelationStore(path, max_records=1, clock=clock)
+            store.record_receipt("evt-term-only")
+            store.advance_stage("evt-term-only", STAGE_ACK)
+            store.advance_stage("evt-term-only", STAGE_START)
+            store.advance_stage("evt-term-only", STAGE_TERMINAL, terminal_status="COMPLETED")
+            before = path.read_text(encoding="utf-8")
+
+            with self.assertRaises(RelayError) as ctx:
+                store.record_receipt("evt-second")
+            self.assertEqual(ctx.exception.status, 507)
+            self.assertEqual(ctx.exception.code, "CORRELATION_CAPACITY_EXHAUSTED")
+            self.assertEqual(path.read_text(encoding="utf-8"), before)
+
+            restarted = ReceiverCorrelationStore(path, max_records=1, clock=clock)
+            rec = restarted.get_receipt("evt-term-only")
+            self.assertIsNotNone(rec)
+            self.assertEqual(rec.stage, STAGE_TERMINAL)
+            self.assertEqual(restarted.summary()["tombstone_count"], 0)
+
+    def test_evicted_reply_creates_durable_tombstone_and_enforces_replay_horizon(self) -> None:
+        now = [1_798_260_000.0]
+
+        def clock() -> float:
+            return now[0]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "tombstones.json"
+            store = ReceiverCorrelationStore(
+                path,
+                max_records=1,
+                max_tombstones=1,
+                tombstone_ttl_s=60.0,
+                clock=clock,
+            )
+            store.record_receipt("evt-first")
+            now[0] += 1.0
+            store.advance_stage("evt-first", STAGE_ACK)
+            now[0] += 1.0
+            store.advance_stage("evt-first", STAGE_START)
+            now[0] += 1.0
+            store.advance_stage("evt-first", STAGE_TERMINAL, terminal_status="COMPLETED")
+            now[0] += 1.0
+            store.advance_stage("evt-first", STAGE_REPLY)
+
+            # Turnover evicts evt-first into a digest-only tombstone.
+            now[0] += 1.0
+            store.record_receipt("evt-second")
+            raw = path.read_text(encoding="utf-8")
+            self.assertNotIn("evt-first", raw)
+            self.assertIn(hash_event_id("evt-first"), raw)
+            if os.name == "posix":
+                mode = stat.S_IMODE(os.stat(path).st_mode)
+                self.assertEqual(mode, 0o600)
+
+            # Replaying or advancing tombstoned digest fails closed live and after restart.
+            restarted = ReceiverCorrelationStore(
+                path,
+                max_records=1,
+                max_tombstones=1,
+                tombstone_ttl_s=60.0,
+                clock=clock,
+            )
+            with self.assertRaises(RelayError) as ctx:
+                restarted.record_receipt("evt-first")
+            self.assertEqual(ctx.exception.status, 409)
+            self.assertEqual(ctx.exception.code, "CORRELATION_REPLAY_TOMBSTONED")
+
+            with self.assertRaises(RelayError) as ctx:
+                restarted.advance_stage("evt-first", STAGE_ACK)
+            self.assertEqual(ctx.exception.code, "CORRELATION_REPLAY_TOMBSTONED")
+
+            rec_hold = restarted.evaluate_recovery_state("evt-first", sender_dispatched=True)
+            self.assertEqual(rec_hold["classification"], RECOVERY_TOMBSTONED_HOLD)
+            self.assertFalse(rec_hold["safe_to_rollback"])
+            self.assertFalse(rec_hold["safe_to_blind_retry"])
+            self.assertEqual(rec_hold["stage"], STAGE_REPLY)
+            self.assertEqual(rec_hold["terminal_status"], "COMPLETED")
+
+            # While tombstone is unexpired, evicting another REPLY must fail closed (507).
+            now[0] += 1.0
+            restarted.advance_stage("evt-second", STAGE_ACK)
+            now[0] += 1.0
+            restarted.advance_stage("evt-second", STAGE_START)
+            now[0] += 1.0
+            restarted.advance_stage("evt-second", STAGE_TERMINAL, terminal_status="COMPLETED")
+            now[0] += 1.0
+            restarted.advance_stage("evt-second", STAGE_REPLY)
+            before_tomb_full = path.read_text(encoding="utf-8")
+
+            with self.assertRaises(RelayError) as ctx:
+                restarted.record_receipt("evt-third")
+            self.assertEqual(ctx.exception.status, 507)
+            self.assertEqual(ctx.exception.code, "CORRELATION_TOMBSTONE_CAPACITY_EXHAUSTED")
+            self.assertEqual(path.read_text(encoding="utf-8"), before_tomb_full)
+
+            # After TTL expiry, replay still fails closed with explicit horizon-expired code,
+            # recovery classifies as expired hold, and expired tombstone may be replaced.
+            now[0] += 61.0
+            with self.assertRaises(RelayError) as ctx:
+                restarted.record_receipt("evt-first")
+            self.assertEqual(ctx.exception.status, 409)
+            self.assertEqual(ctx.exception.code, "CORRELATION_REPLAY_HORIZON_EXPIRED")
+
+            exp_hold = restarted.evaluate_recovery_state("evt-first", sender_dispatched=False)
+            self.assertEqual(exp_hold["classification"], RECOVERY_HORIZON_EXPIRED_HOLD)
+            self.assertFalse(exp_hold["safe_to_rollback"])
+            self.assertFalse(exp_hold["safe_to_blind_retry"])
+
+            restarted.record_receipt("evt-third")
+            self.assertEqual(restarted.summary()["tombstone_count"], 1)
+            self.assertIsNotNone(restarted.get_receipt("evt-third"))
+            self.assertIsNone(restarted.get_receipt("evt-second"))
+
     def test_rejects_regressing_stage_timestamps_live_and_on_reload(self) -> None:
         now = [1_798_260_100.0]
         store = ReceiverCorrelationStore(clock=lambda: now[0])
@@ -298,6 +424,92 @@ class ReceiverCorrelationTests(unittest.TestCase):
             with self.assertRaises(RelayError) as ctx:
                 ReceiverCorrelationStore(path)
             self.assertEqual(ctx.exception.code, "CORRELATION_STAGE_TIMESTAMP_REGRESSION")
+
+    def test_rejects_timestamp_envelope_violations_on_reload(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            digest = hash_event_id("evt-env")
+
+            # created_at != RECEIVED stage timestamp.
+            bad_created = Path(tmp) / "bad_created.json"
+            bad_created.write_text(
+                json.dumps({
+                    "schema": CORRELATION_SCHEMA,
+                    "updated_at": 1_798_260_210.0,
+                    "max_records": 10,
+                    "records": {
+                        digest: {
+                            "stage": STAGE_ACK,
+                            "duplicate_count": 0,
+                            "created_at": 1_798_260_199.0,
+                            "updated_at": 1_798_260_210.0,
+                            "terminal_status": None,
+                            "stage_times": {
+                                STAGE_RECEIVED: 1_798_260_200.0,
+                                STAGE_ACK: 1_798_260_205.0,
+                            },
+                        }
+                    },
+                }),
+                encoding="utf-8",
+            )
+            if os.name == "posix":
+                os.chmod(bad_created, 0o600)
+            with self.assertRaises(RelayError) as ctx:
+                ReceiverCorrelationStore(bad_created)
+            self.assertEqual(ctx.exception.code, "CORRELATION_CREATED_AT_MISMATCH")
+
+            # updated_at < latest stage timestamp (ACK).
+            bad_updated = Path(tmp) / "bad_updated.json"
+            bad_updated.write_text(
+                json.dumps({
+                    "schema": CORRELATION_SCHEMA,
+                    "updated_at": 1_798_260_210.0,
+                    "max_records": 10,
+                    "records": {
+                        digest: {
+                            "stage": STAGE_ACK,
+                            "duplicate_count": 0,
+                            "created_at": 1_798_260_200.0,
+                            "updated_at": 1_798_260_204.0,
+                            "terminal_status": None,
+                            "stage_times": {
+                                STAGE_RECEIVED: 1_798_260_200.0,
+                                STAGE_ACK: 1_798_260_205.0,
+                            },
+                        }
+                    },
+                }),
+                encoding="utf-8",
+            )
+            if os.name == "posix":
+                os.chmod(bad_updated, 0o600)
+            with self.assertRaises(RelayError) as ctx:
+                ReceiverCorrelationStore(bad_updated)
+            self.assertEqual(ctx.exception.code, "CORRELATION_UPDATED_AT_REGRESSION")
+
+            # Tombstone with invalid horizon (replay_until < evicted_at) fails closed.
+            bad_tomb = Path(tmp) / "bad_tomb.json"
+            bad_tomb.write_text(
+                json.dumps({
+                    "schema": CORRELATION_SCHEMA,
+                    "updated_at": 1_798_260_210.0,
+                    "max_records": 10,
+                    "records": {},
+                    "tombstones": {
+                        digest: {
+                            "evicted_at": 1_798_260_210.0,
+                            "replay_until": 1_798_260_200.0,
+                            "terminal_status": "COMPLETED",
+                        }
+                    },
+                }),
+                encoding="utf-8",
+            )
+            if os.name == "posix":
+                os.chmod(bad_tomb, 0o600)
+            with self.assertRaises(RelayError) as ctx:
+                ReceiverCorrelationStore(bad_tomb)
+            self.assertEqual(ctx.exception.code, "CORRELATION_TOMBSTONE_HORIZON_INVALID")
 
     def test_rejects_incomplete_or_extra_stage_history_on_reload(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

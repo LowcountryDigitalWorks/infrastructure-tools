@@ -1,9 +1,10 @@
 """Durable receiver correlation & duplicate-count ledger (zero external deps).
 
 Closes the durable receiver-side correlation contract identified in
-``BO#470#issuecomment-8087238506`` and ``#207#issuecomment-8087236493``, plus
-the TR ``#442`` hardening fixes (``#207#issuecomment-8088365557`` /
-``BO#470#issuecomment-8088365777``):
+``BO#470#issuecomment-8087238506`` and ``#207#issuecomment-8087236493``, the TR
+``#442`` hardening fixes (``#207#issuecomment-8088365557`` /
+``BO#470#issuecomment-8088365777``), and the TR ``#444`` retention/envelope
+fixes (``#207#issuecomment-8089169462``):
 
 - Explicit lifecycle stages (distinct from sender HTTP ``200`` delivery):
   ``RECEIVED -> ACK -> START -> TERMINAL -> REPLY``.
@@ -12,13 +13,25 @@ the TR ``#442`` hardening fixes (``#207#issuecomment-8088365557`` /
 - Persists ONLY ``SHA-256(event_id)`` hex digests (schema
   ``crewstew-receiver-correlation-v1``); raw ``event_id`` strings and payload
   bodies are never written to disk.
-- Capacity eviction only drops completed (``TERMINAL`` / ``REPLY``) records,
-  oldest first; if capacity cannot be satisfied without evicting an unresolved
-  record, mutations and reloads fail closed with ``CORRELATION_CAPACITY_EXHAUSTED``.
-- Enforces monotonic stage timestamps (``stage_ts >= prior_stage_ts``) and
-  complete prerequisite stage history both during live transitions and on reload.
-- Classifies pre-dispatch rollback vs. post-dispatch recovery so callers never
-  confuse a sender HTTP ``200`` with receiver execution.
+- Capacity eviction ONLY drops fully completed ``REPLY`` records, oldest
+  first; ``TERMINAL`` records awaiting ``REPLY`` are protected alongside
+  earlier unresolved stages. If capacity cannot be satisfied without evicting
+  a non-``REPLY`` record, mutations and reloads fail closed atomically with
+  HTTP ``507`` (``CORRELATION_CAPACITY_EXHAUSTED``).
+- Evicted ``REPLY`` records transition into bounded, durable, digest-only
+  tombstones carrying an explicit replay horizon (``evicted_at`` /
+  ``replay_until`` / ``terminal_status``). Replays and recovery lookups for
+  tombstoned digests fail closed rather than silently disappearing or
+  resetting to ``POST_DISPATCH_PENDING``. Tombstone capacity pruning only
+  drops expired tombstones and fails closed with ``507``
+  (``CORRELATION_TOMBSTONE_CAPACITY_EXHAUSTED``) when full of active ones.
+- Enforces monotonic stage timestamps (``stage_ts >= prior_stage_ts``),
+  complete prerequisite stage history, and timestamp-envelope binding
+  (``created_at == RECEIVED`` and ``updated_at >= latest stage``) both during
+  live transitions and on reload.
+- Classifies pre-dispatch rollback vs. post-dispatch recovery (including
+  tombstoned/horizon-expired holds) so callers never confuse a sender HTTP
+  ``200`` with receiver execution.
 - POSIX symlink-safe advisory locking (``advisory_file_lock``), ``0600`` atomic
   writes (``atomic_write_bytes``), strict RFC 8259 JSON (``allow_nan=False``),
   and fail-closed validation on load.
@@ -41,6 +54,8 @@ from webhook_dedupe import hash_event_id
 
 CORRELATION_SCHEMA = "crewstew-receiver-correlation-v1"
 DEFAULT_MAX_RECORDS = 4096
+DEFAULT_MAX_TOMBSTONES = 8192
+DEFAULT_TOMBSTONE_TTL_S = 86400.0
 DEFAULT_LOCK_TIMEOUT_S = 5.0
 
 STAGE_RECEIVED = "RECEIVED"
@@ -71,6 +86,8 @@ RECOVERY_PRE_DISPATCH_ROLLBACK = "PRE_DISPATCH_ROLLBACK"
 RECOVERY_POST_DISPATCH_PENDING = "POST_DISPATCH_PENDING"
 RECOVERY_POST_DISPATCH_IN_FLIGHT = "POST_DISPATCH_IN_FLIGHT"
 RECOVERY_POST_DISPATCH_TERMINAL = "POST_DISPATCH_TERMINAL"
+RECOVERY_TOMBSTONED_HOLD = "TOMBSTONED_HOLD"
+RECOVERY_HORIZON_EXPIRED_HOLD = "HORIZON_EXPIRED_HOLD"
 
 
 def _is_sha256_hex(value: Any) -> bool:
@@ -150,11 +167,22 @@ class ReceiverCorrelationStore:
         path: str | Path | None = None,
         *,
         max_records: int = DEFAULT_MAX_RECORDS,
+        max_tombstones: int = DEFAULT_MAX_TOMBSTONES,
+        tombstone_ttl_s: float = DEFAULT_TOMBSTONE_TTL_S,
         lock_timeout_s: float = DEFAULT_LOCK_TIMEOUT_S,
         clock: Any = None,
     ) -> None:
         if type(max_records) is not int or max_records <= 0:
             raise RelayError(400, "INVALID_CORRELATION_MAX_RECORDS")
+        if type(max_tombstones) is not int or max_tombstones <= 0:
+            raise RelayError(400, "INVALID_CORRELATION_MAX_TOMBSTONES")
+        if (
+            isinstance(tombstone_ttl_s, bool)
+            or not isinstance(tombstone_ttl_s, (int, float))
+            or not math.isfinite(tombstone_ttl_s)
+            or tombstone_ttl_s <= 0
+        ):
+            raise RelayError(400, "INVALID_CORRELATION_TOMBSTONE_TTL")
         if (
             isinstance(lock_timeout_s, bool)
             or not isinstance(lock_timeout_s, (int, float))
@@ -165,14 +193,17 @@ class ReceiverCorrelationStore:
 
         self._path = Path(path) if path is not None else None
         self._max_records = max_records
+        self._max_tombstones = max_tombstones
+        self._tombstone_ttl_s = float(tombstone_ttl_s)
         self._lock_timeout_s = float(lock_timeout_s)
         self._clock = clock if clock is not None else time.time
         self._thread_lock = threading.Lock()
         self._records: dict[str, dict[str, Any]] = {}
+        self._tombstones: dict[str, dict[str, Any]] = {}
 
         if self._path is not None and self._path.exists():
             with self._lock_context():
-                self._records = self._load_unlocked()
+                self._records, self._tombstones = self._load_unlocked(now=self._now())
         elif self._path is not None and self._path.is_symlink():
             raise RelayError(403, "SYMLINK_REFUSED")
 
@@ -185,20 +216,59 @@ class ReceiverCorrelationStore:
         lock_path = self._path.with_name(f"{self._path.name}.lock")
         return advisory_file_lock(lock_path, mode=0o600, timeout_s=self._lock_timeout_s)
 
-    def _prune_unlocked(self, records: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
-        if len(records) <= self._max_records:
-            return records
-        need_to_evict = len(records) - self._max_records
-        evictable = [
-            (digest, rec)
-            for digest, rec in records.items()
-            if STAGE_ORDER[rec["stage"]] >= STAGE_ORDER[STAGE_TERMINAL]
-        ]
-        if len(evictable) < need_to_evict:
-            raise RelayError(507, "CORRELATION_CAPACITY_EXHAUSTED")
-        evictable.sort(key=lambda item: (item[1]["updated_at"], item[0]))
-        evict_keys = {digest for digest, _ in evictable[:need_to_evict]}
-        return {digest: rec for digest, rec in records.items() if digest not in evict_keys}
+    def _prune_unlocked(
+        self,
+        records: dict[str, dict[str, Any]],
+        tombstones: dict[str, dict[str, Any]],
+        *,
+        now: float,
+    ) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+        next_records = records
+        next_tombstones = dict(tombstones)
+
+        if len(records) > self._max_records:
+            need_to_evict = len(records) - self._max_records
+            # Only fully completed REPLY records may be evicted; TERMINAL
+            # awaiting REPLY must remain protected alongside earlier stages.
+            evictable = [
+                (digest, rec)
+                for digest, rec in records.items()
+                if rec["stage"] == STAGE_REPLY
+            ]
+            if len(evictable) < need_to_evict:
+                raise RelayError(507, "CORRELATION_CAPACITY_EXHAUSTED")
+            evictable.sort(key=lambda item: (item[1]["updated_at"], item[0]))
+            to_evict = evictable[:need_to_evict]
+            evict_keys = {digest for digest, _ in to_evict}
+            replay_until = round(now + self._tombstone_ttl_s, 6)
+            for digest, rec in to_evict:
+                next_tombstones[digest] = {
+                    "evicted_at": now,
+                    "replay_until": replay_until,
+                    "terminal_status": rec["terminal_status"],
+                }
+            next_records = {
+                digest: rec for digest, rec in records.items() if digest not in evict_keys
+            }
+
+        if len(next_tombstones) > self._max_tombstones:
+            need_tomb_evict = len(next_tombstones) - self._max_tombstones
+            expired = [
+                (digest, tomb)
+                for digest, tomb in next_tombstones.items()
+                if tomb["replay_until"] <= now
+            ]
+            if len(expired) < need_tomb_evict:
+                raise RelayError(507, "CORRELATION_TOMBSTONE_CAPACITY_EXHAUSTED")
+            expired.sort(key=lambda item: (item[1]["replay_until"], item[0]))
+            expired_keys = {digest for digest, _ in expired[:need_tomb_evict]}
+            next_tombstones = {
+                digest: tomb
+                for digest, tomb in next_tombstones.items()
+                if digest not in expired_keys
+            }
+
+        return next_records, next_tombstones
 
     def _validate_record(self, digest: str, rec: Any) -> dict[str, Any]:
         if not _is_sha256_hex(digest):
@@ -243,6 +313,11 @@ class ReceiverCorrelationStore:
                 raise RelayError(400, "CORRELATION_STAGE_TIMESTAMP_REGRESSION")
             prior_ts = ts
 
+        if created_at != validated_times[STAGE_RECEIVED]:
+            raise RelayError(400, "CORRELATION_CREATED_AT_MISMATCH")
+        if updated_at < validated_times[stage]:
+            raise RelayError(400, "CORRELATION_UPDATED_AT_REGRESSION")
+
         return {
             "stage": stage,
             "duplicate_count": dup_count,
@@ -252,12 +327,47 @@ class ReceiverCorrelationStore:
             "stage_times": validated_times,
         }
 
-    def _load_unlocked(self) -> dict[str, dict[str, Any]]:
+    def _validate_tombstone(self, digest: str, tomb: Any) -> dict[str, Any]:
+        if not _is_sha256_hex(digest):
+            raise RelayError(400, "CORRELATION_DIGEST_INVALID")
+        if not isinstance(tomb, dict):
+            raise RelayError(400, "CORRELATION_TOMBSTONE_INVALID")
+        evicted_at = _validate_finite_timestamp(tomb.get("evicted_at"))
+        replay_until = _validate_finite_timestamp(tomb.get("replay_until"))
+        if replay_until < evicted_at:
+            raise RelayError(400, "CORRELATION_TOMBSTONE_HORIZON_INVALID")
+        terminal_status = tomb.get("terminal_status")
+        if terminal_status not in TERMINAL_STATUSES:
+            raise RelayError(400, "CORRELATION_TERMINAL_STATUS_INVALID")
+        return {
+            "evicted_at": evicted_at,
+            "replay_until": replay_until,
+            "terminal_status": terminal_status,
+        }
+
+    def _check_tombstone_replay(
+        self,
+        tombstones: dict[str, dict[str, Any]],
+        digest: str,
+        now: float,
+    ) -> None:
+        tomb = tombstones.get(digest)
+        if tomb is None:
+            return
+        if tomb["replay_until"] > now:
+            raise RelayError(409, "CORRELATION_REPLAY_TOMBSTONED")
+        raise RelayError(409, "CORRELATION_REPLAY_HORIZON_EXPIRED")
+
+    def _load_unlocked(
+        self,
+        *,
+        now: float,
+    ) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
         assert self._path is not None
         if self._path.is_symlink():
             raise RelayError(403, "SYMLINK_REFUSED")
         if not self._path.exists():
-            return {}
+            return {}, {}
         raw = _read_regular_private_bytes(self._path)
         try:
             doc = json.loads(
@@ -274,19 +384,37 @@ class ReceiverCorrelationStore:
         raw_records = doc.get("records")
         if not isinstance(raw_records, dict):
             raise RelayError(400, "CORRELATION_SCHEMA_INVALID")
-        parsed = {
+        raw_tombstones = doc.get("tombstones", {})
+        if not isinstance(raw_tombstones, dict):
+            raise RelayError(400, "CORRELATION_SCHEMA_INVALID")
+        parsed_records = {
             digest: self._validate_record(digest, rec)
             for digest, rec in raw_records.items()
         }
-        return self._prune_unlocked(parsed)
+        parsed_tombstones = {
+            digest: self._validate_tombstone(digest, tomb)
+            for digest, tomb in raw_tombstones.items()
+        }
+        if any(digest in parsed_records for digest in parsed_tombstones):
+            raise RelayError(400, "CORRELATION_TOMBSTONE_CONFLICT")
+        return self._prune_unlocked(parsed_records, parsed_tombstones, now=now)
 
-    def _save_unlocked(self, records: dict[str, dict[str, Any]], *, now: float) -> None:
+    def _save_unlocked(
+        self,
+        records: dict[str, dict[str, Any]],
+        tombstones: dict[str, dict[str, Any]],
+        *,
+        now: float,
+    ) -> None:
         assert self._path is not None
         payload = {
             "schema": CORRELATION_SCHEMA,
             "updated_at": round(now, 6),
             "max_records": self._max_records,
+            "max_tombstones": self._max_tombstones,
+            "tombstone_ttl_s": self._tombstone_ttl_s,
             "records": dict(sorted(records.items())),
+            "tombstones": dict(sorted(tombstones.items())),
         }
         data = (
             json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n"
@@ -314,22 +442,34 @@ class ReceiverCorrelationStore:
                     digest: {**rec, "stage_times": dict(rec["stage_times"])}
                     for digest, rec in self._records.items()
                 }
-                result = fn(records, now)
-                self._records = self._prune_unlocked(records)
+                tombstones = {
+                    digest: dict(tomb)
+                    for digest, tomb in self._tombstones.items()
+                }
+                result = fn(records, tombstones, now)
+                records, tombstones = self._prune_unlocked(records, tombstones, now=now)
+                self._records = records
+                self._tombstones = tombstones
                 return result
             with self._lock_context():
-                records = self._load_unlocked()
-                result = fn(records, now)
-                records = self._prune_unlocked(records)
-                self._save_unlocked(records, now=now)
+                records, tombstones = self._load_unlocked(now=now)
+                result = fn(records, tombstones, now)
+                records, tombstones = self._prune_unlocked(records, tombstones, now=now)
+                self._save_unlocked(records, tombstones, now=now)
                 self._records = records
+                self._tombstones = tombstones
                 return result
 
     def record_receipt(self, event_id: str) -> CorrelationReceipt:
         """Record webhook receipt or increment ``duplicate_count`` on replay."""
         digest = hash_event_id(event_id)
 
-        def _op(records: dict[str, dict[str, Any]], now: float) -> CorrelationReceipt:
+        def _op(
+            records: dict[str, dict[str, Any]],
+            tombstones: dict[str, dict[str, Any]],
+            now: float,
+        ) -> CorrelationReceipt:
+            self._check_tombstone_replay(tombstones, digest, now)
             existing = records.get(digest)
             if existing is not None:
                 existing["duplicate_count"] += 1
@@ -366,7 +506,12 @@ class ReceiverCorrelationStore:
 
         digest = hash_event_id(event_id)
 
-        def _op(records: dict[str, dict[str, Any]], now: float) -> CorrelationReceipt:
+        def _op(
+            records: dict[str, dict[str, Any]],
+            tombstones: dict[str, dict[str, Any]],
+            now: float,
+        ) -> CorrelationReceipt:
+            self._check_tombstone_replay(tombstones, digest, now)
             rec = records.get(digest)
             if rec is None:
                 raise RelayError(404, "CORRELATION_EVENT_NOT_FOUND")
@@ -391,16 +536,25 @@ class ReceiverCorrelationStore:
 
         return self._mutate(_op)
 
+    def _read_state_unlocked(
+        self,
+        *,
+        now: float,
+    ) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+        if self._path is not None:
+            with self._lock_context():
+                records, tombstones = self._load_unlocked(now=now)
+                self._records = records
+                self._tombstones = tombstones
+                return records, tombstones
+        return self._records, self._tombstones
+
     def get_receipt(self, event_id: str) -> CorrelationReceipt | None:
         """Read correlation status for ``event_id`` without mutating state."""
         digest = hash_event_id(event_id)
+        now = self._now()
         with self._thread_lock:
-            if self._path is not None:
-                with self._lock_context():
-                    records = self._load_unlocked()
-                    self._records = records
-            else:
-                records = self._records
+            records, _ = self._read_state_unlocked(now=now)
             rec = records.get(digest)
             if rec is None:
                 return None
@@ -410,8 +564,27 @@ class ReceiverCorrelationStore:
         """Distinguish pre-dispatch rollback from post-dispatch recovery."""
         if type(sender_dispatched) is not bool:
             raise RelayError(400, "INVALID_SENDER_DISPATCHED_FLAG")
-        receipt = self.get_receipt(event_id)
-        if receipt is None:
+        digest = hash_event_id(event_id)
+        now = self._now()
+        with self._thread_lock:
+            records, tombstones = self._read_state_unlocked(now=now)
+            rec = records.get(digest)
+            tomb = tombstones.get(digest)
+
+        if rec is None:
+            if tomb is not None:
+                expired = tomb["replay_until"] <= now
+                return {
+                    "classification": (
+                        RECOVERY_HORIZON_EXPIRED_HOLD if expired else RECOVERY_TOMBSTONED_HOLD
+                    ),
+                    "safe_to_rollback": False,
+                    "safe_to_blind_retry": False,
+                    "stage": STAGE_REPLY,
+                    "terminal_status": tomb["terminal_status"],
+                    "replay_until": tomb["replay_until"],
+                    "duplicate_count": 0,
+                }
             if not sender_dispatched:
                 return {
                     "classification": RECOVERY_PRE_DISPATCH_ROLLBACK,
@@ -427,7 +600,7 @@ class ReceiverCorrelationStore:
                 "stage": None,
                 "duplicate_count": 0,
             }
-        order = STAGE_ORDER[receipt.stage]
+        order = STAGE_ORDER[rec["stage"]]
         if order >= STAGE_ORDER[STAGE_TERMINAL]:
             classification = RECOVERY_POST_DISPATCH_TERMINAL
         elif order == STAGE_ORDER[STAGE_START]:
@@ -438,20 +611,16 @@ class ReceiverCorrelationStore:
             "classification": classification,
             "safe_to_rollback": False,
             "safe_to_blind_retry": False,
-            "stage": receipt.stage,
-            "terminal_status": receipt.terminal_status,
-            "duplicate_count": receipt.duplicate_count,
+            "stage": rec["stage"],
+            "terminal_status": rec["terminal_status"],
+            "duplicate_count": rec["duplicate_count"],
         }
 
     def summary(self) -> dict[str, Any]:
         """Return redacted aggregate metrics (no digests or raw event IDs)."""
+        now = self._now()
         with self._thread_lock:
-            if self._path is not None:
-                with self._lock_context():
-                    records = self._load_unlocked()
-                    self._records = records
-            else:
-                records = self._records
+            records, tombstones = self._read_state_unlocked(now=now)
             stage_counts = {stage: 0 for stage in STAGE_ORDER}
             total_duplicates = 0
             for rec in records.values():
@@ -460,6 +629,9 @@ class ReceiverCorrelationStore:
             return {
                 "schema": CORRELATION_SCHEMA,
                 "record_count": len(records),
+                "tombstone_count": len(tombstones),
+                "max_tombstones": self._max_tombstones,
+                "tombstone_ttl_s": self._tombstone_ttl_s,
                 "total_duplicates": total_duplicates,
                 "stage_counts": stage_counts,
                 "persisted": self._path is not None,
