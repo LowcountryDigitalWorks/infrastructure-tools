@@ -8,6 +8,10 @@ payload-free monotonic poke relay (`deploy/cf-signal-worker/worker.js`):
 - Enforces `event_signal.py` v0 payload allowlist (`room_id`, `seq`, `changed_at`,
   `event_type` ONLY; rejects any extra/body/secret keys before sending).
 - Supports conditional `If-None-Match` polling (`304 Not Modified`).
+- Sends a non-default `User-Agent` header (verified live: `GET /signal/<room_id>`
+  is unauthenticated, returns `200 OK` -> `304 Not Modified` with `ETag`, and
+  nests `seq` under `rooms[room_id]["seq"]`, while Cloudflare blocks Python's
+  default `Python-urllib/*` User-Agent with `403 Forbidden`).
 - Bounded timeout (default `10.0s`) and **zero blind retries** on timeout or
   transport uncertainty (`HOLD_UNKNOWN_TIMEOUT`).
 """
@@ -37,6 +41,18 @@ DEFAULT_TIMEOUT_S = 10.0
 MAX_TIMEOUT_S = 30.0
 MAX_RESPONSE_BYTES = 16_384
 USER_AGENT = "ldw-relay-cf-signal-client/v0"
+
+
+def validate_user_agent(user_agent: str) -> str:
+    """Validate non-default User-Agent header to avoid Cloudflare 403 on Python-urllib."""
+    if type(user_agent) is not str:
+        raise RelayError(400, "INVALID_USER_AGENT")
+    cleaned = user_agent.strip()
+    if not cleaned or len(cleaned) > 128 or any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        raise RelayError(400, "INVALID_USER_AGENT")
+    if cleaned.lower().startswith("python-urllib"):
+        raise RelayError(400, "INVALID_USER_AGENT")
+    return cleaned
 
 
 def _is_loopback_host(hostname: str | None) -> bool:
@@ -148,6 +164,30 @@ class SignalClientResult:
         }
 
 
+@dataclass(frozen=True)
+class SignalPollResult:
+    ok: bool
+    decision: str
+    seq: int | None
+    etag: str | None = None
+    status_code: int | None = None
+    not_modified: bool = False
+    advanced: bool = False
+    error_code: str | None = None
+
+    def to_safe_dict(self) -> dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "decision": self.decision,
+            "seq": self.seq,
+            "etag": self.etag,
+            "status_code": self.status_code,
+            "not_modified": self.not_modified,
+            "advanced": self.advanced,
+            "error_code": self.error_code,
+        }
+
+
 class CfSignalClient:
     """Minimal stdlib client for `deploy/cf-signal-worker/worker.js`."""
 
@@ -157,6 +197,7 @@ class CfSignalClient:
         *,
         write_token: str | None = None,
         timeout_s: float = DEFAULT_TIMEOUT_S,
+        user_agent: str = USER_AGENT,
         urlopen: Callable[..., Any] | None = None,
     ) -> None:
         self.base_url = validate_worker_base_url(base_url)
@@ -168,6 +209,7 @@ class CfSignalClient:
             or timeout_s > MAX_TIMEOUT_S
         ):
             raise RelayError(400, "INVALID_TIMEOUT")
+        self.user_agent = validate_user_agent(user_agent)
         self._write_token = write_token.strip() if isinstance(write_token, str) and write_token.strip() else None
         self.timeout_s = float(timeout_s)
         self._urlopen = urlopen or urllib.request.urlopen
@@ -186,11 +228,12 @@ class CfSignalClient:
         url_env: str = "LDW_SIGNAL_WORKER_URL",
         token_env: str = "LDW_SIGNAL_WRITE_TOKEN",
         timeout_s: float = DEFAULT_TIMEOUT_S,
+        user_agent: str = USER_AGENT,
         urlopen: Callable[..., Any] | None = None,
     ) -> "CfSignalClient":
         base_url = os.environ.get(url_env, "")
         token = os.environ.get(token_env)
-        return cls(base_url, write_token=token, timeout_s=timeout_s, urlopen=urlopen)
+        return cls(base_url, write_token=token, timeout_s=timeout_s, user_agent=user_agent, urlopen=urlopen)
 
     def _request(
         self,
@@ -201,7 +244,7 @@ class CfSignalClient:
         body_bytes: bytes | None = None,
     ) -> SignalClientResult:
         url = f"{self.base_url}{path}"
-        req_headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
+        req_headers = {"User-Agent": self.user_agent, "Accept": "application/json"}
         if headers:
             req_headers.update(headers)
         req = urllib.request.Request(url, data=body_bytes, headers=req_headers, method=method)
@@ -293,6 +336,51 @@ class CfSignalClient:
         if if_none_match:
             headers["If-None-Match"] = if_none_match.strip()
         return self._request("GET", f"/signal/{norm}", headers=headers)
+
+    def poll_room_once(
+        self,
+        room_id: str,
+        *,
+        last_etag: str | None = None,
+        last_seq: int | None = None,
+    ) -> SignalPollResult:
+        """Poll ``GET /signal/<room_id>`` once using conditional ``ETag`` / ``304`` handling.
+
+        Extracts ``seq`` from nested ``rooms[room_id]["seq"]`` via ``extract_room_seq()``.
+        """
+        if last_seq is not None and (type(last_seq) is not int or last_seq < 0):
+            raise RelayError(400, "INVALID_SEQ")
+        res = self.get_signal(room_id, if_none_match=last_etag)
+        if not res.ok:
+            return SignalPollResult(
+                ok=False,
+                decision=res.decision,
+                seq=last_seq,
+                etag=last_etag,
+                status_code=res.status_code,
+                error_code=res.error_code,
+            )
+        if res.not_modified:
+            return SignalPollResult(
+                ok=True,
+                decision="IDLE",
+                seq=last_seq,
+                etag=res.etag or last_etag,
+                status_code=304,
+                not_modified=True,
+                advanced=False,
+            )
+        seq = extract_room_seq(res.data, room_id)
+        advanced = seq > last_seq if last_seq is not None else seq > 0
+        return SignalPollResult(
+            ok=True,
+            decision="ADVANCE" if advanced else "IDLE",
+            seq=seq,
+            etag=res.etag,
+            status_code=res.status_code,
+            not_modified=False,
+            advanced=advanced,
+        )
 
     def post_poke(
         self,

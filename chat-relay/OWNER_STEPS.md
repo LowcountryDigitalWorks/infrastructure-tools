@@ -1,4 +1,4 @@
-# CrewSwitchboard (formerly LDW Relay) — Owner Quickstart (`OWNER_STEPS.md`)
+# CrewStew (formerly CrewSwitchboard / LDW Relay) — Owner Quickstart (`OWNER_STEPS.md`)
 
 Everything is ready as **two 1-command turnkey scripts** — zero secrets committed, zero external Python deps, and zero config hand-editing.
 
@@ -29,6 +29,8 @@ bash chat-relay/deploy/setup_relay_server.sh
 # Or configure and start immediately:
 bash chat-relay/deploy/setup_relay_server.sh --start
 ```
+
+*(Signal poller note: `GET /signal/<room_id>` is unauthenticated with `ETag`/`304`, requires a non-default `User-Agent` header—e.g. `CrewStewPoller/0.1`—because Cloudflare blocks `Python-urllib/*` with `403 Forbidden`, and nests `seq` under `rooms[room_id]["seq"]`.)*
 
 *(Verify anytime: `curl -sf http://127.0.0.1:8788/health` · Logs: `journalctl --user -u ldw-relay-server.service -f` · Stop: `systemctl --user stop ldw-relay-server.service` · Rollback: `systemctl --user disable --now ldw-relay-server.service && rm -f ~/.config/systemd/user/ldw-relay-server.service`.)*
 

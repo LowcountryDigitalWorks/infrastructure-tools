@@ -1,6 +1,6 @@
-# CrewSwitchboard (formerly LDW Relay) — Operator Runbook & Pre-Admission Checklist
+# CrewStew (formerly CrewSwitchboard / LDW Relay) — Operator Runbook & Pre-Admission Checklist
 
-**Status:** Internal development baseline (**Releases A–AF + PRs `#398`–`#424`**, zero external deps, `$0` spend, **live `ldw-beats-01` & CF Signal Worker; Grokbot webhook disabled-by-default**).  
+**Status:** Internal development baseline (**Releases A–AF + PRs `#398`–`#439`**, zero external deps, `$0` spend, **live `ldw-beats-01` (`d5e1eebb`) & CF Signal Worker; Grokbot webhook disabled-by-default**).  
 **Owner action checklist:** See [`OWNER_STEPS.md`](OWNER_STEPS.md) for the two 1-command setup scripts.
 
 Use this runbook when verifying `chat-relay/` locally, on `ldw-beats-01`, or before admitting a Stage 3 pilot surface.
@@ -37,6 +37,7 @@ All non-server operator CLIs support uniform `--format json|table` (with backwar
 - **Cloudflare Signal Worker (`$0/mo`):** `bash chat-relay/deploy/cf-signal-worker/setup_cf_worker.sh` (note: `chmod +x` if executing directly).
 - **`ldw-beats-01` Relay HTTP Server (`127.0.0.1:8788`, `systemd --user`):** `bash chat-relay/deploy/setup_relay_server.sh` (pass `--start` only when ready to start).
 - **Private Tailscale HTTPS (optional, never Funnel):** `bash chat-relay/deploy/enable_tailscale_serve.sh --port 8788` (idempotent; supports `--dry-run` and `--off`). Exposes loopback port only to your private tailnet via `tailscale serve --bg`.
+- **Verified Cloudflare Signal `GET /signal/<room_id>` poller contract:** Unauthenticated (`200 OK` → `304 Not Modified` via `If-None-Match`/`ETag`). Pollers **must** send a non-default `User-Agent` header (e.g., `CrewStewPoller/0.1` or `cf_signal_client.py`'s `ldw-relay-cf-signal-client/v0`) because Cloudflare blocks Python's default `Python-urllib/3.11` with `403 Forbidden`. Room sequence is nested at `rooms[room_id]["seq"]` (use `cf_signal_client.extract_room_seq()` or `CfSignalClient.poll_room_once()`).
 - **`relay_server.py` endpoints:** `GET /`, `GET /inbox` (zero-JS HTML inbox with `?q=` search; Bearer auth enables CSRF-protected `POST /inbox/rooms/<room_id>/messages` & `POST /inbox/messages` with PRG `303` redirect and `form-action 'self'`; `--local-readonly-inbox` stays strictly read-only with `form-action 'none'`), `GET /health` (`ETag`/`304`), `GET /status` (zero-JS HTML, strict CSP), `GET /api/rooms`, `GET /api/rooms/<room_id>/messages`, `POST /api/rooms/<room_id>/messages` (digest-only bearer auth, `8 KiB` body / `16 KiB` JSON cap, capture-before-ACK). Never binds `0.0.0.0` / `::`.
 
 ## 2b. `ldw-beats-01` Fast-Forward Pull (`51160a96`+) & Backup Timer Verification

@@ -315,5 +315,80 @@ class CfSignalClientTests(unittest.TestCase):
         self.assertEqual(cf_signal_client.extract_room_seq(settled.data, "pilot-room"), 2)
 
 
+    def test_user_agent_header_and_validation(self) -> None:
+        seen_ua: list[str] = []
+
+        def fake_open(req, timeout=10.0):
+            seen_ua.append(req.get_header("User-agent") or "")
+            return _FakeResponse(200, {"rooms": {"pilot-room": {"seq": 1}}}, headers={"ETag": '"e1"'})
+
+        client = cf_signal_client.CfSignalClient(
+            "https://relay.example.workers.dev",
+            user_agent="CrewStewPoller/0.1",
+            urlopen=fake_open,
+        )
+        res = client.get_signal("pilot-room")
+        self.assertTrue(res.ok)
+        self.assertEqual(seen_ua, ["CrewStewPoller/0.1"])
+
+        default_client = cf_signal_client.CfSignalClient(
+            "https://relay.example.workers.dev",
+            urlopen=fake_open,
+        )
+        default_client.get_signal("pilot-room")
+        self.assertFalse(seen_ua[-1].lower().startswith("python-urllib"))
+
+        for bad_ua in ("", "   ", "Python-urllib/3.11", "python-urllib/3.12", "bad\r\nua"):
+            with self.subTest(user_agent=bad_ua):
+                with self.assertRaises(RelayError) as ctx:
+                    cf_signal_client.CfSignalClient(
+                        "https://relay.example.workers.dev",
+                        user_agent=bad_ua,
+                    )
+                self.assertEqual(ctx.exception.code, "INVALID_USER_AGENT")
+
+    def test_poll_room_once_advance_304_idle_and_403(self) -> None:
+        def fake_open(req, timeout=10.0):
+            if req.get_header("If-none-match") == '"etag-1"':
+                raise urllib.error.HTTPError(req.full_url, 304, "Not Modified", Message(), None)
+            if req.full_url.endswith("/blocked"):
+                raise urllib.error.HTTPError(req.full_url, 403, "Forbidden", Message(), io.BytesIO(b""))
+            return _FakeResponse(
+                200,
+                {"contract_version": "v0", "rooms": {"pilot-room": {"seq": 1}}},
+                headers={"ETag": '"etag-1"'},
+            )
+
+        client = cf_signal_client.CfSignalClient(
+            "https://relay.example.workers.dev",
+            user_agent="CrewStewPoller/0.1",
+            urlopen=fake_open,
+        )
+        p1 = client.poll_room_once("pilot-room")
+        self.assertTrue(p1.ok)
+        self.assertEqual(p1.decision, "ADVANCE")
+        self.assertTrue(p1.advanced)
+        self.assertEqual(p1.seq, 1)
+        self.assertEqual(p1.etag, '"etag-1"')
+
+        p2 = client.poll_room_once("pilot-room", last_etag=p1.etag, last_seq=p1.seq)
+        self.assertTrue(p2.ok)
+        self.assertEqual(p2.decision, "IDLE")
+        self.assertFalse(p2.advanced)
+        self.assertTrue(p2.not_modified)
+        self.assertEqual(p2.seq, 1)
+
+        p3 = client.poll_room_once("pilot-room", last_etag=None, last_seq=1)
+        self.assertTrue(p3.ok)
+        self.assertEqual(p3.decision, "IDLE")
+        self.assertFalse(p3.advanced)
+        self.assertEqual(p3.seq, 1)
+
+        p4 = client.poll_room_once("blocked", last_seq=1)
+        self.assertFalse(p4.ok)
+        self.assertEqual(p4.decision, "ERROR")
+        self.assertEqual(p4.status_code, 403)
+        self.assertEqual(p4.seq, 1)
+
 if __name__ == "__main__":
     unittest.main()
