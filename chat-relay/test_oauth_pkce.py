@@ -274,10 +274,19 @@ class TestOAuthPkce(unittest.TestCase):
         ):
             self.assertNotIn(secret, rendered)
 
-        # Purge expired removes used code + expired family cleanly.
+        # Past refresh_ttl_s but BEFORE absolute_expires_at: used code is purged,
+        # while revoked family & replay markers MUST remain retained through absolute_expires_at.
         now[0] += 301.0
+        purged_mid = tracker.purge_expired()
+        self.assertEqual(purged_mid["purged_codes"], 1)
+        self.assertEqual(purged_mid["purged_families"], 0)
+        self.assertEqual(tracker.index_stats()["refresh_index_size"], 3)
+        self.assertTrue(tracker.family_status(pair1.family_id)["revoked"])
+
+        # Past absolute_expires_at: expired family & replay markers are purged cleanly.
+        now[0] = 2000.0 + oauth_pkce.DEFAULT_MAX_FAMILY_LIFETIME_S
         purged = tracker.purge_expired()
-        self.assertEqual(purged["purged_codes"], 1)
+        self.assertEqual(purged["purged_codes"], 0)
         self.assertEqual(purged["purged_families"], 1)
         self.assertEqual(tracker.index_stats()["refresh_index_size"], 0)
         with self.assertRaises(oauth_pkce.OAuthError) as ctx:
@@ -418,8 +427,20 @@ class TestOAuthPkce(unittest.TestCase):
         # Family1 remains valid and unaffected.
         tracker.verify_access_token(pair1.access_token)
 
-        # Once family1 expires, exchanging code2 purges family1 and succeeds.
+        # Past refresh_ttl_s (100s) but BEFORE absolute_expires_at (150s),
+        # family1 MUST remain retained so replay/revocation history is not dropped early.
         now[0] = 6101.0
+        with self.assertRaises(oauth_pkce.OAuthError) as ctx:
+            tracker.exchange_authorization_code(
+                code=code2,
+                client_id="crewstew-panel",
+                redirect_uri=registered[0],
+                code_verifier=verifier,
+            )
+        self.assertEqual(ctx.exception.code, "server_error")
+
+        # Once family1 reaches absolute_expires_at (6150.0), exchanging code2 purges it and succeeds.
+        now[0] = 6150.0
         pair2 = tracker.exchange_authorization_code(
             code=code2,
             client_id="crewstew-panel",
@@ -484,6 +505,113 @@ class TestOAuthPkce(unittest.TestCase):
         self.assertEqual(outcomes.count("ok"), 1)
         self.assertEqual(outcomes.count("err"), 3)
 
+
+    def test_purge_preserves_access_validity_when_access_ttl_exceeds_refresh_ttl(self) -> None:
+        """purge_expired() must never change access-token validity at the same clock."""
+        registered = ["http://127.0.0.1:8788/oauth/callback"]
+        verifier = oauth_pkce.generate_code_verifier()
+        challenge = oauth_pkce.derive_code_challenge(verifier)
+
+        def verdict(tracker: oauth_pkce.OAuthTokenFamilyTracker, token: str) -> str:
+            try:
+                tracker.verify_access_token(token)
+                return "valid"
+            except oauth_pkce.OAuthError as exc:
+                return exc.code
+
+        for offset_s, expected in (
+            (29.0, "valid"),
+            (30.0, "valid"),
+            (60.0, "valid"),
+            (89.0, "valid"),
+            (90.0, "invalid_token"),
+            (119.0, "invalid_token"),
+            (120.0, "invalid_token"),
+        ):
+            with self.subTest(offset_s=offset_s):
+                now = [7000.0]
+                tracker = oauth_pkce.OAuthTokenFamilyTracker(
+                    clock=lambda: now[0],
+                    access_ttl_s=90.0,
+                    refresh_ttl_s=30.0,
+                    max_family_lifetime_s=120.0,
+                )
+                code = tracker.issue_authorization_code(
+                    client_id="crewstew-panel",
+                    redirect_uri=registered[0],
+                    registered_redirect_uris=registered,
+                    code_challenge=challenge,
+                )
+                pair = tracker.exchange_authorization_code(
+                    code=code,
+                    client_id="crewstew-panel",
+                    redirect_uri=registered[0],
+                    code_verifier=verifier,
+                )
+                now[0] = 7000.0 + offset_s
+                before = verdict(tracker, pair.access_token)
+                tracker.purge_expired()
+                after = verdict(tracker, pair.access_token)
+                self.assertEqual(before, expected)
+                self.assertEqual(after, before)
+
+    def test_replay_history_retained_through_absolute_family_expiry(self) -> None:
+        """Rotated refresh replay markers and revocation persist until absolute_expires_at."""
+        now = [8000.0]
+        tracker = oauth_pkce.OAuthTokenFamilyTracker(
+            clock=lambda: now[0],
+            access_ttl_s=90.0,
+            refresh_ttl_s=30.0,
+            max_family_lifetime_s=120.0,
+        )
+        registered = ["http://127.0.0.1:8788/oauth/callback"]
+        verifier = oauth_pkce.generate_code_verifier()
+        challenge = oauth_pkce.derive_code_challenge(verifier)
+        code = tracker.issue_authorization_code(
+            client_id="crewstew-panel",
+            redirect_uri=registered[0],
+            registered_redirect_uris=registered,
+            code_challenge=challenge,
+        )
+        pair1 = tracker.exchange_authorization_code(
+            code=code,
+            client_id="crewstew-panel",
+            redirect_uri=registered[0],
+            code_verifier=verifier,
+        )
+        pair2 = tracker.rotate_refresh_token(
+            refresh_token=pair1.refresh_token,
+            client_id="crewstew-panel",
+        )
+        # Advance past refresh_expires_at (8030) and access_expires_at (8090),
+        # still strictly before absolute_expires_at (8120).
+        for check_ts in (8035.0, 8095.0, 8119.0):
+            now[0] = check_ts
+            purged = tracker.purge_expired()
+            self.assertEqual(purged["purged_families"], 0)
+            self.assertEqual(tracker.index_stats()["active_families"], 1)
+            self.assertEqual(tracker.index_stats()["refresh_index_size"], 2)
+
+        # Even at t=8119 (past both refresh idle and access TTL), replaying pair1's
+        # rotated refresh token MUST still be detected and revoke the family.
+        with self.assertRaises(oauth_pkce.OAuthError) as ctx:
+            tracker.rotate_refresh_token(
+                refresh_token=pair1.refresh_token,
+                client_id="crewstew-panel",
+            )
+        self.assertEqual(ctx.exception.code, "refresh_token_reused")
+        status = tracker.family_status(pair2.family_id)
+        self.assertTrue(status["revoked"])
+        self.assertTrue(status["reuse_detected"])
+
+        # Once absolute_expires_at (8120) is reached, purge_expired() removes the family
+        # and all replay markers cleanly.
+        now[0] = 8120.0
+        purged_final = tracker.purge_expired()
+        self.assertEqual(purged_final["purged_families"], 1)
+        self.assertEqual(tracker.index_stats()["active_families"], 0)
+        self.assertEqual(tracker.index_stats()["refresh_index_size"], 0)
+        self.assertEqual(tracker.index_stats()["access_index_size"], 0)
 
 if __name__ == "__main__":
     unittest.main()

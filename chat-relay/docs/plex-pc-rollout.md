@@ -274,7 +274,7 @@ Expected: `poll1` returns `status_code=200` (with non-empty `etag`), `poll2` ret
 
 ## 7. Clean Rollback, Task/Service Stop & Readback (Fail Closed)
 
-If anything looks degraded, disable webhook dispatch (`GROKBOT_WEBHOOK_ENABLED=0`), preserve the prior env backup, **verify exact service/task identity**, **fail closed on any stop error**, and explicitly verify either **deliberately stopped** state or **restarted `poll_only` health** (never expect `/health` `200` from a stopped service).
+If anything looks degraded, disable webhook dispatch (`GROKBOT_WEBHOOK_ENABLED=0`), preserve the prior env backup, **reject duplicate/ambiguous `GROKBOT_WEBHOOK_ENABLED` keys** (including `export ` or whitespace-normalized aliases matching `grokbot_webhook.py:parse_env_file`), **parse `enabled: false` from `--check-config` JSON** (never rely on exit code `0` or raw grep alone), **compare exact service/task identity**, **disable triggers for stopped disposition**, and read back explicit **stopped/inactive or disabled state** plus **untruncated `poll_only` `/health` JSON** when restarting.
 
 ### Linux `systemd --user`
 ```bash
@@ -282,34 +282,121 @@ set -euo pipefail
 ENV_FILE="$HOME/.config/ldw-relay/grokbot-webhook.env"
 UNIT_NAME="ldw-relay-grokbot-webhook.service"
 SERVER_UNIT="ldw-relay-server.service"
+EXPECTED_WEBHOOK_FRAGMENT="$HOME/.config/systemd/user/$UNIT_NAME"
+EXPECTED_WEBHOOK_SCRIPT="$HOME/infrastructure-tools/chat-relay/grokbot_webhook.py"
+EXPECTED_SERVER_FRAGMENT="$HOME/.config/systemd/user/$SERVER_UNIT"
+EXPECTED_SERVER_SCRIPT="$HOME/infrastructure-tools/chat-relay/relay_server.py"
 
 test ! -L "$ENV_FILE" && test -f "$ENV_FILE" || { echo "Missing/symlink env file: $ENV_FILE" >&2; exit 1; }
 cp -p "$ENV_FILE" "${ENV_FILE}.rollback.$(date -u +%Y%m%dT%H%M%SZ)"
 chmod 0600 "${ENV_FILE}".rollback.*
 
-# Force dispatch disabled (matching deploy/grokbot-webhook.env.example: 0=disabled, 1=enabled).
-sed -i 's/^GROKBOT_WEBHOOK_ENABLED=.*/GROKBOT_WEBHOOK_ENABLED=0/' "$ENV_FILE"
-grep -qx 'GROKBOT_WEBHOOK_ENABLED=0' "$ENV_FILE" || { echo "Rollback flag readback failed" >&2; exit 1; }
-python3 "$HOME/infrastructure-tools/chat-relay/grokbot_webhook.py" --env-file "$ENV_FILE" --check-config
+# Require a single canonical GROKBOT_WEBHOOK_ENABLED key (fail closed on duplicates/aliases),
+# set it to 0, and verify readback using the same normalization rules as grokbot_webhook.py.
+python3 - "$ENV_FILE" << 'EOF'
+from pathlib import Path
+import sys
 
-# Verify exact webhook unit identity, stop it, and confirm disabled/inactive state.
-systemctl --user show "$UNIT_NAME" -p Id,FragmentPath,ActiveState,UnitFileState
-systemctl --user stop "$UNIT_NAME"
-test "$(systemctl --user is-active "$UNIT_NAME" || true)" != "active" || { echo "$UNIT_NAME still active" >&2; exit 1; }
+env_path = Path(sys.argv[1])
+lines = env_path.read_text(encoding="utf-8").splitlines()
+matches = []
+updated = []
+for idx, line in enumerate(lines, start=1):
+    stripped = line.strip()
+    if stripped and not stripped.startswith("#"):
+        cand = stripped[len("export "):].strip() if stripped.startswith("export ") else stripped
+        if "=" in cand:
+            key, _ = cand.split("=", 1)
+            if key.strip() == "GROKBOT_WEBHOOK_ENABLED":
+                matches.append((idx, line))
+                updated.append("GROKBOT_WEBHOOK_ENABLED=0")
+                continue
+    updated.append(line)
 
-# Option A — deliberately stopped server:
-#   systemctl --user stop "$SERVER_UNIT"
-#   test "$(systemctl --user is-active "$SERVER_UNIT" || true)" != "active" || { echo "$SERVER_UNIT still active" >&2; exit 1; }
-# Option B — restart server in poll_only mode and verify /health:
+if len(matches) != 1:
+    raise SystemExit(
+        f"Expected exactly 1 canonical GROKBOT_WEBHOOK_ENABLED entry in {env_path}, found {len(matches)}: lines {[m[0] for m in matches]}"
+    )
+if matches[0][1] != matches[0][1].strip() or matches[0][1].strip().startswith("export "):
+    raise SystemExit(f"Ambiguous non-canonical GROKBOT_WEBHOOK_ENABLED line: {matches[0][0]}")
+
+env_path.write_text("\n".join(updated) + "\n", encoding="utf-8")
+EOF
+
+# Explicitly parse --check-config JSON and assert status=="OK" and enabled is False
+# (grokbot_webhook.py --check-config exits 0 even when enabled is true).
+CHECK_JSON="$(python3 "$EXPECTED_WEBHOOK_SCRIPT" --env-file "$ENV_FILE" --check-config)"
+python3 - "$CHECK_JSON" << 'EOF'
+import json, sys
+data = json.loads(sys.argv[1])
+if data.get("status") != "OK" or data.get("enabled") is not False:
+    raise SystemExit(f"Rollback check-config did not confirm disabled state: {data}")
+print("check-config confirmed:", json.dumps(data, sort_keys=True))
+EOF
+
+# Compare exact webhook unit identity (Id, FragmentPath, ExecStart), disable triggers, stop,
+# and read back explicit inactive + disabled state (never treat failed/not-found as stopped).
+UNIT_INFO="$(systemctl --user show "$UNIT_NAME" -p Id,FragmentPath,ExecStart,ActiveState,UnitFileState)"
+python3 - "$UNIT_INFO" "$UNIT_NAME" "$EXPECTED_WEBHOOK_FRAGMENT" "$EXPECTED_WEBHOOK_SCRIPT" << 'EOF'
+import sys
+raw, exp_id, exp_frag, exp_script = sys.argv[1:5]
+kv = dict(line.split("=", 1) for line in raw.splitlines() if "=" in line)
+if kv.get("Id") != exp_id:
+    raise SystemExit(f"Unit Id mismatch: {kv.get('Id')!r} != {exp_id!r}")
+if kv.get("FragmentPath") != exp_frag:
+    raise SystemExit(f"FragmentPath mismatch: {kv.get('FragmentPath')!r} != {exp_frag!r}")
+if exp_script not in kv.get("ExecStart", ""):
+    raise SystemExit(f"ExecStart mismatch: {kv.get('ExecStart')!r} missing {exp_script!r}")
+EOF
+
+systemctl --user disable --now "$UNIT_NAME"
+POST_STATE="$(systemctl --user show "$UNIT_NAME" -p ActiveState,UnitFileState)"
+python3 - "$POST_STATE" << 'EOF'
+import sys
+kv = dict(line.split("=", 1) for line in sys.argv[1].splitlines() if "=" in line)
+if kv.get("ActiveState") != "inactive":
+    raise SystemExit(f"Expected ActiveState=inactive after stop, got {kv.get('ActiveState')!r}")
+if kv.get("UnitFileState") not in {"disabled", "masked", "static"}:
+    raise SystemExit(f"Expected disabled/masked/static UnitFileState, got {kv.get('UnitFileState')!r}")
+print("webhook unit stopped/disabled:", kv)
+EOF
+
+# Option A — deliberately stopped server (verify exact identity, disable triggers, confirm inactive):
+#   systemctl --user disable --now "$SERVER_UNIT"
+#   SERVER_POST="$(systemctl --user show "$SERVER_UNIT" -p ActiveState,UnitFileState)"
+#   # Assert ActiveState=inactive and UnitFileState in {disabled, masked, static}.
+#
+# Option B — restart server in poll_only mode after verifying exact SERVER_UNIT identity
+# and read back untruncated /health JSON:
+SERVER_INFO="$(systemctl --user show "$SERVER_UNIT" -p Id,FragmentPath,ExecStart)"
+python3 - "$SERVER_INFO" "$SERVER_UNIT" "$EXPECTED_SERVER_FRAGMENT" "$EXPECTED_SERVER_SCRIPT" << 'EOF'
+import sys
+raw, exp_id, exp_frag, exp_script = sys.argv[1:5]
+kv = dict(line.split("=", 1) for line in raw.splitlines() if "=" in line)
+if kv.get("Id") != exp_id or kv.get("FragmentPath") != exp_frag or exp_script not in kv.get("ExecStart", ""):
+    raise SystemExit(f"Server unit identity mismatch: {kv}")
+EOF
 systemctl --user restart "$SERVER_UNIT"
-systemctl --user is-active --quiet "$SERVER_UNIT"
-curl -sf http://127.0.0.1:8788/health | head -c 300; echo
+test "$(systemctl --user show "$SERVER_UNIT" -p ActiveState --value)" = "active"
+HEALTH_JSON="$(curl -sf http://127.0.0.1:8788/health)"
+python3 - "$HEALTH_JSON" << 'EOF'
+import json, sys
+h = json.loads(sys.argv[1])
+if h.get("ok") is not True or h.get("status") != "READY_READ_ONLY" or h.get("wake_authority") != "NONE":
+    raise SystemExit(f"Unexpected poll_only /health JSON: {h}")
+print(json.dumps(h, sort_keys=True))
+EOF
 ```
 
 ### Windows Plex PC (PowerShell)
 ```powershell
 $ErrorActionPreference = "Stop"
 $TaskName = "LDW-CrewStew-Relay"
+$ExpectedTaskPath = "\"
+$ExpectedPrincipal = "$env:USERDOMAIN\$env:USERNAME"
+$ExpectedExecute = "py.exe"
+$ExpectedScript = Join-Path $env:USERPROFILE "infrastructure-tools\chat-relay\relay_server.py"
+$WebhookScript = Join-Path $env:USERPROFILE "infrastructure-tools\chat-relay\grokbot_webhook.py"
 $EnvFile = Join-Path $env:APPDATA "ldw-relay\grokbot-webhook.env"
 
 if (-not (Test-Path -LiteralPath $EnvFile -PathType Leaf)) {
@@ -325,48 +412,82 @@ $Backup = "$EnvFile.rollback." + (Get-Date).ToUniversalTime().ToString("yyyyMMdd
 Copy-Item -LiteralPath $EnvFile -Destination $Backup -Force
 Assert-OwnerOnlyAcl -TargetPath $Backup -IsDirectory $false
 
-# Force dispatch disabled (0=disabled, 1=enabled) and verify readback.
+# Require a single canonical GROKBOT_WEBHOOK_ENABLED key (fail closed on duplicates/export/whitespace aliases).
 $Lines = Get-Content -LiteralPath $EnvFile
-$Updated = $Lines | ForEach-Object { $_ -replace '^GROKBOT_WEBHOOK_ENABLED=.*$', 'GROKBOT_WEBHOOK_ENABLED=0' }
-Set-Content -LiteralPath $EnvFile -Value $Updated -Encoding UTF8
+$KeyIndices = @()
+for ($i = 0; $i -lt $Lines.Count; $i++) {
+  $Trimmed = $Lines[$i].Trim()
+  if (-not $Trimmed -or $Trimmed.StartsWith("#")) { continue }
+  $Cand = if ($Trimmed.StartsWith("export ")) { $Trimmed.Substring(7).Trim() } else { $Trimmed }
+  if ($Cand -match '^([^=]+)=') {
+    if ($Matches[1].Trim() -eq "GROKBOT_WEBHOOK_ENABLED") {
+      $KeyIndices += $i
+    }
+  }
+}
+if ($KeyIndices.Count -ne 1) {
+  throw "Expected exactly 1 canonical GROKBOT_WEBHOOK_ENABLED key in $EnvFile, found $($KeyIndices.Count)"
+}
+$Idx = $KeyIndices[0]
+if ($Lines[$Idx].Trim().StartsWith("export ") -or ($Lines[$Idx] -ne $Lines[$Idx].Trim())) {
+  throw "Ambiguous non-canonical GROKBOT_WEBHOOK_ENABLED line at index $Idx"
+}
+$Lines[$Idx] = "GROKBOT_WEBHOOK_ENABLED=0"
+Set-Content -LiteralPath $EnvFile -Value $Lines -Encoding UTF8
 Assert-OwnerOnlyAcl -TargetPath $EnvFile -IsDirectory $false
-$DisabledMatch = @(Select-String -LiteralPath $EnvFile -Pattern '^GROKBOT_WEBHOOK_ENABLED=0$')
-if ($DisabledMatch.Count -ne 1) {
-  throw "Rollback flag readback failed in $EnvFile (expected single GROKBOT_WEBHOOK_ENABLED=0 line)"
-}
-py -3.11 (Join-Path $env:USERPROFILE "infrastructure-tools\chat-relay\grokbot_webhook.py") --env-file $EnvFile --check-config
+
+# Parse --check-config JSON and explicitly require status=="OK" and boolean enabled==false.
+$CheckRaw = & py -3.11 $WebhookScript --env-file $EnvFile --check-config
 if ($LASTEXITCODE -ne 0) { throw "grokbot_webhook --check-config failed ($LASTEXITCODE)" }
-
-# Verify exact scheduled task identity before stopping (never ignore errors).
-$Task = Get-ScheduledTask -TaskName $TaskName -ErrorAction Stop
-if ($Task.TaskName -ne $TaskName) {
-  throw "Task identity mismatch: $($Task.TaskName) != $TaskName"
-}
-$ActionSummary = ($Task.Actions | ForEach-Object { "$($_.Execute) $($_.Arguments)" }) -join "; "
-if ($ActionSummary -notmatch 'relay_server\.py') {
-  throw "Unexpected task action for ${TaskName}: $ActionSummary"
+$CheckObj = $CheckRaw | ConvertFrom-Json
+if ($CheckObj.status -ne "OK" -or $CheckObj.enabled -isnot [bool] -or $CheckObj.enabled -ne $false) {
+  throw "Rollback check-config did not confirm enabled=false: $CheckRaw"
 }
 
-# Stop task fail-closed (no SilentlyContinue) and verify actual stopped state.
-Stop-ScheduledTask -TaskName $TaskName -ErrorAction Stop
-$PostStop = Get-ScheduledTask -TaskName $TaskName -ErrorAction Stop
-if ($PostStop.State -eq "Running") {
-  throw "Task $TaskName is still Running after Stop-ScheduledTask"
+# Verify exact scheduled task identity (TaskName, TaskPath, Principal, Execute, Arguments).
+$Task = Get-ScheduledTask -TaskName $TaskName -TaskPath $ExpectedTaskPath -ErrorAction Stop
+if ($Task.TaskName -ne $TaskName -or $Task.TaskPath -ne $ExpectedTaskPath) {
+  throw "Task identity mismatch: $($Task.TaskPath)$($Task.TaskName)"
+}
+if ($Task.Principal.UserId -ne $ExpectedPrincipal) {
+  throw "Task principal mismatch: $($Task.Principal.UserId) != $ExpectedPrincipal"
+}
+if ($Task.Actions.Count -ne 1) {
+  throw "Unexpected action count for ${TaskName}: $($Task.Actions.Count)"
+}
+$Action = $Task.Actions[0]
+if ([IO.Path]::GetFileName($Action.Execute) -ne $ExpectedExecute) {
+  throw "Task executable mismatch: $($Action.Execute) != $ExpectedExecute"
+}
+if (-not ($Action.Arguments -and $Action.Arguments.Contains($ExpectedScript))) {
+  throw "Task arguments mismatch: $($Action.Arguments) missing $ExpectedScript"
+}
+
+# Option A (DEFAULT for rollback) — disable triggers, stop fail-closed, and read back Disabled state.
+Disable-ScheduledTask -TaskName $TaskName -TaskPath $ExpectedTaskPath -ErrorAction Stop | Out-Null
+Stop-ScheduledTask -TaskName $TaskName -TaskPath $ExpectedTaskPath -ErrorAction Stop
+$PostStop = Get-ScheduledTask -TaskName $TaskName -TaskPath $ExpectedTaskPath -ErrorAction Stop
+if ($PostStop.State -ne "Disabled") {
+  throw "Task $TaskName did not reach Disabled state after stop/disable: $($PostStop.State)"
 }
 $PostStop | Select-Object TaskName, TaskPath, State
-
-# Option A (DEFAULT for rollback) — deliberately stopped state:
-# Confirm loopback port 8788 is closed (do NOT expect /health 200 while stopped).
 $Listening = Get-NetTCPConnection -LocalAddress 127.0.0.1 -LocalPort 8788 -State Listen -ErrorAction SilentlyContinue
 if ($Listening) {
   throw "Port 127.0.0.1:8788 is still listening after stop (PID=$($Listening.OwningProcess))"
 }
 
 # Option B (explicitly requested poll_only restart ONLY after dispatch-disabled readback):
-# Start-ScheduledTask -TaskName $TaskName -ErrorAction Stop
-# $AfterStart = Get-ScheduledTask -TaskName $TaskName -ErrorAction Stop
+# Enable-ScheduledTask -TaskName $TaskName -TaskPath $ExpectedTaskPath -ErrorAction Stop | Out-Null
+# Start-ScheduledTask -TaskName $TaskName -TaskPath $ExpectedTaskPath -ErrorAction Stop
+# $AfterStart = Get-ScheduledTask -TaskName $TaskName -TaskPath $ExpectedTaskPath -ErrorAction Stop
 # if ($AfterStart.State -ne "Running") { throw "Task $TaskName failed to reach Running state: $($AfterStart.State)" }
-# curl.exe -sf http://127.0.0.1:8788/health
+# $HealthRaw = & curl.exe -sf http://127.0.0.1:8788/health
+# if ($LASTEXITCODE -ne 0) { throw "poll_only /health check failed ($LASTEXITCODE)" }
+# $HealthObj = $HealthRaw | ConvertFrom-Json
+# if ($HealthObj.ok -ne $true -or $HealthObj.status -ne "READY_READ_ONLY" -or $HealthObj.wake_authority -ne "NONE") {
+#   throw "Unexpected poll_only /health JSON: $HealthRaw"
+# }
+# $HealthRaw
 ```
 
 *(Keep `BO#458` `poll_only` + Agent Relay active until live correlation and fresh author-/influence-excluded IR clear.)*
