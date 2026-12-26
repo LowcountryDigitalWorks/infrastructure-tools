@@ -34,7 +34,10 @@ fixes (``#207#issuecomment-8089169462``):
   (``safe_to_rollback=False``, ``duplicate_count=None``) and
   ``record_receipt`` refuses absent digests with ``409``
   (``CORRELATION_HISTORY_EXHAUSTED``) unless the caller supplies explicit
-  ``known_new=True`` admission proof (which still never bypasses retained
+  ``known_new=True`` (a caller assertion, NOT self-proving: live receiver
+  integration must derive it from authenticated durable admission authority,
+  never unchecked external input; old-format previously-pruned histories
+  cannot prove newness, and ``known_new=True`` still never bypasses retained
   records or tombstones).
 - Enforces monotonic stage timestamps (``stage_ts >= prior_stage_ts``),
   complete prerequisite stage history, and timestamp-envelope binding
@@ -635,8 +638,12 @@ class ReceiverCorrelationStore:
         Once expired tombstones have been pruned (``history_pruned_through`` is
         not ``None``), an absent ``event_id`` is ambiguous and fails closed with
         ``409 CORRELATION_HISTORY_EXHAUSTED`` unless the caller supplies
-        explicit ``known_new=True`` admission proof. Retained records and
-        tombstones are always checked first regardless of ``known_new``.
+        explicit ``known_new=True``. Integration gate: ``known_new=True`` is
+        a caller assertion, not itself proof — actual receiver code must derive
+        it from authenticated durable admission authority, never unchecked
+        external input, and old-format previously-pruned histories cannot prove
+        newness. Retained records and tombstones are always checked first
+        regardless of ``known_new``.
         """
         if type(known_new) is not bool:
             raise RelayError(400, "INVALID_KNOWN_NEW_FLAG")

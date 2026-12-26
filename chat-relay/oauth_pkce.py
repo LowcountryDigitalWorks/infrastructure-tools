@@ -2,22 +2,27 @@
 
 Matches ``chat-relay/docs/oauth21-pkce-contract.md``:
 - Mandatory PKCE ``S256`` (``plain`` is rejected).
-- Exact-match ``redirect_uri`` validation (no wildcards, no fragments).
-- Least-privilege scope validation (``relay:read|send|signal|admin``).
+- Exact-match ``redirect_uri`` validation (no wildcards, no fragments, no userinfo).
+- Least-privilege scope validation (``relay:read|send|signal|admin``) with client
+  policy enforcement including default scope validation.
 - Digest-only ``SHA-256`` token storage with constant-time ``hmac.compare_digest``.
-- Refresh-token rotation with reuse detection that revokes the entire token family.
+- Refresh-token rotation with client binding checked before reuse revocation.
+- Thread-safe in-memory tracker with bounded expiry cleanup; NOT yet wired to HTTP.
+  Persisted restart-safe token families, atomic durable single-use transactions,
+  and server-derived client/principal/room policy binding MUST precede HTTP enablement.
 - Zero network calls, zero external dependencies, zero plaintext tokens persisted.
 """
 from __future__ import annotations
 
 import base64
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import hmac
 import math
 import re
 import secrets
+import threading
 import time
 from typing import Any
 from urllib.parse import urlsplit
@@ -49,10 +54,14 @@ class OAuthError(ValueError):
 
 @dataclass(frozen=True)
 class TokenPair:
-    """Issued OAuth 2.1 bearer + refresh token pair (returned once, never stored plaintext)."""
+    """Issued OAuth 2.1 bearer + refresh token pair (returned once, never stored plaintext).
 
-    access_token: str
-    refresh_token: str
+    ``access_token`` and ``refresh_token`` are excluded from ``repr()`` as
+    defense-in-depth so secrets do not leak into tracebacks or structured logs.
+    """
+
+    access_token: str = field(repr=False)
+    refresh_token: str = field(repr=False)
     scopes: tuple[str, ...]
     expires_in: int
     family_id: str
@@ -141,15 +150,42 @@ def verify_code_challenge(
     return hmac.compare_digest(computed, expected_challenge)
 
 
+def _normalize_allowed_scopes(allowed: Iterable[str] | None) -> frozenset[str]:
+    if allowed is None:
+        return ALLOWED_SCOPES
+    if isinstance(allowed, (str, bytes)) or not isinstance(allowed, Iterable):
+        raise OAuthError("invalid_scope", "allowed scopes must be an iterable of scope strings")
+    items = list(allowed)
+    for item in items:
+        if not isinstance(item, str) or not item or item != item.strip():
+            raise OAuthError("invalid_scope", "allowed scope entries must be non-empty trimmed strings")
+    permitted = frozenset(items)
+    if not permitted:
+        raise OAuthError("invalid_scope", "allowed scopes must not be empty")
+    if not permitted.issubset(ALLOWED_SCOPES):
+        unknown_allowed = sorted(permitted - ALLOWED_SCOPES)
+        raise OAuthError("invalid_scope", f"unknown allowed scopes: {', '.join(unknown_allowed)}")
+    return permitted
+
+
 def validate_scopes(
     requested: Iterable[str] | str | None,
     *,
     allowed: Iterable[str] | None = None,
     allow_admin: bool = False,
 ) -> tuple[str, ...]:
-    """Validate and normalize least-privilege OAuth scopes."""
+    """Validate and normalize least-privilege OAuth scopes against client policy."""
+    permitted = _normalize_allowed_scopes(allowed)
+
     if requested is None:
+        if not set(DEFAULT_SCOPES).issubset(permitted):
+            missing = ", ".join(sorted(set(DEFAULT_SCOPES) - permitted))
+            raise OAuthError(
+                "invalid_scope",
+                f"default scope not permitted by client policy: {missing}",
+            )
         return DEFAULT_SCOPES
+
     if isinstance(requested, str):
         raw_items = [part for part in requested.split(" ") if part]
     elif isinstance(requested, (list, tuple, set, frozenset)):
@@ -159,11 +195,6 @@ def validate_scopes(
 
     if not raw_items:
         raise OAuthError("invalid_scope", "at least one scope is required")
-
-    permitted = ALLOWED_SCOPES if allowed is None else frozenset(allowed)
-    if not permitted.issubset(ALLOWED_SCOPES):
-        unknown_allowed = sorted(permitted - ALLOWED_SCOPES)
-        raise OAuthError("invalid_scope", f"unknown allowed scopes: {', '.join(unknown_allowed)}")
 
     normalized: set[str] = set()
     for item in raw_items:
@@ -178,17 +209,28 @@ def validate_scopes(
 
 
 def validate_redirect_uri(uri: str, registered_uris: Iterable[str]) -> str:
-    """Validate an exact-match OAuth 2.1 ``redirect_uri`` (no wildcards or fragments)."""
+    """Validate an exact-match OAuth 2.1 ``redirect_uri`` (no wildcards, fragments, or userinfo)."""
     if not isinstance(uri, str) or not uri or "*" in uri or "#" in uri:
         raise OAuthError("invalid_redirect_uri", "redirect_uri must not be empty or contain '*' or '#'")
-    if any(ch.isspace() for ch in uri):
-        raise OAuthError("invalid_redirect_uri", "redirect_uri must not contain whitespace")
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in uri):
+        raise OAuthError("invalid_redirect_uri", "redirect_uri must not contain whitespace or control chars")
+    if isinstance(registered_uris, (str, bytes)) or not isinstance(registered_uris, Iterable):
+        raise OAuthError("invalid_redirect_uri", "registered_uris must be an iterable of exact URI strings")
+    registered_set: set[str] = set()
+    for entry in registered_uris:
+        if not isinstance(entry, str) or not entry:
+            raise OAuthError("invalid_redirect_uri", "registered_uris entries must be non-empty strings")
+        registered_set.add(entry)
+    if not registered_set:
+        raise OAuthError("invalid_redirect_uri", "registered_uris must not be empty")
     parsed = urlsplit(uri)
     if parsed.scheme not in ("https", "http") or not parsed.hostname:
         raise OAuthError("invalid_redirect_uri", "redirect_uri must be an absolute https or loopback http URI")
+    if parsed.username is not None or parsed.password is not None:
+        raise OAuthError("invalid_redirect_uri", "redirect_uri must not contain userinfo")
     if parsed.scheme == "http" and parsed.hostname.lower() not in _LOOPBACK_HOSTS:
         raise OAuthError("invalid_redirect_uri", "plain http redirect_uri is allowed only for loopback hosts")
-    if uri not in set(registered_uris):
+    if uri not in registered_set:
         raise OAuthError("invalid_redirect_uri", "redirect_uri does not exactly match a registered URI")
     return uri
 
@@ -211,11 +253,17 @@ def verify_token_digest(token: str, expected_sha256: str) -> bool:
 
 
 class OAuthTokenFamilyTracker:
-    """In-memory OAuth 2.1 auth-code & refresh-token rotation/reuse tracker.
+    """Thread-safe, in-memory OAuth 2.1 auth-code & refresh-token rotation/reuse tracker.
 
     Stores only ``SHA-256`` digests of authorization codes, access tokens, and
-    refresh tokens. Presenting an already-rotated refresh token triggers reuse
-    detection and revokes the entire token family immediately.
+    refresh tokens. Presenting an already-rotated refresh token with matching
+    ``client_id`` triggers reuse detection and revokes the entire token family.
+
+    Note: This module is a pure stdlib in-memory core (not wired to HTTP).
+    Before enabling live OAuth endpoints, integrate server-side client registry
+    policy (never trusting caller-supplied ``registered_redirect_uris``,
+    ``allowed_scopes``, or ``allow_admin``) and durable restart-safe atomic
+    persistence with replay retention.
     """
 
     def __init__(
@@ -228,6 +276,7 @@ class OAuthTokenFamilyTracker:
         self._clock: Callable[[], float] = clock or time.monotonic
         self._access_ttl_s = _validate_finite_positive(access_ttl_s, "access_ttl_s")
         self._refresh_ttl_s = _validate_finite_positive(refresh_ttl_s, "refresh_ttl_s")
+        self._lock = threading.Lock()
         self._codes: dict[str, _AuthCodeRecord] = {}
         self._families: dict[str, _TokenFamily] = {}
         self._refresh_index: dict[str, str] = {}
@@ -235,6 +284,42 @@ class OAuthTokenFamilyTracker:
 
     def _now(self) -> float:
         return _validate_clock_value(self._clock())
+
+    def _purge_expired_unlocked(self, now: float) -> dict[str, int]:
+        expired_codes = [
+            digest for digest, rec in self._codes.items()
+            if rec.used or now >= rec.expires_at
+        ]
+        for digest in expired_codes:
+            del self._codes[digest]
+
+        expired_families = [
+            fid for fid, fam in self._families.items()
+            if now >= fam.refresh_expires_at
+        ]
+        for fid in expired_families:
+            fam = self._families.pop(fid)
+            self._access_index.pop(fam.active_access_sha256, None)
+            self._refresh_index.pop(fam.active_refresh_sha256, None)
+            for old_rt in fam.rotated_refresh_sha256s:
+                self._refresh_index.pop(old_rt, None)
+        # Drop any stale access-token index entries pointing to purged families.
+        stale_access = [
+            digest for digest, fid in self._access_index.items()
+            if fid not in self._families
+        ]
+        for digest in stale_access:
+            del self._access_index[digest]
+
+        return {
+            "purged_codes": len(expired_codes),
+            "purged_families": len(expired_families),
+        }
+
+    def purge_expired(self) -> dict[str, int]:
+        """Remove used/expired authorization codes and expired token families."""
+        with self._lock:
+            return self._purge_expired_unlocked(self._now())
 
     def issue_authorization_code(
         self,
@@ -245,10 +330,16 @@ class OAuthTokenFamilyTracker:
         code_challenge: str,
         code_challenge_method: str = "S256",
         scopes: Iterable[str] | str | None = None,
+        allowed_scopes: Iterable[str] | None = None,
         allow_admin: bool = False,
         ttl_s: float = DEFAULT_AUTH_CODE_TTL_S,
     ) -> str:
-        """Issue a single-use authorization code bound to client, redirect URI, PKCE S256, and scopes."""
+        """Issue a single-use authorization code bound to client, redirect URI, PKCE S256, and scopes.
+
+        Callers integrating HTTP endpoints MUST supply ``registered_redirect_uris``,
+        ``allowed_scopes``, and ``allow_admin`` from authenticated server-side
+        client/principal policy, never from untrusted request input.
+        """
         if not isinstance(client_id, str) or not client_id.strip():
             raise OAuthError("invalid_client", "client_id must be a non-empty string")
         if code_challenge_method != "S256":
@@ -257,18 +348,21 @@ class OAuthTokenFamilyTracker:
             raise OAuthError("invalid_request", "code_challenge must be a 43-char base64url S256 digest")
 
         exact_redirect = validate_redirect_uri(redirect_uri, registered_redirect_uris)
-        norm_scopes = validate_scopes(scopes, allow_admin=allow_admin)
+        norm_scopes = validate_scopes(scopes, allowed=allowed_scopes, allow_admin=allow_admin)
         code_ttl = _validate_finite_positive(ttl_s, "ttl_s")
 
         raw_code = secrets.token_urlsafe(32)
         code_digest = hash_token_sha256(raw_code)
-        self._codes[code_digest] = _AuthCodeRecord(
-            client_id=client_id.strip(),
-            redirect_uri=exact_redirect,
-            code_challenge=code_challenge,
-            scopes=norm_scopes,
-            expires_at=self._now() + code_ttl,
-        )
+        with self._lock:
+            now = self._now()
+            self._purge_expired_unlocked(now)
+            self._codes[code_digest] = _AuthCodeRecord(
+                client_id=client_id.strip(),
+                redirect_uri=exact_redirect,
+                code_challenge=code_challenge,
+                scopes=norm_scopes,
+                expires_at=now + code_ttl,
+            )
         return raw_code
 
     def exchange_authorization_code(
@@ -279,101 +373,107 @@ class OAuthTokenFamilyTracker:
         redirect_uri: str,
         code_verifier: str,
     ) -> TokenPair:
-        """Exchange a single-use authorization code with PKCE S256 verification."""
+        """Atomically exchange a single-use authorization code with PKCE S256 verification."""
         if not isinstance(code, str) or not code:
             raise OAuthError("invalid_grant", "authorization code is required")
         code_digest = hash_token_sha256(code)
-        record = self._codes.get(code_digest)
-        if record is None:
-            raise OAuthError("invalid_grant", "unknown authorization code")
-        if record.used:
-            raise OAuthError("invalid_grant", "authorization code already used")
-        # Mark single-use before checks so failed replays cannot brute-force.
-        record.used = True
-        if self._now() >= record.expires_at:
-            raise OAuthError("invalid_grant", "authorization code expired")
-        if not isinstance(client_id, str) or not hmac.compare_digest(client_id.strip(), record.client_id):
-            raise OAuthError("invalid_grant", "client_id mismatch")
-        if not isinstance(redirect_uri, str) or not hmac.compare_digest(redirect_uri, record.redirect_uri):
-            raise OAuthError("invalid_grant", "redirect_uri mismatch")
-        if not verify_code_challenge(code_verifier, record.code_challenge, method="S256"):
-            raise OAuthError("invalid_grant", "PKCE S256 verification failed")
+        with self._lock:
+            record = self._codes.get(code_digest)
+            if record is None:
+                raise OAuthError("invalid_grant", "unknown authorization code")
+            if record.used:
+                raise OAuthError("invalid_grant", "authorization code already used")
+            # Mark single-use before checks so failed replays cannot brute-force.
+            record.used = True
+            now = self._now()
+            if now >= record.expires_at:
+                raise OAuthError("invalid_grant", "authorization code expired")
+            if not isinstance(client_id, str) or not hmac.compare_digest(client_id.strip(), record.client_id):
+                raise OAuthError("invalid_grant", "client_id mismatch")
+            if not isinstance(redirect_uri, str) or not hmac.compare_digest(redirect_uri, record.redirect_uri):
+                raise OAuthError("invalid_grant", "redirect_uri mismatch")
+            if not verify_code_challenge(code_verifier, record.code_challenge, method="S256"):
+                raise OAuthError("invalid_grant", "PKCE S256 verification failed")
 
-        now = self._now()
-        family_id = f"fam_{secrets.token_urlsafe(12)}"
-        access_token = secrets.token_urlsafe(32)
-        refresh_token = secrets.token_urlsafe(32)
-        access_digest = hash_token_sha256(access_token)
-        refresh_digest = hash_token_sha256(refresh_token)
+            family_id = f"fam_{secrets.token_urlsafe(12)}"
+            access_token = secrets.token_urlsafe(32)
+            refresh_token = secrets.token_urlsafe(32)
+            access_digest = hash_token_sha256(access_token)
+            refresh_digest = hash_token_sha256(refresh_token)
 
-        family = _TokenFamily(
-            family_id=family_id,
-            client_id=record.client_id,
-            scopes=record.scopes,
-            active_access_sha256=access_digest,
-            access_expires_at=now + self._access_ttl_s,
-            active_refresh_sha256=refresh_digest,
-            refresh_expires_at=now + self._refresh_ttl_s,
-            rotated_refresh_sha256s=set(),
-        )
-        self._families[family_id] = family
-        self._access_index[access_digest] = family_id
-        self._refresh_index[refresh_digest] = family_id
-        return TokenPair(
-            access_token=access_token,
-            refresh_token=refresh_token,
-            scopes=record.scopes,
-            expires_in=int(self._access_ttl_s),
-            family_id=family_id,
-        )
+            family = _TokenFamily(
+                family_id=family_id,
+                client_id=record.client_id,
+                scopes=record.scopes,
+                active_access_sha256=access_digest,
+                access_expires_at=now + self._access_ttl_s,
+                active_refresh_sha256=refresh_digest,
+                refresh_expires_at=now + self._refresh_ttl_s,
+                rotated_refresh_sha256s=set(),
+            )
+            self._families[family_id] = family
+            self._access_index[access_digest] = family_id
+            self._refresh_index[refresh_digest] = family_id
+            return TokenPair(
+                access_token=access_token,
+                refresh_token=refresh_token,
+                scopes=record.scopes,
+                expires_in=int(self._access_ttl_s),
+                family_id=family_id,
+            )
 
     def rotate_refresh_token(self, *, refresh_token: str, client_id: str) -> TokenPair:
-        """Rotate a refresh token; presenting a rotated token revokes the entire family."""
+        """Atomically rotate a refresh token; presenting a rotated token revokes the family.
+
+        ``client_id`` binding is verified before any reuse-revocation side effect so
+        an unbound wrong-client caller cannot revoke another client's active family.
+        """
         if not isinstance(refresh_token, str) or not refresh_token:
             raise OAuthError("invalid_grant", "refresh_token is required")
         refresh_digest = hash_token_sha256(refresh_token)
-        family_id = self._refresh_index.get(refresh_digest)
-        if family_id is None:
-            raise OAuthError("invalid_grant", "unknown refresh_token")
-        family = self._families[family_id]
+        with self._lock:
+            family_id = self._refresh_index.get(refresh_digest)
+            if family_id is None:
+                raise OAuthError("invalid_grant", "unknown refresh_token")
+            family = self._families[family_id]
 
-        if refresh_digest in family.rotated_refresh_sha256s:
-            family.revoked = True
-            family.reuse_detected = True
-            raise OAuthError("refresh_token_reused", "rotated refresh token reused; family revoked")
-        if family.revoked:
-            raise OAuthError("invalid_grant", "token family is revoked")
-        if not isinstance(client_id, str) or not hmac.compare_digest(client_id.strip(), family.client_id):
-            raise OAuthError("invalid_grant", "client_id mismatch")
-        if self._now() >= family.refresh_expires_at:
-            family.revoked = True
-            raise OAuthError("invalid_grant", "refresh_token expired")
-        if not hmac.compare_digest(refresh_digest, family.active_refresh_sha256):
-            family.revoked = True
-            family.reuse_detected = True
-            raise OAuthError("refresh_token_reused", "refresh token mismatch; family revoked")
+            if not isinstance(client_id, str) or not hmac.compare_digest(client_id.strip(), family.client_id):
+                raise OAuthError("invalid_grant", "client_id mismatch")
+            if refresh_digest in family.rotated_refresh_sha256s:
+                family.revoked = True
+                family.reuse_detected = True
+                raise OAuthError("refresh_token_reused", "rotated refresh token reused; family revoked")
+            if family.revoked:
+                raise OAuthError("invalid_grant", "token family is revoked")
+            now = self._now()
+            if now >= family.refresh_expires_at:
+                family.revoked = True
+                raise OAuthError("invalid_grant", "refresh_token expired")
+            if not hmac.compare_digest(refresh_digest, family.active_refresh_sha256):
+                family.revoked = True
+                family.reuse_detected = True
+                raise OAuthError("refresh_token_reused", "refresh token mismatch; family revoked")
 
-        now = self._now()
-        family.rotated_refresh_sha256s.add(family.active_refresh_sha256)
-        new_access = secrets.token_urlsafe(32)
-        new_refresh = secrets.token_urlsafe(32)
-        new_access_digest = hash_token_sha256(new_access)
-        new_refresh_digest = hash_token_sha256(new_refresh)
+            family.rotated_refresh_sha256s.add(family.active_refresh_sha256)
+            new_access = secrets.token_urlsafe(32)
+            new_refresh = secrets.token_urlsafe(32)
+            new_access_digest = hash_token_sha256(new_access)
+            new_refresh_digest = hash_token_sha256(new_refresh)
 
-        family.active_access_sha256 = new_access_digest
-        family.access_expires_at = now + self._access_ttl_s
-        family.active_refresh_sha256 = new_refresh_digest
-        family.refresh_expires_at = now + self._refresh_ttl_s
+            family.active_access_sha256 = new_access_digest
+            family.access_expires_at = now + self._access_ttl_s
+            family.active_refresh_sha256 = new_refresh_digest
+            family.refresh_expires_at = now + self._refresh_ttl_s
 
-        self._access_index[new_access_digest] = family_id
-        self._refresh_index[new_refresh_digest] = family_id
-        return TokenPair(
-            access_token=new_access,
-            refresh_token=new_refresh,
-            scopes=family.scopes,
-            expires_in=int(self._access_ttl_s),
-            family_id=family_id,
-        )
+            self._access_index[new_access_digest] = family_id
+            self._refresh_index[new_refresh_digest] = family_id
+            return TokenPair(
+                access_token=new_access,
+                refresh_token=new_refresh,
+                scopes=family.scopes,
+                expires_in=int(self._access_ttl_s),
+                family_id=family_id,
+            )
 
     def verify_access_token(
         self,
@@ -385,45 +485,48 @@ class OAuthTokenFamilyTracker:
         if not isinstance(access_token, str) or not access_token:
             raise OAuthError("invalid_token", "access_token is required")
         digest = hash_token_sha256(access_token)
-        family_id = self._access_index.get(digest)
-        if family_id is None:
-            raise OAuthError("invalid_token", "unknown access_token")
-        family = self._families[family_id]
-        if family.revoked:
-            raise OAuthError("invalid_token", "token family is revoked")
-        if not hmac.compare_digest(digest, family.active_access_sha256):
-            raise OAuthError("invalid_token", "access_token has been superseded")
-        if self._now() >= family.access_expires_at:
-            raise OAuthError("invalid_token", "access_token expired")
-        if required_scopes is not None:
-            req = set(validate_scopes(required_scopes, allow_admin=True))
-            if not req.issubset(set(family.scopes)):
-                missing = sorted(req - set(family.scopes))
-                raise OAuthError("insufficient_scope", f"missing scopes: {', '.join(missing)}")
-        return {
-            "family_id": family.family_id,
-            "client_id": family.client_id,
-            "scopes": family.scopes,
-        }
+        with self._lock:
+            family_id = self._access_index.get(digest)
+            if family_id is None:
+                raise OAuthError("invalid_token", "unknown access_token")
+            family = self._families[family_id]
+            if family.revoked:
+                raise OAuthError("invalid_token", "token family is revoked")
+            if not hmac.compare_digest(digest, family.active_access_sha256):
+                raise OAuthError("invalid_token", "access_token has been superseded")
+            if self._now() >= family.access_expires_at:
+                raise OAuthError("invalid_token", "access_token expired")
+            if required_scopes is not None:
+                req = set(validate_scopes(required_scopes, allow_admin=True))
+                if not req.issubset(set(family.scopes)):
+                    missing = sorted(req - set(family.scopes))
+                    raise OAuthError("insufficient_scope", f"missing scopes: {', '.join(missing)}")
+            return {
+                "family_id": family.family_id,
+                "client_id": family.client_id,
+                "scopes": family.scopes,
+            }
 
     def revoke_family(self, family_id: str) -> bool:
         """Explicitly revoke a token family by ID."""
-        family = self._families.get(family_id)
-        if family is None:
-            return False
-        family.revoked = True
-        return True
+        with self._lock:
+            family = self._families.get(family_id)
+            if family is None:
+                return False
+            family.revoked = True
+            return True
 
     def family_status(self, family_id: str) -> dict[str, Any]:
         """Return a redacted summary for a token family (zero tokens, zero hashes)."""
-        family = self._families.get(family_id)
-        if family is None:
-            raise OAuthError("invalid_grant", "unknown family_id")
-        return {
-            "family_id": family.family_id,
-            "client_id": family.client_id,
-            "scopes": family.scopes,
-            "revoked": family.revoked,
-            "reuse_detected": family.reuse_detected,
-            "rotated_count": len(family.rotated_refresh_sha256s),
-        }
+        with self._lock:
+            family = self._families.get(family_id)
+            if family is None:
+                raise OAuthError("invalid_grant", "unknown family_id")
+            return {
+                "family_id": family.family_id,
+                "client_id": family.client_id,
+                "scopes": family.scopes,
+                "revoked": family.revoked,
+                "reuse_detected": family.reuse_detected,
+                "rotated_count": len(family.rotated_refresh_sha256s),
+            }
