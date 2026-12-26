@@ -9,6 +9,9 @@ compatibility_date = "2026-12-17"
 # - FORMALOO_API_KEY
 # - FORMALOO_API_TOKEN
 # - ADMIN_BEARER_TOKEN
+# - STRIPE_SECRET_KEY
+# - STRIPE_WEBHOOK_SECRET
+# - MERCURY_API_TOKEN
 #
 # Replace database_id after `wrangler d1 create ldw-durable-workflows`.
 # This placeholder is not a live database identifier.
@@ -56,6 +59,15 @@ class_name = "OnboardingWorkflow"
 name = "ldw-care-workflow"
 binding = "CARE_WORKFLOW"
 class_name = "CareWorkflow"
+
+  [workflows.default_retention]
+  success_retention = "3 days"
+  error_retention = "3 days"
+
+[[workflows]]
+name = "ldw-billing-workflow"
+binding = "BILLING_WORKFLOW"
+class_name = "BillingWorkflow"
 
   [workflows.default_retention]
   success_retention = "3 days"

@@ -12,6 +12,7 @@ import {
 } from "./core/operatorInspect.js";
 import type { OnboardingWorkflowInput } from "./core/onboardingWorkflow.js";
 import type { ProposalWorkflowInput } from "./core/proposalWorkflow.js";
+import { handleStripeWebhook } from "./billing/stripeWebhookHandler.js";
 import type { FormalooClient, WorkflowStore } from "./core/types.js";
 import {
   handleApproval,
@@ -55,6 +56,9 @@ export async function handleAppFetch(
   }
   if (request.method === "POST" && url.pathname === "/webhooks/formaloo") {
     return handleWebhook(request, env, store, formaloo);
+  }
+  if (request.method === "POST" && url.pathname === "/webhooks/stripe") {
+    return handleStripeWebhook(request, env, store);
   }
 
   const approvalMatch = url.pathname.match(/^\/approvals\/([^/]+)$/);

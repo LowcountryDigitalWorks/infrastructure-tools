@@ -1,3 +1,7 @@
+import {
+  runBillingReviewWorkflow,
+  type BillingReviewWorkflowInput,
+} from "../billing/billingWorkflowBridge.js";
 import { runCareWorkflow, type CareWorkflowInput } from "./careWorkflow.js";
 import type { WorkflowRuntime } from "./intakeWorkflow.js";
 import {
@@ -101,6 +105,13 @@ export async function replayDeadLetter(
         deps,
         runtime,
         JSON.parse(letter.payload_json) as CareWorkflowInput,
+      );
+      break;
+    case "billing":
+      await runBillingReviewWorkflow(
+        deps,
+        runtime,
+        JSON.parse(letter.payload_json) as BillingReviewWorkflowInput,
       );
       break;
     case "intake":

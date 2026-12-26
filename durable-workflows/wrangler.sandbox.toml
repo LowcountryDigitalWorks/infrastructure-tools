@@ -12,6 +12,9 @@
 # - FORMALOO_API_KEY
 # - FORMALOO_API_TOKEN
 # - ADMIN_BEARER_TOKEN
+# - STRIPE_SECRET_KEY
+# - STRIPE_WEBHOOK_SECRET
+# - MERCURY_API_TOKEN
 #
 # Replace database_id only after an operator creates a dedicated sandbox D1
 # database. The all-zero placeholder is not a live identifier.
@@ -65,6 +68,15 @@ class_name = "OnboardingWorkflow"
 name = "ldw-care-workflow-sandbox"
 binding = "CARE_WORKFLOW"
 class_name = "CareWorkflow"
+
+  [workflows.default_retention]
+  success_retention = "3 days"
+  error_retention = "3 days"
+
+[[workflows]]
+name = "ldw-billing-workflow-sandbox"
+binding = "BILLING_WORKFLOW"
+class_name = "BillingWorkflow"
 
   [workflows.default_retention]
   success_retention = "3 days"

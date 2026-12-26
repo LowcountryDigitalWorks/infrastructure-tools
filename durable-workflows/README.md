@@ -17,6 +17,7 @@ durable-workflows/
   migrations/0001_init.sql  Permanent D1 audit schema
   migrations/0002_commercial.sql
   migrations/0003_milestone3.sql  Proposal, onboarding, care, DLQ, audit
+  src/billing/              Stripe + Mercury billing adapter
   src/cli/operator.ts       Local operator CLI
   scripts/verify-offline.mjs  Offline wrangler dry-run + migration checks
   scripts/sandbox-proof.ts  $0 Formaloo LAB sandbox proof harness
@@ -43,7 +44,7 @@ npm run cli -- status
 
 `npm run build` is `wrangler deploy --dry-run` only. It compiles the Worker and checks `wrangler.toml` without uploading. `npm run verify:offline` repeats that dry-run, then applies `0001_init.sql` and `0002_commercial.sql` to a fresh SQLite database and to local Wrangler D1, and asserts schema integrity plus re-apply idempotency. `npm run proof:sandbox` runs the offline Formaloo LAB → `eddie-approval` → resume → audit export harness. None of these commands need Cloudflare credentials or live Formaloo access.
 
-See [docs/DEPLOY_CLOUDFLARE.md](docs/DEPLOY_CLOUDFLARE.md), [docs/DEPLOY_LOCAL_AND_DBOS.md](docs/DEPLOY_LOCAL_AND_DBOS.md), and [docs/FORMALOO_LAB_SANDBOX_RUNBOOK.md](docs/FORMALOO_LAB_SANDBOX_RUNBOOK.md).
+See [docs/DEPLOY_CLOUDFLARE.md](docs/DEPLOY_CLOUDFLARE.md), [docs/DEPLOY_LOCAL_AND_DBOS.md](docs/DEPLOY_LOCAL_AND_DBOS.md), [docs/FORMALOO_LAB_SANDBOX_RUNBOOK.md](docs/FORMALOO_LAB_SANDBOX_RUNBOOK.md), and [docs/BILLING_SUBSCRIPTION_RUNBOOK.md](docs/BILLING_SUBSCRIPTION_RUNBOOK.md).
 
 ## Cloudflare Free-tier setup (operators)
 
@@ -73,6 +74,9 @@ npx wrangler secret put FORMALOO_WEBHOOK_SECRET
 npx wrangler secret put APPROVAL_HMAC_SECRET
 npx wrangler secret put FORMALOO_API_KEY
 npx wrangler secret put FORMALOO_API_TOKEN
+npx wrangler secret put STRIPE_WEBHOOK_SECRET
+npx wrangler secret put STRIPE_SECRET_KEY
+npx wrangler secret put MERCURY_API_TOKEN
 ```
 
 5. Deploy only after review. This draft must not be deployed from CI or from an agent:
@@ -86,6 +90,7 @@ npx wrangler secret put FORMALOO_API_TOKEN
 | Route | Behavior |
 | --- | --- |
 | `POST /webhooks/formaloo` | Verify `X-Formaloo-Token` (Formaloo events) or LDW HMAC (signed envelopes), confirm the row with `GET /v3.0/rows/{rowSlug}/`, permanent D1 dedupe, start `IntakeWorkflow`. Success and replay return HTTP 200 with an empty body. |
+| `POST /webhooks/stripe` | Verify `Stripe-Signature` HMAC, normalize billing events, dedupe on `stripe:{event_id}:{operation_ref}`, start onboarding or pause dunning on `eddie-approval`. Offline tests never call Stripe. |
 | `POST /approvals/:token` | Verify a single-use HMAC approval/rejection token and `sendEvent('eddie-approval')` to the waiting instance. Canonical wait-event name: `eddie-approval`. |
 | `GET /healthz` | Non-secret health and schema status. |
 | `GET /admin/ui` | Read-only operator inspection UI (HTML or JSON). Requires admin bearer auth or Cloudflare Access allowlisted email. |

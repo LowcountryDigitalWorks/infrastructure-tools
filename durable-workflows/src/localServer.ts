@@ -111,11 +111,15 @@ export function buildLocalEnv(
     ...(process.env.CF_ACCESS_ALLOWED_EMAILS
       ? { CF_ACCESS_ALLOWED_EMAILS: process.env.CF_ACCESS_ALLOWED_EMAILS }
       : {}),
+    ...(process.env.STRIPE_WEBHOOK_SECRET
+      ? { STRIPE_WEBHOOK_SECRET: process.env.STRIPE_WEBHOOK_SECRET }
+      : {}),
     ...(operator
       ? {
           PROPOSAL_WORKFLOW: operator.proposalBinding(),
           ONBOARDING_WORKFLOW: operator.onboardingBinding(),
           CARE_WORKFLOW: operator.careBinding(),
+          BILLING_WORKFLOW: operator.billingBinding(),
         }
       : {}),
     ...overrides,

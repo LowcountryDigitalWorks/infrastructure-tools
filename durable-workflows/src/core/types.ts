@@ -236,6 +236,7 @@ export const WORKFLOW_KINDS = [
   "proposal",
   "onboarding",
   "care",
+  "billing",
 ] as const;
 export type WorkflowKind = (typeof WORKFLOW_KINDS)[number];
 

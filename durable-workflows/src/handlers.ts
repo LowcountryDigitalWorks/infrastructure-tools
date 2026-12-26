@@ -40,6 +40,8 @@ export interface Env {
   PROPOSAL_WORKFLOW?: WorkflowBindingLike;
   ONBOARDING_WORKFLOW?: WorkflowBindingLike;
   CARE_WORKFLOW?: WorkflowBindingLike;
+  BILLING_WORKFLOW?: WorkflowBindingLike;
+  STRIPE_WEBHOOK_SECRET?: string;
 }
 
 export interface WorkflowBindingLike {
@@ -225,7 +227,9 @@ export async function handleApproval(
         ? env.ONBOARDING_WORKFLOW
         : run?.workflow_kind === "care"
           ? env.CARE_WORKFLOW
-          : env.INTAKE_WORKFLOW;
+          : run?.workflow_kind === "billing"
+            ? env.BILLING_WORKFLOW
+            : env.INTAKE_WORKFLOW;
   if (!binding) {
     return json({ error: "workflow_binding_missing" }, 500);
   }
