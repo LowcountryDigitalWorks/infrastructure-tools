@@ -4,6 +4,7 @@ from __future__ import annotations
 import unittest
 
 import control_panel_ux as ux
+import receiver_correlation as rc
 
 
 class TestControlPanelUx(unittest.TestCase):
@@ -25,8 +26,46 @@ class TestControlPanelUx(unittest.TestCase):
             ("START", "badge-stage-start", "Started"),
             ("TERMINAL", "badge-stage-terminal", "Terminal"),
             ("REPLY", "badge-stage-reply", "Replied"),
-            ("PRE_DISPATCH_ROLLBACK", "badge-stage-rollback", "Rolled back before dispatch"),
-            ("POST_DISPATCH_RECOVERY", "badge-stage-rollback", "Post-dispatch recovery required"),
+            (
+                rc.RECOVERY_PRE_DISPATCH_ROLLBACK,
+                "badge-stage-rollback",
+                "Rolled back before dispatch",
+            ),
+            (
+                rc.RECOVERY_POST_DISPATCH_PENDING,
+                "badge-stage-rollback",
+                "Post-dispatch pending receipt reconciliation",
+            ),
+            (
+                rc.RECOVERY_POST_DISPATCH_IN_FLIGHT,
+                "badge-stage-ack",
+                "Post-dispatch execution in flight",
+            ),
+            (
+                rc.RECOVERY_POST_DISPATCH_TERMINAL,
+                "badge-stage-received",
+                "Post-dispatch terminal recorded — verify outcome",
+            ),
+            (
+                rc.RECOVERY_TOMBSTONED_HOLD,
+                "badge-stage-rollback",
+                "Held: completed record tombstoned within replay window",
+            ),
+            (
+                rc.RECOVERY_HORIZON_EXPIRED_HOLD,
+                "badge-stage-rollback",
+                "Held: replay horizon expired",
+            ),
+            (
+                rc.RECOVERY_HISTORY_EXHAUSTED_HOLD,
+                "badge-stage-rollback",
+                "Held: history pruned; authoritative admission required",
+            ),
+            (
+                "POST_DISPATCH_RECOVERY",
+                "badge-stage-rollback",
+                "Post-dispatch recovery required",
+            ),
         ]
         for raw, expected_cls, expected_title in cases:
             with self.subTest(stage=raw):
@@ -36,7 +75,30 @@ class TestControlPanelUx(unittest.TestCase):
                 self.assertIn("aria-hidden='true'", pill)
                 self.assertIn(raw, pill)
 
-    def test_error_alert_card_guidance_and_xss_escaping(self) -> None:
+    def test_exact_recovery_states_have_guidance_without_assuming_success(self) -> None:
+        all_states = (
+            rc.RECOVERY_PRE_DISPATCH_ROLLBACK,
+            rc.RECOVERY_POST_DISPATCH_PENDING,
+            rc.RECOVERY_POST_DISPATCH_IN_FLIGHT,
+            rc.RECOVERY_POST_DISPATCH_TERMINAL,
+            rc.RECOVERY_TOMBSTONED_HOLD,
+            rc.RECOVERY_HORIZON_EXPIRED_HOLD,
+            rc.RECOVERY_HISTORY_EXHAUSTED_HOLD,
+        )
+        for state in all_states:
+            with self.subTest(state=state):
+                guidance = ux.format_error_guidance(state)
+                self.assertTrue(guidance)
+        self.assertIn(
+            "not implied as success",
+            ux.format_error_guidance(rc.RECOVERY_POST_DISPATCH_TERMINAL),
+        )
+        self.assertIn(
+            "authenticated durable admission authority",
+            ux.format_error_guidance(rc.RECOVERY_HISTORY_EXHAUSTED_HOLD),
+        )
+
+    def test_error_alert_card_guidance_escaping_and_local_href_only(self) -> None:
         card = ux.render_error_alert_card(
             code="PRE_DISPATCH_ROLLBACK",
             message="Stopped safely.",
@@ -51,6 +113,21 @@ class TestControlPanelUx(unittest.TestCase):
         self.assertNotIn(xss, escaped_card)
         self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", escaped_card)
         self.assertNotIn("<script", escaped_card.lower())
+
+        for bad_href in (
+            "javascript:alert(1)",
+            "data:text/html,hi",
+            "https://evil.example/phish",
+            "//evil.example/phish",
+            "/\\evil.example",
+            "/ok\r\nLocation: evil",
+            "",
+        ):
+            with self.subTest(back_href=bad_href):
+                sanitized = ux.render_error_alert_card(
+                    code="NOT_FOUND", message="Missing.", back_href=bad_href
+                )
+                self.assertIn("href='/'", sanitized)
 
 
 if __name__ == "__main__":

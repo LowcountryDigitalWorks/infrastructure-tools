@@ -4,14 +4,23 @@ Provides additive UI primitives matching the Design & UX Steward guidelines
 (neutral zinc/slate surfaces, single indigo accent, text labels paired with
 semantic status dots, strict CSP, zero JavaScript, zero external assets):
 - Accessible CrewStew naming constants.
-- Correlation stage status pills (``RECEIVED``, ``ACK``, ``START``,
-  ``TERMINAL``, ``REPLY``, ``PRE_DISPATCH_ROLLBACK``, ``POST_DISPATCH_RECOVERY``).
-- Plain-language error and rollback state guidance.
+- Correlation stage and exact ``receiver_correlation.py`` recovery status pills
+  (``RECEIVED``, ``ACK``, ``START``, ``TERMINAL``, ``REPLY``,
+  ``PRE_DISPATCH_ROLLBACK``, ``POST_DISPATCH_PENDING``, ``POST_DISPATCH_IN_FLIGHT``,
+  ``POST_DISPATCH_TERMINAL``, ``TOMBSTONED_HOLD``, ``HORIZON_EXPIRED_HOLD``,
+  ``HISTORY_EXHAUSTED_HOLD``, plus ``POST_DISPATCH_RECOVERY`` alias).
+- Plain-language error and rollback state guidance (never implying terminal success
+  from stage alone).
+- Strict local-path back-link sanitization in alert cards.
 - Keyboard/focus CSS rules for scrollable regions and native disclosures.
+
+Note: Standalone helper module; not yet wired into ``web_inbox_v0.py``. Browser,
+keyboard, and contrast verification on live rendered HTML remains separate.
 """
 from __future__ import annotations
 
 import html
+from urllib.parse import urlsplit
 
 CREWSTEW_APP_NAME = "CrewStew"
 CREWSTEW_INBOX_TITLE = "CrewStew Local Inbox"
@@ -44,10 +53,40 @@ _STAGE_PILL_STYLES: dict[str, tuple[str, str, str]] = {
         "status-dot status-dot-warn",
         "Rolled back before dispatch",
     ),
+    "POST_DISPATCH_PENDING": (
+        "badge badge-stage-rollback",
+        "status-dot status-dot-warn",
+        "Post-dispatch pending receipt reconciliation",
+    ),
+    "POST_DISPATCH_IN_FLIGHT": (
+        "badge badge-stage-ack",
+        "status-dot status-dot-accent",
+        "Post-dispatch execution in flight",
+    ),
+    "POST_DISPATCH_TERMINAL": (
+        "badge badge-stage-received",
+        "status-dot",
+        "Post-dispatch terminal recorded — verify outcome",
+    ),
     "POST_DISPATCH_RECOVERY": (
         "badge badge-stage-rollback",
         "status-dot status-dot-warn",
         "Post-dispatch recovery required",
+    ),
+    "TOMBSTONED_HOLD": (
+        "badge badge-stage-rollback",
+        "status-dot status-dot-warn",
+        "Held: completed record tombstoned within replay window",
+    ),
+    "HORIZON_EXPIRED_HOLD": (
+        "badge badge-stage-rollback",
+        "status-dot status-dot-warn",
+        "Held: replay horizon expired",
+    ),
+    "HISTORY_EXHAUSTED_HOLD": (
+        "badge badge-stage-rollback",
+        "status-dot status-dot-warn",
+        "Held: history pruned; authoritative admission required",
     ),
 }
 
@@ -58,8 +97,45 @@ ERROR_GUIDANCE: dict[str, str] = {
     "RATE_LIMITED": "Too many requests in a short window. Wait briefly before retrying.",
     "REDIRECT_REFUSED": "Outbound redirects are blocked to protect tokens. Verify the configured endpoint URL.",
     "PRE_DISPATCH_ROLLBACK": "Action stopped safely before dispatch. No duplicate wake or message was sent.",
+    "POST_DISPATCH_PENDING": (
+        "Dispatch may have occurred, but receiver ACK/START has not been recorded yet. "
+        "Reconcile the exact message ID before retrying or rolling back."
+    ),
+    "POST_DISPATCH_IN_FLIGHT": (
+        "Receiver recorded ACK or START for this message ID. Wait for TERMINAL/REPLY; "
+        "do not blind-retry or assume safe rollback."
+    ),
+    "POST_DISPATCH_TERMINAL": (
+        "A terminal stage is recorded (outcome not implied as success). "
+        "Verify the recorded status and REPLY before taking further action."
+    ),
     "POST_DISPATCH_RECOVERY": "Dispatch may have started before the error. Reconcile the exact message ID before retrying.",
+    "TOMBSTONED_HOLD": (
+        "This event completed and moved to a tombstone within the replay window. "
+        "Do not blind-retry or roll back."
+    ),
+    "HORIZON_EXPIRED_HOLD": (
+        "The replay horizon for this tombstoned event has expired. "
+        "Treat as held; do not assume it is safe to re-admit or roll back."
+    ),
+    "HISTORY_EXHAUSTED_HOLD": (
+        "Earlier expired tombstones were pruned, so absence does not prove newness. "
+        "Hold until authenticated durable admission authority confirms disposition."
+    ),
 }
+
+
+def _sanitize_local_href(href: str) -> str:
+    """Allow only same-origin relative paths starting with a single ``/``."""
+    raw = str(href).strip()
+    if not raw or not raw.startswith("/") or raw.startswith("//"):
+        return "/"
+    if "\\" in raw or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+        return "/"
+    parsed = urlsplit(raw)
+    if parsed.scheme or parsed.netloc:
+        return "/"
+    return raw
 
 
 def render_status_pill(raw_status: str) -> str:
@@ -91,7 +167,8 @@ def render_error_alert_card(
     """Render an XSS-escaped, accessible error/rollback alert card (zero JS)."""
     esc_code = html.escape(str(code), quote=True)
     esc_msg = html.escape(str(message), quote=True)
-    esc_href = html.escape(str(back_href), quote=True)
+    safe_href = _sanitize_local_href(back_href)
+    esc_href = html.escape(safe_href, quote=True)
     guidance = format_error_guidance(code)
     guidance_html = (
         f"<p class='muted'>{html.escape(guidance, quote=True)}</p>"
