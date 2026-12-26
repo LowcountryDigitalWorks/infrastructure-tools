@@ -387,7 +387,7 @@ class Stage2Messenger:
                 "created_at": row[7] / 1000,
             }
             item_size = len(
-                json.dumps(item, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+                json.dumps(item, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("ascii")
             )
             if messages and encoded_bytes + item_size > MAX_PAGE_BYTES:
                 has_more = True
@@ -621,6 +621,7 @@ class Stage2Messenger:
                 sort_keys=True,
                 separators=(",", ":"),
                 ensure_ascii=True,
+                allow_nan=False,
             )
             return hmac.new(
                 self._mac_key, payload.encode("ascii"), hashlib.sha256

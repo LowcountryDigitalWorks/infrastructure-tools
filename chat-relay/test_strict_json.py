@@ -166,5 +166,24 @@ class StrictJsonTests(unittest.TestCase):
                 store.write_last_seq(seq=float("nan"), event_id="e1", pushed_at="2026-01-01T00:00:00Z")  # type: ignore[arg-type]
 
 
+    def test_stage3_and_stage5_seal_reject_nonfinite(self) -> None:
+        import stage3_adapters
+        import stage5_continuity
+
+        harness = stage3_adapters.Stage3AdapterHarness(
+            messenger=None,  # type: ignore[arg-type]
+            master_secret=b"k" * 32,
+        )
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            with self.subTest(stage="stage3", bad=bad):
+                with self.assertRaises(ValueError):
+                    harness.seal_ledger({"bad": bad})
+
+        coord = stage5_continuity.Stage5ContinuityCoordinator(master_secret=b"k" * 32)
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            with self.subTest(stage="stage5", bad=bad):
+                with self.assertRaises(ValueError):
+                    coord.seal_snapshot({"bad": bad})
+
 if __name__ == "__main__":
     unittest.main()
