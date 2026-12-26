@@ -2,6 +2,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { FormalooHttpClient } from "./adapters/formalooHttp.js";
 import { MemoryFormalooClient } from "./adapters/memoryFormaloo.js";
 import { openSqliteStore } from "./adapters/sqliteStore.js";
+import { LocalOperatorEngine } from "./core/localOperatorEngine.js";
 import { LocalWorkflowEngine } from "./core/localWorkflowEngine.js";
 import { reconcileD1AgainstFormaloo } from "./core/reconcile.js";
 import type { FormalooClient, WorkflowStore } from "./core/types.js";
@@ -74,6 +75,7 @@ async function writeResponse(
 export function buildLocalEnv(
   engine: LocalWorkflowEngine,
   overrides: Partial<Env> = {},
+  operator?: LocalOperatorEngine,
 ): Env {
   return {
     DB: {
@@ -106,6 +108,16 @@ export function buildLocalEnv(
     ...(process.env.ADMIN_BEARER_TOKEN
       ? { ADMIN_BEARER_TOKEN: process.env.ADMIN_BEARER_TOKEN }
       : {}),
+    ...(process.env.CF_ACCESS_ALLOWED_EMAILS
+      ? { CF_ACCESS_ALLOWED_EMAILS: process.env.CF_ACCESS_ALLOWED_EMAILS }
+      : {}),
+    ...(operator
+      ? {
+          PROPOSAL_WORKFLOW: operator.proposalBinding(),
+          ONBOARDING_WORKFLOW: operator.onboardingBinding(),
+          CARE_WORKFLOW: operator.careBinding(),
+        }
+      : {}),
     ...overrides,
   };
 }
@@ -135,7 +147,8 @@ export async function startLocalServer(
     process.env.APPROVAL_HMAC_SECRET ??
     "local-approval-hmac";
   const engine = new LocalWorkflowEngine(store, formaloo, approvalSecret);
-  const env = buildLocalEnv(engine, options.env);
+  const operator = new LocalOperatorEngine(store, approvalSecret);
+  const env = buildLocalEnv(engine, options.env, operator);
 
   const server = createServer((req, res) => {
     void (async () => {

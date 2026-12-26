@@ -2,12 +2,16 @@ import {
   REQUIRED_TABLES,
   type ApprovalDecision,
   type ApprovalRequestRecord,
+  type AuditEventRecord,
   type CommercialRecord,
+  type DeadLetterRecord,
   type FormalooDispatchRecord,
   type ProcessedEventRecord,
   type ReconciliationRunRecord,
   type SchemaStatus,
   type StoredReceipt,
+  type WorkflowRunRecord,
+  type WorkflowStepRecord,
   type WorkflowStore,
 } from "../core/types.js";
 
@@ -447,6 +451,184 @@ export class D1WorkflowStore implements WorkflowStore {
       .bind(serviceRef)
       .first<CommercialRecord & { commercial_ready: number }>();
     return row ? mapCommercial(row) : null;
+  }
+
+  async upsertWorkflowRun(record: WorkflowRunRecord): Promise<void> {
+    await this.db
+      .prepare(
+        `INSERT INTO workflow_runs (
+          run_id, workflow_kind, status, idempotency_key, opportunity_ref,
+          engagement_ref, payload_json, result_json, created_at, updated_at, completed_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(run_id) DO UPDATE SET
+          status = excluded.status,
+          payload_json = excluded.payload_json,
+          result_json = excluded.result_json,
+          updated_at = excluded.updated_at,
+          completed_at = excluded.completed_at`,
+      )
+      .bind(
+        record.run_id,
+        record.workflow_kind,
+        record.status,
+        record.idempotency_key,
+        record.opportunity_ref,
+        record.engagement_ref,
+        record.payload_json,
+        record.result_json,
+        record.created_at,
+        record.updated_at,
+        record.completed_at,
+      )
+      .run();
+  }
+
+  async getWorkflowRun(runId: string): Promise<WorkflowRunRecord | null> {
+    return (
+      (await this.db
+        .prepare("SELECT * FROM workflow_runs WHERE run_id = ?")
+        .bind(runId)
+        .first<WorkflowRunRecord>()) ?? null
+    );
+  }
+
+  async getWorkflowRunByIdempotencyKey(
+    idempotencyKey: string,
+  ): Promise<WorkflowRunRecord | null> {
+    return (
+      (await this.db
+        .prepare("SELECT * FROM workflow_runs WHERE idempotency_key = ?")
+        .bind(idempotencyKey)
+        .first<WorkflowRunRecord>()) ?? null
+    );
+  }
+
+  async listWorkflowRuns(): Promise<WorkflowRunRecord[]> {
+    const result = await this.db
+      .prepare("SELECT * FROM workflow_runs ORDER BY created_at ASC")
+      .all<WorkflowRunRecord>();
+    return result.results;
+  }
+
+  async insertWorkflowStep(
+    record: WorkflowStepRecord,
+  ): Promise<"inserted" | "duplicate"> {
+    try {
+      await this.db
+        .prepare(
+          `INSERT INTO workflow_steps (
+            step_id, run_id, step_name, status, detail_json, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?)`,
+        )
+        .bind(
+          record.step_id,
+          record.run_id,
+          record.step_name,
+          record.status,
+          record.detail_json,
+          record.created_at,
+        )
+        .run();
+      return "inserted";
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (/UNIQUE|constraint/i.test(message)) {
+        return "duplicate";
+      }
+      throw error;
+    }
+  }
+
+  async listWorkflowSteps(runId: string): Promise<WorkflowStepRecord[]> {
+    const result = await this.db
+      .prepare(
+        "SELECT * FROM workflow_steps WHERE run_id = ? ORDER BY created_at ASC",
+      )
+      .bind(runId)
+      .all<WorkflowStepRecord>();
+    return result.results;
+  }
+
+  async insertDeadLetter(record: DeadLetterRecord): Promise<void> {
+    await this.db
+      .prepare(
+        `INSERT INTO dead_letters (
+          dead_letter_id, run_id, workflow_kind, reason, payload_json,
+          status, created_at, replayed_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .bind(
+        record.dead_letter_id,
+        record.run_id,
+        record.workflow_kind,
+        record.reason,
+        record.payload_json,
+        record.status,
+        record.created_at,
+        record.replayed_at,
+      )
+      .run();
+  }
+
+  async getDeadLetter(deadLetterId: string): Promise<DeadLetterRecord | null> {
+    return (
+      (await this.db
+        .prepare("SELECT * FROM dead_letters WHERE dead_letter_id = ?")
+        .bind(deadLetterId)
+        .first<DeadLetterRecord>()) ?? null
+    );
+  }
+
+  async listDeadLetters(): Promise<DeadLetterRecord[]> {
+    const result = await this.db
+      .prepare("SELECT * FROM dead_letters ORDER BY created_at ASC")
+      .all<DeadLetterRecord>();
+    return result.results;
+  }
+
+  async updateDeadLetter(record: DeadLetterRecord): Promise<void> {
+    await this.db
+      .prepare(
+        `UPDATE dead_letters
+         SET status = ?, replayed_at = ?, reason = ?
+         WHERE dead_letter_id = ?`,
+      )
+      .bind(record.status, record.replayed_at, record.reason, record.dead_letter_id)
+      .run();
+  }
+
+  async insertAuditEvent(record: AuditEventRecord): Promise<void> {
+    await this.db
+      .prepare(
+        `INSERT INTO audit_events (
+          audit_id, run_id, actor, action, detail_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+      .bind(
+        record.audit_id,
+        record.run_id,
+        record.actor,
+        record.action,
+        record.detail_json,
+        record.created_at,
+      )
+      .run();
+  }
+
+  async listAuditEvents(runId?: string): Promise<AuditEventRecord[]> {
+    if (runId) {
+      const result = await this.db
+        .prepare(
+          "SELECT * FROM audit_events WHERE run_id = ? ORDER BY created_at ASC",
+        )
+        .bind(runId)
+        .all<AuditEventRecord>();
+      return result.results;
+    }
+    const result = await this.db
+      .prepare("SELECT * FROM audit_events ORDER BY created_at ASC")
+      .all<AuditEventRecord>();
+    return result.results;
   }
 }
 

@@ -9,7 +9,11 @@ import { openSqliteDatabase } from "../src/adapters/sqliteStore.js";
 import { REQUIRED_TABLES } from "../src/core/types.js";
 
 const migrationsDir = join(dirname(fileURLToPath(import.meta.url)), "../migrations");
-const MIGRATIONS = ["0001_init.sql", "0002_commercial.sql"] as const;
+const MIGRATIONS = [
+  "0001_init.sql",
+  "0002_commercial.sql",
+  "0003_milestone3.sql",
+] as const;
 
 const tempDirs: string[] = [];
 
@@ -38,7 +42,7 @@ function tableNames(db: DatabaseSync): string[] {
 }
 
 describe("D1/SQLite migrations", () => {
-  it("applies 0001_init.sql and 0002_commercial.sql on a fresh database", async () => {
+  it("applies 0001_init.sql, 0002_commercial.sql, and 0003_milestone3.sql on a fresh database", async () => {
     const dir = mkdtempSync(join(tmpdir(), "ldw-dw-migrate-"));
     tempDirs.push(dir);
     const sqlitePath = join(dir, "fresh.sqlite");

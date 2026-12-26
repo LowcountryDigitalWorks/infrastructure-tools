@@ -2,12 +2,16 @@ import {
   REQUIRED_TABLES,
   type ApprovalDecision,
   type ApprovalRequestRecord,
+  type AuditEventRecord,
   type CommercialRecord,
+  type DeadLetterRecord,
   type FormalooDispatchRecord,
   type ProcessedEventRecord,
   type ReconciliationRunRecord,
   type SchemaStatus,
   type StoredReceipt,
+  type WorkflowRunRecord,
+  type WorkflowStepRecord,
   type WorkflowStore,
 } from "../core/types.js";
 
@@ -23,6 +27,11 @@ export class InMemoryWorkflowStore implements WorkflowStore {
   private readonly reconciliations = new Map<string, ReconciliationRunRecord>();
   private readonly dispatches = new Map<string, FormalooDispatchRecord>();
   private readonly commercial = new Map<string, CommercialRecord>();
+  private readonly runs = new Map<string, WorkflowRunRecord>();
+  private readonly runsByIdempotency = new Map<string, WorkflowRunRecord>();
+  private readonly steps = new Map<string, WorkflowStepRecord>();
+  private readonly deadLetters = new Map<string, DeadLetterRecord>();
+  private readonly auditEvents: AuditEventRecord[] = [];
 
   async getSchemaStatus(): Promise<SchemaStatus> {
     return {
@@ -190,6 +199,67 @@ export class InMemoryWorkflowStore implements WorkflowStore {
 
   async updateDispatch(record: FormalooDispatchRecord): Promise<void> {
     this.dispatches.set(record.operation_key, record);
+  }
+
+  async upsertWorkflowRun(record: WorkflowRunRecord): Promise<void> {
+    this.runs.set(record.run_id, record);
+    this.runsByIdempotency.set(record.idempotency_key, record);
+  }
+
+  async getWorkflowRun(runId: string): Promise<WorkflowRunRecord | null> {
+    return this.runs.get(runId) ?? null;
+  }
+
+  async getWorkflowRunByIdempotencyKey(
+    idempotencyKey: string,
+  ): Promise<WorkflowRunRecord | null> {
+    return this.runsByIdempotency.get(idempotencyKey) ?? null;
+  }
+
+  async listWorkflowRuns(): Promise<WorkflowRunRecord[]> {
+    return [...this.runs.values()];
+  }
+
+  async insertWorkflowStep(
+    record: WorkflowStepRecord,
+  ): Promise<"inserted" | "duplicate"> {
+    const key = `${record.run_id}:${record.step_name}`;
+    if (this.steps.has(key)) {
+      return "duplicate";
+    }
+    this.steps.set(key, record);
+    return "inserted";
+  }
+
+  async listWorkflowSteps(runId: string): Promise<WorkflowStepRecord[]> {
+    return [...this.steps.values()].filter((step) => step.run_id === runId);
+  }
+
+  async insertDeadLetter(record: DeadLetterRecord): Promise<void> {
+    this.deadLetters.set(record.dead_letter_id, record);
+  }
+
+  async getDeadLetter(deadLetterId: string): Promise<DeadLetterRecord | null> {
+    return this.deadLetters.get(deadLetterId) ?? null;
+  }
+
+  async listDeadLetters(): Promise<DeadLetterRecord[]> {
+    return [...this.deadLetters.values()];
+  }
+
+  async updateDeadLetter(record: DeadLetterRecord): Promise<void> {
+    this.deadLetters.set(record.dead_letter_id, record);
+  }
+
+  async insertAuditEvent(record: AuditEventRecord): Promise<void> {
+    this.auditEvents.push(record);
+  }
+
+  async listAuditEvents(runId?: string): Promise<AuditEventRecord[]> {
+    if (!runId) {
+      return [...this.auditEvents];
+    }
+    return this.auditEvents.filter((event) => event.run_id === runId);
   }
 
   listReconciliationRuns(): ReconciliationRunRecord[] {

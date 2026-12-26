@@ -215,6 +215,86 @@ export interface WorkflowStore {
   getCommercialRecordByServiceRef(
     serviceRef: string,
   ): Promise<CommercialRecord | null>;
+  upsertWorkflowRun(record: WorkflowRunRecord): Promise<void>;
+  getWorkflowRun(runId: string): Promise<WorkflowRunRecord | null>;
+  getWorkflowRunByIdempotencyKey(
+    idempotencyKey: string,
+  ): Promise<WorkflowRunRecord | null>;
+  listWorkflowRuns(): Promise<WorkflowRunRecord[]>;
+  insertWorkflowStep(record: WorkflowStepRecord): Promise<"inserted" | "duplicate">;
+  listWorkflowSteps(runId: string): Promise<WorkflowStepRecord[]>;
+  insertDeadLetter(record: DeadLetterRecord): Promise<void>;
+  getDeadLetter(deadLetterId: string): Promise<DeadLetterRecord | null>;
+  listDeadLetters(): Promise<DeadLetterRecord[]>;
+  updateDeadLetter(record: DeadLetterRecord): Promise<void>;
+  insertAuditEvent(record: AuditEventRecord): Promise<void>;
+  listAuditEvents(runId?: string): Promise<AuditEventRecord[]>;
+}
+
+export const WORKFLOW_KINDS = [
+  "intake",
+  "proposal",
+  "onboarding",
+  "care",
+] as const;
+export type WorkflowKind = (typeof WORKFLOW_KINDS)[number];
+
+export const WORKFLOW_RUN_STATUSES = [
+  "queued",
+  "running",
+  "waiting",
+  "completed",
+  "rejected",
+  "held",
+  "dead_lettered",
+  "validation_failed",
+] as const;
+export type WorkflowRunStatus = (typeof WORKFLOW_RUN_STATUSES)[number];
+
+export const DEAD_LETTER_STATUSES = ["open", "replayed"] as const;
+export type DeadLetterStatus = (typeof DEAD_LETTER_STATUSES)[number];
+
+export interface WorkflowRunRecord {
+  run_id: string;
+  workflow_kind: WorkflowKind;
+  status: WorkflowRunStatus;
+  idempotency_key: string;
+  opportunity_ref: string | null;
+  engagement_ref: string | null;
+  payload_json: string;
+  result_json: string | null;
+  created_at: string;
+  updated_at: string;
+  completed_at: string | null;
+}
+
+export interface WorkflowStepRecord {
+  step_id: string;
+  run_id: string;
+  step_name: string;
+  status: string;
+  detail_json: string | null;
+  created_at: string;
+}
+
+export interface DeadLetterRecord {
+  dead_letter_id: string;
+  run_id: string;
+  workflow_kind: WorkflowKind;
+  reason: string;
+  payload_json: string;
+  status: DeadLetterStatus;
+  created_at: string;
+  replayed_at: string | null;
+}
+
+export interface AuditEventRecord {
+  audit_id: string;
+  run_id: string | null;
+  actor: string;
+  action: string;
+  detail_json: string;
+  created_at: string;
 }
 
 export const REQUIRED_TABLES = [
@@ -224,6 +304,10 @@ export const REQUIRED_TABLES = [
   "reconciliation_runs",
   "formaloo_dispatches",
   "commercial_records",
+  "workflow_runs",
+  "workflow_steps",
+  "dead_letters",
+  "audit_events",
 ] as const;
 
 export const EVENT_ID_PATTERN = /^[a-zA-Z0-9_][a-zA-Z0-9-_]*$/;

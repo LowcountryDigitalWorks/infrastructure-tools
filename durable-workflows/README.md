@@ -16,6 +16,8 @@ durable-workflows/
   src/worker.ts             Thin Cloudflare Worker + IntakeWorkflow
   migrations/0001_init.sql  Permanent D1 audit schema
   migrations/0002_commercial.sql
+  migrations/0003_milestone3.sql  Proposal, onboarding, care, DLQ, audit
+  src/cli/operator.ts       Local operator CLI
   scripts/verify-offline.mjs  Offline wrangler dry-run + migration checks
   test/                     Vitest suite (npm test)
 ```
@@ -33,6 +35,7 @@ npm run build
 npm run verify:offline
 npm run start:local
 npm run reconcile:local
+npm run cli -- status
 ```
 
 `npm run build` is `wrangler deploy --dry-run` only. It compiles the Worker and checks `wrangler.toml` without uploading. `npm run verify:offline` repeats that dry-run, then applies `0001_init.sql` and `0002_commercial.sql` to a fresh SQLite database and to local Wrangler D1, and asserts schema integrity plus re-apply idempotency. Neither command needs Cloudflare credentials or live Formaloo access.
@@ -82,6 +85,7 @@ npx wrangler secret put FORMALOO_API_TOKEN
 | `POST /webhooks/formaloo` | Verify `X-Formaloo-Token` (Formaloo events) or LDW HMAC (signed envelopes), confirm the row with `GET /v3.0/rows/{rowSlug}/`, permanent D1 dedupe, start `IntakeWorkflow`. Success and replay return HTTP 200 with an empty body. |
 | `POST /approvals/:token` | Verify a single-use HMAC approval/rejection token and `sendEvent('eddie-approval')` to the waiting instance. Canonical wait-event name: `eddie-approval`. |
 | `GET /healthz` | Non-secret health and schema status. |
+| `GET /admin/ui` | Read-only operator inspection UI (HTML or JSON). Requires admin bearer auth or Cloudflare Access allowlisted email. |
 | Cron `0 6 * * *` | Daily D1-vs-Formaloo drift reconciliation. |
 
 ### IntakeWorkflow steps
@@ -179,6 +183,18 @@ Canonical approval wait-event name: **`eddie-approval`**.
 | Timeout | `30 days` (`APPROVAL_WAIT_TIMEOUT`) |
 
 `business-operations#798` drafted this wait as `qualification-decision`. That name is **not** accepted at runtime. Sync `#798` to `eddie-approval` so the registry and this package stay unambiguous.
+
+## Milestone 3 workflows
+
+These stay offline in this draft: no customer email, no portal invite, no live Formaloo/Cloudflare mutation.
+
+| Workflow | Idempotency key | Gate |
+| --- | --- | --- |
+| 3 Proposal & scope approval | `proposal:{engagement_ref}:{source_revision}` | `eddie-approval` before pricing commit; never auto-sends customer email |
+| 4 Client onboarding kickoff | `onboard:{account_ref}:{service_ref}` | `eddie-approval` before any customer-facing communication |
+| 5 Recurring website care check-in | `report:{client_ref}:{period_id}` | `eddie-approval` before client delivery; records `next_cycle_cursor` |
+
+Local operator CLI (`npm run cli -- ...`): `status`, `inspect <runId>`, `dead-letters`, `replay-dlq <id> --dry-run|--apply`, `export-audit <path>`, `approve-local <runId>` (local/offline only).
 
 ## Formaloo write gatekeeper
 

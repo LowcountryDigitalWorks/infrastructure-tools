@@ -22,7 +22,7 @@ npx wrangler d1 migrations apply ldw-durable-workflows --local
 # npx wrangler d1 migrations apply ldw-durable-workflows --remote
 ```
 
-Migrations: `migrations/0001_init.sql`, `migrations/0002_commercial.sql`.
+Migrations: `migrations/0001_init.sql`, `migrations/0002_commercial.sql`, `migrations/0003_milestone3.sql`.
 
 ## Secrets (names only)
 
@@ -35,7 +35,7 @@ npx wrangler secret put FORMALOO_API_TOKEN
 npx wrangler secret put ADMIN_BEARER_TOKEN
 ```
 
-`ADMIN_BEARER_TOKEN` protects `GET /admin/held` and `GET /admin/reconcile/latest`. If it is unset, those routes fail closed with HTTP 401.
+`ADMIN_BEARER_TOKEN` protects `GET /admin/held`, `GET /admin/reconcile/latest`, and `GET /admin/ui`. Optional `CF_ACCESS_ALLOWED_EMAILS` accepts Cloudflare Access headers for the same read-only admin routes. If neither check succeeds, those routes fail closed with HTTP 401. An Access email outside the allowlist returns HTTP 403.
 
 ## Offline verification (no credentials)
 

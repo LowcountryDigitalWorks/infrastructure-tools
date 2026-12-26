@@ -21,6 +21,8 @@ Reconciliation:
 
 ```bash
 npm run reconcile:local
+npm run cli -- status
+npm run cli -- inspect <runId>
 ```
 
 If Formaloo API secrets are unset, the local runner uses an in-memory Formaloo client so a host can boot without live credentials. Production-like local runs should set `FORMALOO_API_KEY` and `FORMALOO_API_TOKEN`.
