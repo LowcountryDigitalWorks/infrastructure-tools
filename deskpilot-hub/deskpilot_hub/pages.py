@@ -6,11 +6,15 @@ import re
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
+_OAUTH_AUTHORIZE_CSP = (
+    "default-src 'none'; style-src 'self'; script-src 'self'; "
+    "connect-src 'self'; base-uri 'none'; frame-ancestors 'none'"
+)
+
 HTML_HEADERS = {
     "Content-Type": "text/html; charset=utf-8",
     "Content-Security-Policy": (
-        "default-src 'none'; style-src 'self'; script-src 'self'; "
-        "connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+        f"{_OAUTH_AUTHORIZE_CSP}; form-action 'self'"
     ),
     "X-Frame-Options": "DENY",
     "Referrer-Policy": "no-referrer",
@@ -33,13 +37,16 @@ def redirect_form_action_origin(redirect_uri: object) -> str | None:
 
 
 def html_headers_for_oauth_redirect(redirect_uri: object) -> dict[str, str]:
+    """CSP for /oauth/authorize when redirect_uri passed server-side validation.
+
+    Chromium applies form-action across the whole redirect chain after a form
+    POST, so omit form-action when the redirect target is a validated client URI.
+    Invalid or unregistered redirect_uri callers should not reach this path with
+    a parseable URI; keep default HTML_HEADERS (form-action 'self') instead.
+    """
     headers = dict(HTML_HEADERS)
-    origin = redirect_form_action_origin(redirect_uri)
-    if origin:
-        headers["Content-Security-Policy"] = HTML_HEADERS["Content-Security-Policy"].replace(
-            "form-action 'self'",
-            f"form-action 'self' {origin}",
-        )
+    if redirect_form_action_origin(redirect_uri):
+        headers["Content-Security-Policy"] = _OAUTH_AUTHORIZE_CSP
     return headers
 
 def _fmt_ts(value: object) -> str:

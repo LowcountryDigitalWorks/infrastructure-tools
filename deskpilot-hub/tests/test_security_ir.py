@@ -28,12 +28,16 @@ def test_redirect_form_action_origin_from_validated_uri():
     assert redirect_form_action_origin("https://evil.com;https://other") is None
 
 
-def test_html_headers_for_oauth_redirect_extends_form_action_only_when_safe():
+def test_html_headers_for_oauth_redirect_omits_form_action_for_validated_uri():
     csp = html_headers_for_oauth_redirect("https://chatgpt.com/cb")["Content-Security-Policy"]
-    assert "form-action 'self' https://chatgpt.com" in csp
+    assert "form-action" not in csp
+    assert "style-src 'self'" in csp
+    assert "script-src 'self'" in csp
+    assert "connect-src 'self'" in csp
     assert "* " not in csp
     base = html_headers_for_oauth_redirect("not-a-uri")["Content-Security-Policy"]
     assert base == HTML_HEADERS["Content-Security-Policy"]
+    assert "form-action 'self'" in base
 
 
 def test_hub_css_served_with_no_store(hub):

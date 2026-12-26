@@ -160,7 +160,8 @@ def test_oauth_authorize_csp_allows_validated_chatgpt_redirect(hub):
     assert status == 200
     assert b"Approve" in page or b"Authorize" in page
     csp = headers["content-security-policy"]
-    assert "form-action 'self' https://chatgpt.com" in csp
+    assert "form-action" not in csp
+    assert "style-src 'self'" in csp
 
     status, headers, _ = hub["client"].form("/oauth/authorize", {
         "response_type": "code",
@@ -173,7 +174,7 @@ def test_oauth_authorize_csp_allows_validated_chatgpt_redirect(hub):
         "passphrase": "wrong-passphrase-value",
     })
     assert status == 401
-    assert "form-action 'self' https://chatgpt.com" in headers["content-security-policy"]
+    assert "form-action" not in headers["content-security-policy"]
 
     status, headers, _ = hub["client"].form("/oauth/authorize", {
         "response_type": "code",
@@ -187,11 +188,11 @@ def test_oauth_authorize_csp_allows_validated_chatgpt_redirect(hub):
     })
     assert status == 302
     assert headers["location"].startswith("https://chatgpt.com/")
-    assert "form-action 'self' https://chatgpt.com" in headers["content-security-policy"]
+    assert "form-action" not in headers["content-security-policy"]
 
     status, headers, _ = hub["client"].request("GET", "/account")
     assert status == 200
-    assert "form-action 'self';" in headers["content-security-policy"]
+    assert "form-action 'self'" in headers["content-security-policy"]
     assert "https://chatgpt.com" not in headers["content-security-policy"]
 
 

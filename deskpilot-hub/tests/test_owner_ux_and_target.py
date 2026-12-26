@@ -125,7 +125,7 @@ def test_setup_cookie_one_click_refresh_and_signout_all(hub, tmp_path, capsys):
         "approve": "1",
     }, headers={"Cookie": cookie})
     assert status == 302
-    assert "form-action 'self' https://chatgpt.com" in headers["content-security-policy"]
+    assert "form-action" not in headers["content-security-policy"]
     code = parse_qs(urlsplit(headers["location"]).query)["code"][0]
     status, _, raw = hub["client"].form("/oauth/token", {
         "grant_type": "authorization_code",
