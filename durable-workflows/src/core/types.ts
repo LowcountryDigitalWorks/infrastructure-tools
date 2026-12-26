@@ -96,18 +96,43 @@ export interface FormalooDispatchRecord {
   updated_at: string;
 }
 
+export const APPROVAL_REQUEST_STATUSES = [
+  "pending",
+  "accepted",
+  "dispatch_unknown",
+  "applied",
+  "consumed",
+  "expired",
+] as const;
+export type ApprovalRequestStatus = (typeof APPROVAL_REQUEST_STATUSES)[number];
+
+export const PROCESSED_EVENT_START_PENDING = "start_pending";
+export const PROCESSED_EVENT_STARTED = "started";
+/** Legacy status written before start confirmation existed. Treat as started. */
+export const PROCESSED_EVENT_ACCEPTED_LEGACY = "accepted";
+
 export interface ApprovalRequestRecord {
   approval_id: string;
   workflow_id: string;
   event_id: string;
   approve_token_hash: string;
   reject_token_hash: string;
-  status: "pending" | "consumed" | "expired";
+  status: ApprovalRequestStatus;
   expires_at: string;
   consumed_at: string | null;
   decision: ApprovalDecision | null;
   created_at: string;
 }
+
+export type AcceptApprovalResult =
+  | "accepted"
+  | "retry_delivery"
+  | "already_applied"
+  | "missing"
+  | "expired"
+  | "decision_conflict"
+  | "token_mismatch"
+  | "workflow_mismatch";
 
 export interface ReconciliationRunRecord {
   run_id: string;
@@ -188,6 +213,11 @@ export interface WorkflowStore {
   getProcessedEventByPayloadSha256(
     payloadSha256: string,
   ): Promise<ProcessedEventRecord | null>;
+  getProcessedEventByWorkflowId(
+    workflowId: string,
+  ): Promise<ProcessedEventRecord | null>;
+  updateProcessedEventStatus(dedupeKey: string, status: string): Promise<void>;
+  listProcessedEventsByStatus(status: string): Promise<ProcessedEventRecord[]>;
   reserveDispatch(
     record: FormalooDispatchRecord,
   ): Promise<"reserved" | "exists">;
@@ -207,6 +237,16 @@ export interface WorkflowStore {
     decision: ApprovalDecision,
     consumedAt: string,
   ): Promise<"consumed" | "already_consumed" | "missing" | "expired">;
+  acceptApprovalDecision(input: {
+    approvalId: string;
+    workflowId: string;
+    decision: ApprovalDecision;
+    tokenHash: string;
+    acceptedAt: string;
+  }): Promise<AcceptApprovalResult>;
+  markApprovalDispatchUnknown(approvalId: string): Promise<void>;
+  markApprovalApplied(approvalId: string, appliedAt: string): Promise<void>;
+  listApprovalsAwaitingDelivery(): Promise<ApprovalRequestRecord[]>;
   insertReconciliationRun(record: ReconciliationRunRecord): Promise<void>;
   getLatestReconciliationRun(): Promise<ReconciliationRunRecord | null>;
   listHeldReceipts(): Promise<StoredReceipt[]>;

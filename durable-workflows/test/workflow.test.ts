@@ -67,18 +67,22 @@ describe("intake workflow orchestration", () => {
     expect(formaloo.createCalls).toBe(1);
   });
 
-  it("treats a replayed event_id or idempotency_key as a permanent duplicate", async () => {
+  it("treats a replayed event_id or idempotency_key as a permanent duplicate only after start is confirmed", async () => {
     const store = new InMemoryWorkflowStore();
     const event = sampleEvent();
     const raw = JSON.stringify(event);
-    expect(await recordInboundEvent(store, event, raw)).toBe("inserted");
-    expect(await recordInboundEvent(store, event, raw)).toBe("duplicate");
+    expect((await recordInboundEvent(store, event, raw)).kind).toBe("start");
+    expect((await recordInboundEvent(store, event, raw)).kind).toBe("retry_start");
+    await store.updateProcessedEventStatus(event.idempotency_key, "started");
+    expect((await recordInboundEvent(store, event, raw)).kind).toBe("duplicate");
     expect(
-      await recordInboundEvent(
-        store,
-        sampleEvent({ event_id: "evt_other", idempotency_key: event.idempotency_key }),
-        raw,
-      ),
+      (
+        await recordInboundEvent(
+          store,
+          sampleEvent({ event_id: "evt_other", idempotency_key: event.idempotency_key }),
+          raw,
+        )
+      ).kind,
     ).toBe("duplicate");
   });
 });

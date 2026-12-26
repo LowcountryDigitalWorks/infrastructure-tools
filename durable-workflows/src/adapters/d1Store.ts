@@ -1,5 +1,10 @@
 import {
+  evaluateApprovalAcceptance,
+  isApprovalAwaitingDelivery,
+} from "../core/approvalDelivery.js";
+import {
   REQUIRED_TABLES,
+  type AcceptApprovalResult,
   type ApprovalDecision,
   type ApprovalRequestRecord,
   type CommercialRecord,
@@ -154,6 +159,37 @@ export class D1WorkflowStore implements WorkflowStore {
     );
   }
 
+  async getProcessedEventByWorkflowId(
+    workflowId: string,
+  ): Promise<ProcessedEventRecord | null> {
+    return (
+      (await this.db
+        .prepare("SELECT * FROM processed_events WHERE workflow_id = ?")
+        .bind(workflowId)
+        .first<ProcessedEventRecord>()) ?? null
+    );
+  }
+
+  async updateProcessedEventStatus(
+    dedupeKey: string,
+    status: string,
+  ): Promise<void> {
+    await this.db
+      .prepare("UPDATE processed_events SET status = ? WHERE dedupe_key = ?")
+      .bind(status, dedupeKey)
+      .run();
+  }
+
+  async listProcessedEventsByStatus(
+    status: string,
+  ): Promise<ProcessedEventRecord[]> {
+    const result = await this.db
+      .prepare("SELECT * FROM processed_events WHERE status = ?")
+      .bind(status)
+      .all<ProcessedEventRecord>();
+    return result.results;
+  }
+
   async upsertReceipt(receipt: StoredReceipt): Promise<void> {
     await this.db
       .prepare(
@@ -294,6 +330,88 @@ export class D1WorkflowStore implements WorkflowStore {
       return "already_consumed";
     }
     return "consumed";
+  }
+
+  async acceptApprovalDecision(input: {
+    approvalId: string;
+    workflowId: string;
+    decision: ApprovalDecision;
+    tokenHash: string;
+    acceptedAt: string;
+  }): Promise<AcceptApprovalResult> {
+    const current = await this.getApprovalRequest(input.approvalId);
+    const verdict = evaluateApprovalAcceptance({
+      record: current,
+      workflowId: input.workflowId,
+      decision: input.decision,
+      tokenHash: input.tokenHash,
+      acceptedAt: input.acceptedAt,
+    });
+    if (verdict === "expired" && current && current.status === "pending") {
+      await this.db
+        .prepare(
+          "UPDATE approval_requests SET status = 'expired' WHERE approval_id = ? AND status = 'pending'",
+        )
+        .bind(input.approvalId)
+        .run();
+      return "expired";
+    }
+    if (verdict !== "accepted") {
+      return verdict;
+    }
+    const result = await this.db
+      .prepare(
+        `UPDATE approval_requests
+         SET status = 'accepted', consumed_at = ?, decision = ?
+         WHERE approval_id = ? AND status = 'pending'`,
+      )
+      .bind(input.acceptedAt, input.decision, input.approvalId)
+      .run();
+    if ((result.meta?.changes ?? 0) === 0) {
+      const raced = await this.getApprovalRequest(input.approvalId);
+      return evaluateApprovalAcceptance({
+        record: raced,
+        workflowId: input.workflowId,
+        decision: input.decision,
+        tokenHash: input.tokenHash,
+        acceptedAt: input.acceptedAt,
+      });
+    }
+    return "accepted";
+  }
+
+  async markApprovalDispatchUnknown(approvalId: string): Promise<void> {
+    await this.db
+      .prepare(
+        `UPDATE approval_requests
+         SET status = 'dispatch_unknown'
+         WHERE approval_id = ? AND status IN ('accepted', 'dispatch_unknown')`,
+      )
+      .bind(approvalId)
+      .run();
+  }
+
+  async markApprovalApplied(approvalId: string, appliedAt: string): Promise<void> {
+    await this.db
+      .prepare(
+        `UPDATE approval_requests
+         SET status = 'applied', consumed_at = COALESCE(consumed_at, ?)
+         WHERE approval_id = ? AND status IN ('accepted', 'dispatch_unknown', 'applied', 'consumed')`,
+      )
+      .bind(appliedAt, approvalId)
+      .run();
+  }
+
+  async listApprovalsAwaitingDelivery(): Promise<ApprovalRequestRecord[]> {
+    const result = await this.db
+      .prepare(
+        `SELECT * FROM approval_requests
+         WHERE status IN ('accepted', 'dispatch_unknown')`,
+      )
+      .all<ApprovalRequestRecord>();
+    return result.results.filter((record) =>
+      isApprovalAwaitingDelivery(record.status),
+    );
   }
 
   async reserveDispatch(

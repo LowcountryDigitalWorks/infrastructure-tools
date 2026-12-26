@@ -79,10 +79,10 @@ npx wrangler secret put FORMALOO_API_TOKEN
 
 | Route | Behavior |
 | --- | --- |
-| `POST /webhooks/formaloo` | Verify `X-Formaloo-Token` (Formaloo events) or LDW HMAC (signed envelopes), confirm the row with `GET /v3.0/rows/{rowSlug}/`, permanent D1 dedupe, start `IntakeWorkflow`. Success and replay return HTTP 200 with an empty body. |
-| `POST /approvals/:token` | Verify a single-use HMAC approval/rejection token and `sendEvent('eddie-approval')` to the waiting instance. Canonical wait-event name: `eddie-approval`. |
+| `POST /webhooks/formaloo` | Verify `X-Formaloo-Token` (Formaloo events) or LDW HMAC (signed envelopes), confirm the row with `GET /v3.0/rows/{rowSlug}/`, record the inbound event as `start_pending`, then start `IntakeWorkflow`. The ledger is marked `started` only after create succeeds or the instance already exists. A create failure returns HTTP 500 so Formaloo can retry; redelivery retries start instead of treating the inbound row as confirmed execution. Success and confirmed replay return HTTP 200 with an empty body. |
+| `POST /approvals/:token` | Verify the HMAC token against the stored approve/reject hash and workflow id before any mutation. Record the decision as `accepted`, then `sendEvent('eddie-approval')`. Delivery failure leaves `dispatch_unknown` so the same token can retry; a second decision is rejected. Canonical wait-event name: `eddie-approval`. |
 | `GET /healthz` | Non-secret health and schema status. |
-| Cron `0 6 * * *` | Daily D1-vs-Formaloo drift reconciliation. |
+| Cron `0 6 * * *` | Retry `start_pending` intake workflows, mark approvals applied when the receipt shows the decision landed, then run D1-vs-Formaloo drift reconciliation. |
 
 ### IntakeWorkflow steps
 

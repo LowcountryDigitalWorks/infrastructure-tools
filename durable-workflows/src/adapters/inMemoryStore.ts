@@ -1,5 +1,10 @@
 import {
+  evaluateApprovalAcceptance,
+  isApprovalAwaitingDelivery,
+} from "../core/approvalDelivery.js";
+import {
   REQUIRED_TABLES,
+  type AcceptApprovalResult,
   type ApprovalDecision,
   type ApprovalRequestRecord,
   type CommercialRecord,
@@ -73,6 +78,39 @@ export class InMemoryWorkflowStore implements WorkflowStore {
     return this.processedByDigest.get(payloadSha256) ?? null;
   }
 
+  async getProcessedEventByWorkflowId(
+    workflowId: string,
+  ): Promise<ProcessedEventRecord | null> {
+    return (
+      [...this.processedByDedupe.values()].find(
+        (record) => record.workflow_id === workflowId,
+      ) ?? null
+    );
+  }
+
+  async updateProcessedEventStatus(
+    dedupeKey: string,
+    status: string,
+  ): Promise<void> {
+    const current = this.processedByDedupe.get(dedupeKey);
+    if (!current) {
+      return;
+    }
+    const updated = { ...current, status };
+    this.processedByDedupe.set(dedupeKey, updated);
+    this.processedByEventId.set(updated.event_id, updated);
+    this.processedByIdempotency.set(updated.idempotency_key, updated);
+    this.processedByDigest.set(updated.payload_sha256, updated);
+  }
+
+  async listProcessedEventsByStatus(
+    status: string,
+  ): Promise<ProcessedEventRecord[]> {
+    return [...this.processedByDedupe.values()].filter(
+      (record) => record.status === status,
+    );
+  }
+
   async upsertReceipt(receipt: StoredReceipt): Promise<void> {
     this.receipts.set(receipt.receipt_id, receipt);
     this.receiptsByWorkflow.set(receipt.workflow_id, receipt);
@@ -134,6 +172,71 @@ export class InMemoryWorkflowStore implements WorkflowStore {
     this.approvals.set(approvalId, updated);
     this.approvalsByWorkflow.set(updated.workflow_id, updated);
     return "consumed";
+  }
+
+  async acceptApprovalDecision(input: {
+    approvalId: string;
+    workflowId: string;
+    decision: ApprovalDecision;
+    tokenHash: string;
+    acceptedAt: string;
+  }): Promise<AcceptApprovalResult> {
+    const current = this.approvals.get(input.approvalId) ?? null;
+    const verdict = evaluateApprovalAcceptance({
+      record: current,
+      workflowId: input.workflowId,
+      decision: input.decision,
+      tokenHash: input.tokenHash,
+      acceptedAt: input.acceptedAt,
+    });
+    if (verdict === "expired" && current && current.status === "pending") {
+      const expired = { ...current, status: "expired" as const };
+      this.approvals.set(current.approval_id, expired);
+      this.approvalsByWorkflow.set(expired.workflow_id, expired);
+      return "expired";
+    }
+    if (verdict !== "accepted" || !current) {
+      return verdict;
+    }
+    const updated: ApprovalRequestRecord = {
+      ...current,
+      status: "accepted",
+      consumed_at: input.acceptedAt,
+      decision: input.decision,
+    };
+    this.approvals.set(updated.approval_id, updated);
+    this.approvalsByWorkflow.set(updated.workflow_id, updated);
+    return "accepted";
+  }
+
+  async markApprovalDispatchUnknown(approvalId: string): Promise<void> {
+    const current = this.approvals.get(approvalId);
+    if (!current || current.status === "applied" || current.status === "consumed") {
+      return;
+    }
+    const updated = { ...current, status: "dispatch_unknown" as const };
+    this.approvals.set(approvalId, updated);
+    this.approvalsByWorkflow.set(updated.workflow_id, updated);
+  }
+
+  async markApprovalApplied(approvalId: string, appliedAt: string): Promise<void> {
+    const current = this.approvals.get(approvalId);
+    if (!current) {
+      return;
+    }
+    const updated: ApprovalRequestRecord = {
+      ...current,
+      status: "applied",
+      consumed_at: current.consumed_at ?? appliedAt,
+    };
+    this.approvals.set(approvalId, updated);
+    this.approvalsByWorkflow.set(updated.workflow_id, updated);
+  }
+
+  async listApprovalsAwaitingDelivery(): Promise<ApprovalRequestRecord[]> {
+    return [...this.approvals.values()].filter((record) =>
+      isApprovalAwaitingDelivery(record.status),
+    );
   }
 
   async insertReconciliationRun(record: ReconciliationRunRecord): Promise<void> {

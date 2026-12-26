@@ -18,6 +18,7 @@ import type {
   ApprovalDecision,
   FormalooClient,
   IntakePayload,
+  ProcessedEventRecord,
   ReceiptStatus,
   StoredReceipt,
   WorkflowEventContract,
@@ -269,34 +270,53 @@ export async function runIntakeWorkflow(
   };
 }
 
+export type InboundEventDisposition =
+  | { kind: "start"; record: ProcessedEventRecord }
+  | { kind: "retry_start"; record: ProcessedEventRecord }
+  | { kind: "duplicate"; record: ProcessedEventRecord };
+
+export function isWorkflowStartConfirmed(status: string): boolean {
+  return status === "started" || status === "accepted";
+}
+
+async function findExistingInboundEvent(
+  store: WorkflowStore,
+  event: WorkflowEventContract,
+  payloadSha256: string,
+): Promise<ProcessedEventRecord | null> {
+  return (
+    (await store.getProcessedEventByDedupeKey(event.idempotency_key)) ??
+    (await store.getProcessedEventByIdempotencyKey(event.idempotency_key)) ??
+    (await store.getProcessedEventByPayloadSha256(payloadSha256))
+  );
+}
+
+function dispositionForExisting(
+  record: ProcessedEventRecord,
+): InboundEventDisposition {
+  if (isWorkflowStartConfirmed(record.status)) {
+    return { kind: "duplicate", record };
+  }
+  return { kind: "retry_start", record };
+}
+
 export async function recordInboundEvent(
   store: WorkflowStore,
   event: WorkflowEventContract,
   rawBody: string,
-): Promise<"inserted" | "duplicate"> {
+): Promise<InboundEventDisposition> {
   const payloadSha256 = await sha256Hex(rawBody);
-  const dedupeKey = event.idempotency_key;
-  const existingByDedupe = await store.getProcessedEventByDedupeKey(dedupeKey);
-  if (existingByDedupe) {
-    return "duplicate";
-  }
-  const existingByKey = await store.getProcessedEventByIdempotencyKey(
-    event.idempotency_key,
-  );
-  if (existingByKey) {
-    return "duplicate";
-  }
-  const existingDigest = await store.getProcessedEventByPayloadSha256(payloadSha256);
-  if (existingDigest) {
-    return "duplicate";
+  const existing = await findExistingInboundEvent(store, event, payloadSha256);
+  if (existing) {
+    return dispositionForExisting(existing);
   }
   const payload = event.payload;
   const payloadRecord =
     typeof payload === "object" && payload !== null
       ? (payload as Record<string, unknown>)
       : {};
-  return store.insertProcessedEvent({
-    dedupe_key: dedupeKey,
+  const record: ProcessedEventRecord = {
+    dedupe_key: event.idempotency_key,
     event_id:
       typeof payloadRecord.formaloo_event_id === "string"
         ? payloadRecord.formaloo_event_id
@@ -322,8 +342,37 @@ export async function recordInboundEvent(
     payload_json: JSON.stringify(event.payload),
     received_at: event.received_at,
     workflow_id: event.event_id,
-    status: "accepted",
-  });
+    status: "start_pending",
+  };
+  const inserted = await store.insertProcessedEvent(record);
+  if (inserted === "duplicate") {
+    const raced = await findExistingInboundEvent(store, event, payloadSha256);
+    if (!raced) {
+      return { kind: "duplicate", record };
+    }
+    return dispositionForExisting(raced);
+  }
+  return { kind: "start", record };
+}
+
+export function processedEventToWorkflowParams(record: ProcessedEventRecord): {
+  rawBody: string;
+  event: WorkflowEventContract;
+} {
+  const event: WorkflowEventContract = {
+    event_id: record.workflow_id,
+    idempotency_key: record.idempotency_key,
+    source: record.source,
+    workspace_id: record.workspace_id,
+    form_id: record.form_id,
+    revision: record.revision,
+    payload: JSON.parse(record.payload_json) as unknown,
+    received_at: record.received_at,
+  };
+  return {
+    rawBody: JSON.stringify(event),
+    event,
+  };
 }
 
 export function newReceiptId(): string {

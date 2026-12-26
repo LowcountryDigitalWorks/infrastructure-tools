@@ -72,4 +72,70 @@ describe("D1WorkflowStore", () => {
       ),
     ).toBe("already_consumed");
   });
+
+  it("accepts an approval only after token and workflow checks, then allows delivery retry", async () => {
+    const store = new D1WorkflowStore(createSqliteD1());
+    await store.insertApprovalRequest({
+      approval_id: "apr_d1_delivery",
+      workflow_id: "evt_d1_1",
+      event_id: "evt_d1_1",
+      approve_token_hash: "approve-hash",
+      reject_token_hash: "reject-hash",
+      status: "pending",
+      expires_at: "2099-01-01T00:00:00.000Z",
+      consumed_at: null,
+      decision: null,
+      created_at: "2026-12-24T09:00:00.000Z",
+    });
+    expect(
+      await store.acceptApprovalDecision({
+        approvalId: "apr_d1_delivery",
+        workflowId: "evt_d1_1",
+        decision: "approved",
+        tokenHash: "wrong-hash",
+        acceptedAt: "2026-12-24T10:00:00.000Z",
+      }),
+    ).toBe("token_mismatch");
+    expect((await store.getApprovalRequest("apr_d1_delivery"))?.status).toBe(
+      "pending",
+    );
+    expect(
+      await store.acceptApprovalDecision({
+        approvalId: "apr_d1_delivery",
+        workflowId: "evt_d1_1",
+        decision: "approved",
+        tokenHash: "approve-hash",
+        acceptedAt: "2026-12-24T10:00:00.000Z",
+      }),
+    ).toBe("accepted");
+    await store.markApprovalDispatchUnknown("apr_d1_delivery");
+    expect(
+      await store.acceptApprovalDecision({
+        approvalId: "apr_d1_delivery",
+        workflowId: "evt_d1_1",
+        decision: "approved",
+        tokenHash: "approve-hash",
+        acceptedAt: "2026-12-24T10:01:00.000Z",
+      }),
+    ).toBe("retry_delivery");
+    expect(
+      await store.acceptApprovalDecision({
+        approvalId: "apr_d1_delivery",
+        workflowId: "evt_d1_1",
+        decision: "rejected",
+        tokenHash: "reject-hash",
+        acceptedAt: "2026-12-24T10:02:00.000Z",
+      }),
+    ).toBe("decision_conflict");
+    await store.markApprovalApplied("apr_d1_delivery", "2026-12-24T10:03:00.000Z");
+    expect(
+      await store.acceptApprovalDecision({
+        approvalId: "apr_d1_delivery",
+        workflowId: "evt_d1_1",
+        decision: "approved",
+        tokenHash: "approve-hash",
+        acceptedAt: "2026-12-24T10:04:00.000Z",
+      }),
+    ).toBe("already_applied");
+  });
 });

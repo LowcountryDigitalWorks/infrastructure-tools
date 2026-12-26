@@ -236,6 +236,248 @@ describe("worker HTTP adapter", () => {
     expect(first.status).toBe(200);
     expect(second.status).toBe(409);
     expect(sent).toHaveLength(1);
+    expect((await store.getApprovalRequest(pair.approval_id))?.status).toBe("applied");
+  });
+
+  it("retries workflow start after a transient create failure instead of dropping intake", async () => {
+    const store = new InMemoryWorkflowStore();
+    const created: string[] = [];
+    let attempts = 0;
+    const env = fakeEnv({
+      async create(options) {
+        attempts += 1;
+        if (attempts === 1) {
+          throw new Error("transient create failure");
+        }
+        created.push(options.id);
+        return { id: options.id };
+      },
+      async get() {
+        throw new Error("unused");
+      },
+    });
+    const event = sampleEvent();
+    const first = await handleWebhook(await signedWebhookRequest(event), env, store);
+    expect(first.status).toBe(500);
+    expect(await first.json()).toEqual({ error: "workflow_create_failed" });
+    expect(
+      (await store.getProcessedEventByWorkflowId(event.event_id))?.status,
+    ).toBe("start_pending");
+    expect(created).toEqual([]);
+
+    const retry = await handleWebhook(await signedWebhookRequest(event), env, store);
+    expect(retry.status).toBe(200);
+    expect(retry.headers.get("x-ldw-intake-status")).toBe("accepted");
+    expect(created).toEqual(["evt_synth_001"]);
+    expect(
+      (await store.getProcessedEventByWorkflowId(event.event_id))?.status,
+    ).toBe("started");
+
+    const replay = await handleWebhook(await signedWebhookRequest(event), env, store);
+    expect(replay.headers.get("x-ldw-intake-status")).toBe("duplicate-ignored");
+    expect(created).toEqual(["evt_synth_001"]);
+  });
+
+  it("correlates a lost create response when the instance already exists", async () => {
+    const store = new InMemoryWorkflowStore();
+    let attempts = 0;
+    const env = fakeEnv({
+      async create(options) {
+        attempts += 1;
+        if (attempts === 1) {
+          throw new Error("network lost after create");
+        }
+        throw new Error("workflow instance already exists");
+      },
+      async get() {
+        throw new Error("unused");
+      },
+    });
+    const event = sampleEvent();
+    const first = await handleWebhook(await signedWebhookRequest(event), env, store);
+    expect(first.status).toBe(500);
+    expect(
+      (await store.getProcessedEventByWorkflowId(event.event_id))?.status,
+    ).toBe("start_pending");
+
+    const retry = await handleWebhook(await signedWebhookRequest(event), env, store);
+    expect(retry.status).toBe(200);
+    expect(retry.headers.get("x-ldw-intake-status")).toBe("accepted");
+    expect(
+      (await store.getProcessedEventByWorkflowId(event.event_id))?.status,
+    ).toBe("started");
+    expect(attempts).toBe(2);
+  });
+
+  it("does not consume an approval when the stored token hash does not match", async () => {
+    const store = new InMemoryWorkflowStore();
+    const env = fakeEnv({
+      async create(options) {
+        return { id: options.id };
+      },
+      async get() {
+        throw new Error("get should not run before token validation");
+      },
+    });
+    const pair = await createApprovalTokenPair({
+      secret: TEST_APPROVAL_SECRET,
+      workflowId: "evt_synth_001",
+    });
+    await store.insertApprovalRequest({
+      approval_id: pair.approval_id,
+      workflow_id: "evt_synth_001",
+      event_id: "evt_synth_001",
+      approve_token_hash: "not-the-presented-token",
+      reject_token_hash: "also-not-the-presented-token",
+      status: "pending",
+      expires_at: pair.expires_at,
+      consumed_at: null,
+      decision: null,
+      created_at: new Date().toISOString(),
+    });
+
+    const response = await handleApproval(
+      new Request("https://example.invalid/approvals/token", { method: "POST" }),
+      env,
+      pair.approve_token,
+      store,
+    );
+    expect(response.status).toBe(401);
+    expect((await store.getApprovalRequest(pair.approval_id))?.status).toBe("pending");
+  });
+
+  it("keeps the original approval retryable when workflow delivery fails", async () => {
+    const store = new InMemoryWorkflowStore();
+    const sent: unknown[] = [];
+    let deliveries = 0;
+    const env = fakeEnv({
+      async create(options) {
+        return { id: options.id };
+      },
+      async get() {
+        return {
+          async sendEvent(event) {
+            deliveries += 1;
+            if (deliveries === 1) {
+              throw new Error("sendEvent failed");
+            }
+            sent.push(event);
+          },
+        };
+      },
+    });
+    const pair = await createApprovalTokenPair({
+      secret: TEST_APPROVAL_SECRET,
+      workflowId: "evt_synth_001",
+    });
+    await store.insertApprovalRequest({
+      approval_id: pair.approval_id,
+      workflow_id: "evt_synth_001",
+      event_id: "evt_synth_001",
+      approve_token_hash: await hashApprovalToken(pair.approve_token),
+      reject_token_hash: await hashApprovalToken(pair.reject_token),
+      status: "pending",
+      expires_at: pair.expires_at,
+      consumed_at: null,
+      decision: null,
+      created_at: new Date().toISOString(),
+    });
+
+    const first = await handleApproval(
+      new Request("https://example.invalid/approvals/token", { method: "POST" }),
+      env,
+      pair.approve_token,
+      store,
+    );
+    expect(first.status).toBe(503);
+    expect(await first.json()).toEqual({ error: "approval_delivery_failed" });
+    expect((await store.getApprovalRequest(pair.approval_id))?.status).toBe(
+      "dispatch_unknown",
+    );
+    expect(sent).toHaveLength(0);
+
+    const opposite = await handleApproval(
+      new Request("https://example.invalid/approvals/token", { method: "POST" }),
+      env,
+      pair.reject_token,
+      store,
+    );
+    expect(opposite.status).toBe(409);
+
+    const retry = await handleApproval(
+      new Request("https://example.invalid/approvals/token", { method: "POST" }),
+      env,
+      pair.approve_token,
+      store,
+    );
+    expect(retry.status).toBe(200);
+    expect(sent).toHaveLength(1);
+    expect((await store.getApprovalRequest(pair.approval_id))?.status).toBe("applied");
+
+    const replay = await handleApproval(
+      new Request("https://example.invalid/approvals/token", { method: "POST" }),
+      env,
+      pair.approve_token,
+      store,
+    );
+    expect(replay.status).toBe(409);
+    expect(sent).toHaveLength(1);
+  });
+
+  it("reconciles an accepted approval when the receipt already shows application", async () => {
+    const store = new InMemoryWorkflowStore();
+    const sent: unknown[] = [];
+    const env = fakeEnv({
+      async create(options) {
+        return { id: options.id };
+      },
+      async get() {
+        return {
+          async sendEvent(event) {
+            sent.push(event);
+          },
+        };
+      },
+    });
+    const pair = await createApprovalTokenPair({
+      secret: TEST_APPROVAL_SECRET,
+      workflowId: "evt_synth_001",
+    });
+    await store.insertApprovalRequest({
+      approval_id: pair.approval_id,
+      workflow_id: "evt_synth_001",
+      event_id: "evt_synth_001",
+      approve_token_hash: await hashApprovalToken(pair.approve_token),
+      reject_token_hash: await hashApprovalToken(pair.reject_token),
+      status: "dispatch_unknown",
+      expires_at: pair.expires_at,
+      consumed_at: new Date().toISOString(),
+      decision: "approved",
+      created_at: new Date().toISOString(),
+    });
+    await store.upsertReceipt({
+      receipt_id: "rcpt_evt_synth_001",
+      workflow_id: "evt_synth_001",
+      event_id: "evt_synth_001",
+      status: "COMPLETED",
+      formaloo_record_id: "row_1",
+      readback_verified: true,
+      ambiguous_hold_reason: null,
+      completed_at: new Date().toISOString(),
+      normalized_payload_json: null,
+      expected_fields_json: null,
+      created_at: new Date().toISOString(),
+    });
+
+    const response = await handleApproval(
+      new Request("https://example.invalid/approvals/token", { method: "POST" }),
+      env,
+      pair.approve_token,
+      store,
+    );
+    expect(response.status).toBe(200);
+    expect(sent).toHaveLength(0);
+    expect((await store.getApprovalRequest(pair.approval_id))?.status).toBe("applied");
   });
 
   it("reports non-secret health and schema status", async () => {

@@ -4,7 +4,10 @@ import {
   hashApprovalToken,
   verifyApprovalToken,
 } from "./core/approvals.js";
+import { approvalApplicationObserved } from "./core/approvalDelivery.js";
 import {
+  isWorkflowStartConfirmed,
+  processedEventToWorkflowParams,
   recordInboundEvent,
   type ApprovalEventPayload,
 } from "./core/intakeWorkflow.js";
@@ -150,28 +153,78 @@ export async function handleWebhook(
     return json({ error: "invalid_intake", reasons: validation.reasons }, 400);
   }
 
-  const dedupe = await recordInboundEvent(store, validation.event, rawBody);
-  if (dedupe === "duplicate") {
+  const recorded = await recordInboundEvent(store, validation.event, rawBody);
+  if (recorded.kind === "duplicate") {
     return emptyOk("duplicate-ignored");
   }
 
+  const started = await startIntakeWorkflow(env, store, {
+    workflowId: recorded.record.workflow_id,
+    dedupeKey: recorded.record.dedupe_key,
+    rawBody,
+    event: validation.event,
+  });
+  if (!started.ok) {
+    return json({ error: "workflow_create_failed" }, 500);
+  }
+  if (recorded.kind === "retry_start" && started.alreadyExisted) {
+    return emptyOk("accepted");
+  }
+  return emptyOk("accepted");
+}
+
+async function startIntakeWorkflow(
+  env: Env,
+  store: WorkflowStore,
+  input: {
+    workflowId: string;
+    dedupeKey: string;
+    rawBody: string;
+    event: IntakeWorkflowParams["event"];
+  },
+): Promise<{ ok: true; alreadyExisted: boolean } | { ok: false }> {
   try {
     await env.INTAKE_WORKFLOW.create({
-      id: validation.event.event_id,
+      id: input.workflowId,
       params: {
-        rawBody,
-        event: validation.event,
+        rawBody: input.rawBody,
+        event: input.event,
       },
     });
+    await store.updateProcessedEventStatus(input.dedupeKey, "started");
+    return { ok: true, alreadyExisted: false };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     if (/already exists|duplicate/i.test(message)) {
-      return emptyOk("duplicate-ignored");
+      await store.updateProcessedEventStatus(input.dedupeKey, "started");
+      return { ok: true, alreadyExisted: true };
     }
-    return json({ error: "workflow_create_failed" }, 500);
+    return { ok: false };
   }
+}
 
-  return emptyOk("accepted");
+export async function recoverPendingIntakeStarts(
+  env: Env,
+  store: WorkflowStore = createStore(env),
+): Promise<number> {
+  const pending = await store.listProcessedEventsByStatus("start_pending");
+  let recovered = 0;
+  for (const record of pending) {
+    if (isWorkflowStartConfirmed(record.status)) {
+      continue;
+    }
+    const params = processedEventToWorkflowParams(record);
+    const started = await startIntakeWorkflow(env, store, {
+      workflowId: record.workflow_id,
+      dedupeKey: record.dedupe_key,
+      rawBody: params.rawBody,
+      event: params.event,
+    });
+    if (started.ok) {
+      recovered += 1;
+    }
+  }
+  return recovered;
 }
 
 export async function handleApproval(
@@ -185,48 +238,113 @@ export async function handleApproval(
     return json({ error: "unauthorized", reason: verified.reason }, 401);
   }
 
-  const consumedAt = new Date().toISOString();
-  const consumed = await store.consumeApprovalRequest(
-    verified.payload.approval_id,
-    verified.payload.decision,
-    consumedAt,
-  );
-  if (consumed === "missing") {
-    return json({ error: "approval_not_found" }, 404);
-  }
-  if (consumed === "already_consumed") {
-    return json({ error: "approval_already_used" }, 409);
-  }
-  if (consumed === "expired") {
-    return json({ error: "approval_expired" }, 410);
-  }
-
-  const stored = await store.getApprovalRequest(verified.payload.approval_id);
-  if (!stored) {
-    return json({ error: "approval_not_found" }, 404);
-  }
+  const acceptedAt = new Date().toISOString();
   const tokenHash = await hashApprovalToken(token);
-  if (
-    tokenHash !== stored.approve_token_hash &&
-    tokenHash !== stored.reject_token_hash
-  ) {
-    return json({ error: "unauthorized", reason: "token_mismatch" }, 401);
+  const accepted = await store.acceptApprovalDecision({
+    approvalId: verified.payload.approval_id,
+    workflowId: verified.payload.workflow_id,
+    decision: verified.payload.decision,
+    tokenHash,
+    acceptedAt,
+  });
+  switch (accepted) {
+    case "missing":
+      return json({ error: "approval_not_found" }, 404);
+    case "already_applied":
+    case "decision_conflict":
+      return json({ error: "approval_already_used" }, 409);
+    case "expired":
+      return json({ error: "approval_expired" }, 410);
+    case "token_mismatch":
+    case "workflow_mismatch":
+      return json({ error: "unauthorized", reason: accepted }, 401);
+    case "accepted":
+    case "retry_delivery":
+      break;
+    default: {
+      const exhaustive: never = accepted;
+      return json({ error: "approval_state_invalid", reason: exhaustive }, 500);
+    }
   }
 
-  const instance = await env.INTAKE_WORKFLOW.get(verified.payload.workflow_id);
-  await instance.sendEvent({
-    type: APPROVAL_EVENT_TYPE,
-    payload: {
-      decision: verified.payload.decision,
-      approval_id: verified.payload.approval_id,
-    },
+  const delivered = await deliverAcceptedApproval(env, store, {
+    approvalId: verified.payload.approval_id,
+    workflowId: verified.payload.workflow_id,
+    decision: verified.payload.decision,
+    deliveredAt: acceptedAt,
   });
+  if (!delivered.ok) {
+    return json({ error: "approval_delivery_failed" }, 503);
+  }
 
   return json({
     ok: true,
     workflow_id: verified.payload.workflow_id,
     decision: verified.payload.decision,
   });
+}
+
+async function deliverAcceptedApproval(
+  env: Env,
+  store: WorkflowStore,
+  input: {
+    approvalId: string;
+    workflowId: string;
+    decision: "approved" | "rejected";
+    deliveredAt: string;
+  },
+): Promise<{ ok: true } | { ok: false }> {
+  const receipt = await store.getReceiptByWorkflowId(input.workflowId);
+  if (
+    approvalApplicationObserved({
+      decision: input.decision,
+      receiptStatus: receipt?.status ?? null,
+    })
+  ) {
+    await store.markApprovalApplied(input.approvalId, input.deliveredAt);
+    return { ok: true };
+  }
+
+  try {
+    const instance = await env.INTAKE_WORKFLOW.get(input.workflowId);
+    await instance.sendEvent({
+      type: APPROVAL_EVENT_TYPE,
+      payload: {
+        decision: input.decision,
+        approval_id: input.approvalId,
+      },
+    });
+  } catch {
+    await store.markApprovalDispatchUnknown(input.approvalId);
+    return { ok: false };
+  }
+
+  await store.markApprovalApplied(input.approvalId, input.deliveredAt);
+  return { ok: true };
+}
+
+export async function reconcileApprovalApplications(
+  store: WorkflowStore,
+  appliedAt = new Date().toISOString(),
+): Promise<number> {
+  const pending = await store.listApprovalsAwaitingDelivery();
+  let applied = 0;
+  for (const approval of pending) {
+    if (!approval.decision) {
+      continue;
+    }
+    const receipt = await store.getReceiptByWorkflowId(approval.workflow_id);
+    if (
+      approvalApplicationObserved({
+        decision: approval.decision,
+        receiptStatus: receipt?.status ?? null,
+      })
+    ) {
+      await store.markApprovalApplied(approval.approval_id, appliedAt);
+      applied += 1;
+    }
+  }
+  return applied;
 }
 
 export async function handleHealth(
@@ -246,6 +364,8 @@ export async function handleScheduled(
   store: WorkflowStore = createStore(env),
   formaloo: FormalooClient = createFormalooClient(env),
 ): Promise<void> {
+  await recoverPendingIntakeStarts(env, store);
+  await reconcileApprovalApplications(store);
   await reconcileD1AgainstFormaloo(
     { store, formaloo },
     env.FORMALOO_FORM_ID,

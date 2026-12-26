@@ -1,4 +1,5 @@
 import { hmacSha256Hex, timingSafeEqualHex } from "./crypto.js";
+import { isApprovalAwaitingDelivery } from "./approvalDelivery.js";
 import { verifyApprovalToken } from "./approvals.js";
 import type { WorkflowStore } from "./types.js";
 
@@ -83,7 +84,11 @@ export async function renderApprovalReview(input: {
   }
 
   const stored = await input.store.getApprovalRequest(verified.payload.approval_id);
-  if (!stored || stored.status !== "pending") {
+  const retrySameDecision =
+    stored !== null &&
+    isApprovalAwaitingDelivery(stored.status) &&
+    stored.decision === verified.payload.decision;
+  if (!stored || (stored.status !== "pending" && !retrySameDecision)) {
     return htmlResponse(
       `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/static/app.css"><title>Approval unavailable</title></head><body><main><h1>Approval unavailable</h1><p>This approval is missing or already used.</p></main></body></html>`,
       stored ? 409 : 404,
