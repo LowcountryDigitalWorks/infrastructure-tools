@@ -340,5 +340,65 @@ class TestPusherBehavior(unittest.TestCase):
             self.assertEqual(rc3, 2)
 
 
+    def test_symlink_and_size_caps_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            real_env = root / "real.env"
+            real_env.write_text(
+                "GROKBOT_WEBHOOK_URL=https://example.invalid/hook\n"
+                "GROKBOT_WEBHOOK_SECRET=secret\n",
+                encoding="utf-8",
+            )
+            env_link = root / "link.env"
+            env_link.symlink_to(real_env)
+            with self.assertRaises(gw.RelayError) as ctx:
+                gw.parse_env_file(env_link)
+            self.assertEqual(ctx.exception.code, "ENV_FILE_SYMLINK_REFUSED")
+
+            big_env = root / "big.env"
+            big_env.write_text("X=" + ("a" * (gw.MAX_ENV_FILE_BYTES + 1)), encoding="utf-8")
+            with self.assertRaises(gw.RelayError) as ctx_big:
+                gw.parse_env_file(big_env)
+            self.assertEqual(ctx_big.exception.code, "FILE_TOO_LARGE")
+
+            real_state = root / "real-state.json"
+            real_state.write_text('{"lastSeq": 1}', encoding="utf-8")
+            state_link = root / "link-state.json"
+            state_link.symlink_to(real_state)
+            with self.assertRaises(gw.RelayError) as ctx_state:
+                gw.CursorStateStore(state_link).read_last_seq()
+            self.assertEqual(ctx_state.exception.code, "STATE_FILE_SYMLINK_REFUSED")
+
+            real_payload = root / "payload.json"
+            real_payload.write_text(json.dumps(_sample_envelope(1)), encoding="utf-8")
+            payload_link = root / "link-payload.json"
+            payload_link.symlink_to(real_payload)
+            err_buf = io.StringIO()
+            with redirect_stdout(io.StringIO()):
+                import contextlib
+                with contextlib.redirect_stderr(err_buf):
+                    rc = gw.main(["--env-file", str(real_env), "--dry-run", "--payload-file", str(payload_link)])
+            self.assertEqual(rc, 2)
+            self.assertIn("PAYLOAD_FILE_SYMLINK_REFUSED", err_buf.getvalue())
+
+    def test_nonfinite_clock_rejected(self) -> None:
+        cfg = gw.GrokbotWebhookConfig(
+            url="https://example.invalid/hook",
+            auth_header_name="Authorization",
+            auth_header_value="Bearer synth",
+            enabled=True,
+            hmac_secret="hmac-synth",
+        )
+        for bad_clock in (lambda: float("nan"), lambda: float("inf"), lambda: True):
+            with self.subTest(bad_clock=bad_clock):
+                pusher = gw.GrokbotWebhookPusher(
+                    cfg,
+                    transport=lambda *_args: 200,
+                    clock=bad_clock,  # type: ignore[arg-type]
+                )
+                with self.assertRaises(gw.RelayError) as ctx:
+                    pusher.push_if_advanced(_sample_envelope(5))
+                self.assertEqual(ctx.exception.code, "INVALID_CLOCK")
+
 if __name__ == "__main__":
     unittest.main()

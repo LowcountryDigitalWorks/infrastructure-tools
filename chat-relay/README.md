@@ -1,4 +1,4 @@
-# LDW Chat Relay — standalone local transport proof
+# CrewSwitchboard (formerly LDW Relay) — standalone local transport proof (`chat-relay/`)
 
 Status: SOURCE-ONLY / SYNTHETIC PROOF. Not deployed, not connected to ChatGPT.
 

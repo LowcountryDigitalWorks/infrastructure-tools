@@ -485,6 +485,7 @@ class Stage3AdapterHarness:
             sort_keys=True,
             separators=(",", ":"),
             ensure_ascii=True,
+            allow_nan=False,
         )
         return hmac.new(
             self._mac_key, payload.encode("ascii"), hashlib.sha256

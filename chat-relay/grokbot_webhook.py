@@ -27,6 +27,7 @@ Implements the non-secret contract posted on `LowcountryDigitalWorks/infrastruct
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import hmac
 import ipaddress
@@ -34,6 +35,7 @@ import json
 import math
 import os
 import re
+import stat
 import sys
 import time
 import urllib.error
@@ -60,6 +62,9 @@ MAX_RETRIES_LIMIT = 5
 DEFAULT_BACKOFF_BASE_S = 0.5
 MAX_BACKOFF_S = 4.0
 MAX_RESPONSE_BYTES = 4096
+MAX_ENV_FILE_BYTES = 64 * 1024
+MAX_STATE_FILE_BYTES = 16 * 1024
+MAX_PAYLOAD_FILE_BYTES = 64 * 1024
 
 EVENT_MESSAGE = "relay.message"
 EVENT_CHANNEL_MESSAGE = "relay.channel_message"
@@ -123,13 +128,61 @@ def _parse_auth_header(raw_header: str) -> tuple[str, str]:
     return name, value
 
 
+def _read_regular_text_file(
+    path: str | Path,
+    *,
+    max_bytes: int,
+    not_found_code: str,
+    symlink_code: str = "SYMLINK_REFUSED",
+    invalid_code: str = "INVALID_FILE",
+) -> str:
+    """Read a regular UTF-8 file safely without following symlinks or TOCTOU races."""
+    file_path = Path(path)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(file_path, flags)
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            raise RelayError(404, not_found_code) from exc
+        if exc.errno == errno.ELOOP:
+            raise RelayError(400, symlink_code) from exc
+        raise RelayError(400, invalid_code) from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise RelayError(400, invalid_code)
+        if st.st_size > max_bytes:
+            raise RelayError(400, "FILE_TOO_LARGE")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, min(8192, max_bytes + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > max_bytes:
+                raise RelayError(400, "FILE_TOO_LARGE")
+        raw = b"".join(chunks)
+    finally:
+        os.close(fd)
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise RelayError(400, invalid_code) from exc
+
+
 def parse_env_file(path: str | Path) -> dict[str, str]:
     """Parse a simple ``KEY=VALUE`` dotenv file with zero external deps."""
-    env_path = Path(path)
-    if not env_path.is_file():
-        raise RelayError(404, "ENV_FILE_NOT_FOUND")
+    raw_text = _read_regular_text_file(
+        path,
+        max_bytes=MAX_ENV_FILE_BYTES,
+        not_found_code="ENV_FILE_NOT_FOUND",
+        symlink_code="ENV_FILE_SYMLINK_REFUSED",
+        invalid_code="INVALID_ENV_FILE",
+    )
     values: dict[str, str] = {}
-    for line in env_path.read_text(encoding="utf-8").splitlines():
+    for line in raw_text.splitlines():
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
             continue
@@ -460,11 +513,23 @@ class CursorStateStore:
         self.lock_path = self.path.with_suffix(self.path.suffix + ".lock")
 
     def read_last_seq(self) -> int:
-        if not self.path.exists():
-            return -1
         try:
-            raw = json.loads(self.path.read_text(encoding="utf-8"), parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
-        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            text = _read_regular_text_file(
+                self.path,
+                max_bytes=MAX_STATE_FILE_BYTES,
+                not_found_code="STATE_FILE_NOT_FOUND",
+                symlink_code="STATE_FILE_SYMLINK_REFUSED",
+                invalid_code="CORRUPT_CURSOR_STATE",
+            )
+        except RelayError as exc:
+            if exc.code == "STATE_FILE_NOT_FOUND":
+                return -1
+            if exc.code == "STATE_FILE_SYMLINK_REFUSED":
+                raise
+            raise RelayError(500, "CORRUPT_CURSOR_STATE") from exc
+        try:
+            raw = json.loads(text, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
+        except (ValueError, json.JSONDecodeError) as exc:
             raise RelayError(500, "CORRUPT_CURSOR_STATE") from exc
         if not isinstance(raw, dict):
             raise RelayError(500, "CORRUPT_CURSOR_STATE")
@@ -528,6 +593,12 @@ class GrokbotWebhookPusher:
         self._clock = time.time if clock is None else clock
         self._sleep = time.sleep if sleep_fn is None else sleep_fn
 
+    def _now_unix(self) -> float:
+        now = self._clock()
+        if isinstance(now, bool) or not isinstance(now, (int, float)) or not math.isfinite(now):
+            raise RelayError(500, "INVALID_CLOCK")
+        return float(now)
+
     def _build_headers(self, raw_body: bytes) -> dict[str, str]:
         headers = {
             "Content-Type": "application/json",
@@ -535,7 +606,7 @@ class GrokbotWebhookPusher:
             self.config.auth_header_name: self.config.auth_header_value,
         }
         if self.config.hmac_secret:
-            ts_int = int(self._clock())
+            ts_int = int(self._now_unix())
             headers[self.config.hmac_header_name] = compute_stripe_style_signature(
                 raw_body,
                 self.config.hmac_secret,
@@ -606,7 +677,7 @@ class GrokbotWebhookPusher:
                 last_status = status
                 if 200 <= status < 300:
                     if self.state_store is not None:
-                        pushed_at = datetime.fromtimestamp(self._clock(), tz=timezone.utc).strftime(
+                        pushed_at = datetime.fromtimestamp(self._now_unix(), tz=timezone.utc).strftime(
                             "%Y-%m-%dT%H:%M:%SZ"
                         )
                         self.state_store.write_last_seq(
@@ -692,7 +763,14 @@ def main(argv: list[str] | None = None) -> int:
 
         if not args.payload_file:
             raise RelayError(400, "MISSING_PAYLOAD_FILE")
-        envelope = json.loads(Path(args.payload_file).read_text(encoding="utf-8"), parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
+        payload_text = _read_regular_text_file(
+            args.payload_file,
+            max_bytes=MAX_PAYLOAD_FILE_BYTES,
+            not_found_code="PAYLOAD_FILE_NOT_FOUND",
+            symlink_code="PAYLOAD_FILE_SYMLINK_REFUSED",
+            invalid_code="INVALID_PAYLOAD_FILE",
+        )
+        envelope = json.loads(payload_text, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
         store = CursorStateStore(args.state_file) if args.state_file else None
         pusher = GrokbotWebhookPusher(config, state_store=store)
 
