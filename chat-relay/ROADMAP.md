@@ -24,6 +24,8 @@ Detailed release logs live in GitBook (`TJYWvAvxCyquoBTc5kVY`, synced via GM Dot
 | `#451` | Exact-match `rollout_verifier.py` + 31 unit tests (`571/571`) | `b8ebb89b` | `success` (5/5) |
 | `#452` | Closed both `#450` TR findings in `admission_authority.py` & `oauth_store.py` v2 | `3ec6e192` | `success` (5/5) |
 | `#454` | Wire `rollout_verifier.py` into `docs/plex-pc-rollout.md` + cross-module E2E suite (`test_crewstew_integration_e2e.py`) | `9516817d` | `success` (5/5, `582/582`) |
+| `#455` | Stdlib HTTP loopback `receiver_endpoint.py` adapter + `test_receiver_endpoint.py` + `ROADMAP.md` `#454` fix | `62e972f0` | `success` (5/5, `592/592`) |
+| *(this PR)* | Standalone zero-JS `control_panel_page.py` + `test_control_panel_page.py` wrapping `control_panel_ux.py` (allowlist-only redacted receiver/OAuth/recovery cards, 7 state pills, strict CSP, `>=44px` mobile; 1-line mount: `from control_panel_page import render_control_panel_section`) | *pending* | `unittest` OK |
 
 ## A. Production Cutover & Agent Relay Retirement Gate
 
