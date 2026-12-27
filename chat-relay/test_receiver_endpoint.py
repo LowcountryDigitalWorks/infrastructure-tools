@@ -13,7 +13,7 @@ import unittest
 from admission_authority import (
     ADMISSION_SCHEMA,
     AdmissionAuthority,
-    _derive_store_ledger_id,
+    _get_store_ledger_id,
 )
 from grokbot_webhook import (
     DEFAULT_HMAC_HEADER,
@@ -304,7 +304,7 @@ class ReceiverEndpointHTTPTests(unittest.TestCase):
             self.assertEqual(dispatched, ["ldw-relay-seq-42"])
 
             # Verify authority seam persisted CONSUMED bound to exact ledger_id & lineage_epoch.
-            expected_ledger = _derive_store_ledger_id(server.service.correlation_store)
+            expected_ledger = _get_store_ledger_id(server.service.correlation_store)
             adm_summary = server.service.admission_authority.summary()
             self.assertEqual(adm_summary["schema"], ADMISSION_SCHEMA)
             self.assertEqual(adm_summary["lineage_epoch"], "epoch-1")
@@ -315,9 +315,10 @@ class ReceiverEndpointHTTPTests(unittest.TestCase):
             dup_status, dup_payload, _ = _http_request(
                 h.host, h.port, "POST", "/webhook", body=body, headers=self._signed_headers(body)
             )
-            self.assertEqual(dup_status, 409)
+            self.assertEqual(dup_status, 200)
             self.assertEqual(dup_payload["status"], "DUPLICATE")
             self.assertEqual(dup_payload["code"], "DUPLICATE_EVENT")
+            self.assertTrue(dup_payload["idempotentReplay"])
             self.assertTrue(dup_payload["duplicate"])
             self.assertEqual(dup_payload["duplicateCount"], 1)
             self.assertEqual(dup_payload["stage"], STAGE_REPLY)
@@ -457,10 +458,10 @@ class ReceiverEndpointHTTPTests(unittest.TestCase):
                 body=body,
                 headers=self._signed_headers(body),
             )
-            self.assertEqual(st, 409)
+            self.assertEqual(st, 200)
             self.assertEqual(pl["status"], "DUPLICATE")
             self.assertEqual(pl["duplicateCount"], 1)
-            self.assertEqual(pl["stage"], STAGE_REPLY)
+            self.assertEqual(pl["stage"], "RECEIVED")
 
             st_status, s_payload, _ = _http_request(h2.host, h2.port, "GET", "/status")
             self.assertEqual(st_status, 200)
@@ -501,7 +502,7 @@ class ReceiverEndpointHTTPTests(unittest.TestCase):
         )
         st, pl = fail_service.handle_delivery(headers=self._signed_headers(body), raw_body=body)
         self.assertEqual(st, 200)
-        self.assertEqual(pl["stage"], STAGE_REPLY)
+        self.assertEqual(pl["stage"], "TERMINAL")
         self.assertEqual(pl["terminalStatus"], "FAILED")
 
 

@@ -212,7 +212,7 @@ class TestCrewStewIntegrationE2E(unittest.TestCase):
                 aa_path,
                 master_secret=MASTER_SECRET,
                 lineage_epoch="epoch-e2e-1",
-                ledger_id=aa._derive_store_ledger_id(corr),
+                ledger_id=aa._get_store_ledger_id(corr),
                 clock=clock,
             )
 
@@ -300,7 +300,7 @@ class TestCrewStewIntegrationE2E(unittest.TestCase):
                 aa_path,
                 master_secret=MASTER_SECRET,
                 lineage_epoch="epoch-e2e-2",
-                ledger_id=aa._derive_store_ledger_id(corr),
+                ledger_id=aa._get_store_ledger_id(corr),
                 clock=clock,
             )
             proof = auth.issue_admission(room_id="pilot-room", event_id="evt-crash-001")
@@ -323,7 +323,7 @@ class TestCrewStewIntegrationE2E(unittest.TestCase):
                 aa_path,
                 master_secret=MASTER_SECRET,
                 lineage_epoch="epoch-e2e-2",
-                ledger_id=aa._derive_store_ledger_id(corr),
+                ledger_id=aa._get_store_ledger_id(corr),
                 clock=clock,
             )
             rec = auth.admit_receipt(corr, room_id="pilot-room", event_id="evt-crash-001")
@@ -524,7 +524,7 @@ class TestCrewStewIntegrationE2E(unittest.TestCase):
                         "task_name": "LDW-CrewStew-Relay",
                         "task_path": "\\",
                         "principal": r"PLEX\ldw",
-                        "execute": "py.exe",
+                        "execute": r"C:\Python311\python.exe",
                         "arguments_argv": win_argv,
                         "working_directory": CHECKOUT_WIN,
                         "pinned_checkout": CHECKOUT_WIN,
@@ -543,7 +543,7 @@ class TestCrewStewIntegrationE2E(unittest.TestCase):
                         "Principal": {"UserId": r"PLEX\ldw"},
                         "Actions": [
                             {
-                                "Execute": "py.exe",
+                                "Execute": r"C:\Python311\python.exe",
                                 "Arguments": win_args_str,
                                 "WorkingDirectory": CHECKOUT_WIN,
                             }
@@ -583,7 +583,7 @@ class TestCrewStewIntegrationE2E(unittest.TestCase):
                         "Principal": {"UserId": r"PLEX\ldw"},
                         "Actions": [
                             {
-                                "Execute": "py.exe",
+                                "Execute": r"C:\Python311\python.exe",
                                 "Arguments": win_args_str,
                                 "WorkingDirectory": CHECKOUT_WIN,
                             }
@@ -626,7 +626,7 @@ class TestCrewStewIntegrationE2E(unittest.TestCase):
                         "Principal": {"UserId": r"PLEX\ldw"},
                         "Actions": [
                             {
-                                "Execute": "py.exe",
+                                "Execute": r"C:\Python311\python.exe",
                                 "Arguments": win_args_str,
                                 "WorkingDirectory": CHECKOUT_WIN,
                             }
