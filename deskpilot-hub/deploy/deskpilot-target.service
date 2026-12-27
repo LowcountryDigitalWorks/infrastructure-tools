@@ -1,0 +1,16 @@
+[Unit]
+Description=DeskPilot Linux Target Agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/ldw/deskpilot-hub
+ExecStart=%h/ldw/deskpilot-hub/.venv/bin/deskpilot-hub target-serve --host 127.0.0.1 --port 8741 --token-file %h/ldw/deskpilot-hub/target/token --sandbox-dir %h/ldw/deskpilot-hub/target/sandbox
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=default.target

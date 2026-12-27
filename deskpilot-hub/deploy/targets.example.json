@@ -1,0 +1,28 @@
+{
+  "targets": [
+    {
+      "name": "pc-office-2023",
+      "tailscale_host": "pc-office-2023",
+      "base_url": "http://pc-office-2023:8741",
+      "enabled": false,
+      "auth_token_env": "DESKPILOT_TARGET_PC_OFFICE_2023_TOKEN",
+      "capabilities": ["health", "typed_tools"]
+    },
+    {
+      "name": "plex-htpc",
+      "tailscale_host": "plex-htpc",
+      "base_url": "http://plex-htpc:8741",
+      "enabled": false,
+      "auth_token_env": "DESKPILOT_TARGET_PLEX_HTPC_TOKEN",
+      "capabilities": ["health", "typed_tools"]
+    },
+    {
+      "name": "ldw-beats-01",
+      "tailscale_host": "ldw-beats-01",
+      "base_url": "http://ldw-beats-01:8741",
+      "enabled": false,
+      "auth_token_env": "DESKPILOT_TARGET_LDW_BEATS_01_TOKEN",
+      "capabilities": ["health", "typed_tools"]
+    }
+  ]
+}
