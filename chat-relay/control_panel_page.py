@@ -229,22 +229,44 @@ def render_control_panel_section(
 
     oauth_rows: list[str] = []
     if isinstance(oauth, dict):
+        o_status = _safe_enum(oauth.get("status"), _ALLOWED_STATUS_VALUES)
+        if o_status is not None:
+            oauth_rows.append(_kv_row("Status", render_status_pill(o_status)))
+        o_ready = _safe_strict_bool(oauth.get("ready"))
+        if o_ready is not None:
+            oauth_rows.append(_kv_row("Ready", str(o_ready)))
         o_enabled = _safe_strict_bool(oauth.get("enabled"))
         if o_enabled is not None:
             oauth_rows.append(_kv_row("Enabled", str(o_enabled)))
+        o_mode = _safe_enum(oauth.get("mode"), _ALLOWED_MODES)
+        if o_mode is not None:
+            oauth_rows.append(_kv_row("Mode", html.escape(o_mode, quote=True)))
+        o_persisted = _safe_strict_bool(oauth.get("persisted"))
+        if o_persisted is not None:
+            oauth_rows.append(_kv_row("Persisted", str(o_persisted)))
         o_pkce = _safe_strict_bool(oauth.get("pkce_s256_required"))
+        if o_pkce is None and isinstance(oauth.get("pkceMethodRequired"), str):
+            o_pkce = oauth.get("pkceMethodRequired").strip() == "S256"
         if o_pkce is not None:
             oauth_rows.append(_kv_row("PKCE S256 required", str(o_pkce)))
         storage_mode = _safe_enum(oauth.get("storage_mode"), _ALLOWED_STORAGE_MODES)
         if storage_mode is not None:
             oauth_rows.append(_kv_row("Storage mode", html.escape(storage_mode, quote=True)))
-        for label, keys in (
-            ("Active clients", ("active_client_count", "activeClients")),
-            ("Active sessions", ("active_session_count", "activeSessions")),
-            ("Reuse alerts", ("refresh_reuse_alerts", "refreshReuseAlerts")),
-            ("Revoked", ("revoked_count", "revokedCount")),
+        o_index = oauth.get("indexStats") if isinstance(oauth.get("indexStats"), dict) else {}
+        o_counters = oauth.get("counters") if isinstance(oauth.get("counters"), dict) else {}
+        for label, primary, primary_keys, fallback, fallback_keys in (
+            ("Active clients", oauth, ("active_client_count", "activeClients"), o_index, ("registered_clients",)),
+            ("Active sessions", oauth, ("active_session_count", "activeSessions"), o_index, ("active_families",)),
+            ("Active codes", o_index, ("active_codes",), o_index, ()),
+            ("Tokens issued", o_counters, ("tokensIssuedTotal",), o_counters, ()),
+            ("Tokens rotated", o_counters, ("tokensRotatedTotal",), o_counters, ()),
+            ("Reuse alerts", oauth, ("refresh_reuse_alerts", "refreshReuseAlerts"), oauth, ()),
+            ("Revoked", oauth, ("revoked_count", "revokedCount"), o_counters, ("revocationsTotal",)),
+            ("Rejected", o_counters, ("rejectedTotal",), o_counters, ()),
         ):
-            val = _pick_nonneg_int(oauth, *keys)
+            val = _pick_nonneg_int(primary, *primary_keys)
+            if val is None and fallback_keys:
+                val = _pick_nonneg_int(fallback, *fallback_keys)
             if val is not None:
                 oauth_rows.append(_kv_row(label, str(val)))
     oauth_html = (
