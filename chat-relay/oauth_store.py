@@ -1112,7 +1112,14 @@ class DurableOAuthStore:
         client_id: str,
         token_type_hint: str | None = None,
     ) -> bool:
-        """RFC 7009 client-bound token revocation inside one durable transaction.
+        """RFC 7009 token-possession revocation inside one durable transaction.
+
+        Security seam note: this method implements a **public-client
+        token-possession seam** — it compares the caller-supplied ``client_id``
+        label against the stored ``family.client_id`` via constant-time
+        comparison, and does NOT authenticate confidential clients or confer
+        operator authority. Use ``revoke_family()`` for operator-authenticated
+        revocation.
 
         Returns False for unknown or already-revoked tokens (200 no-op).
         Raises OAuthError("invalid_client", ...) when the token belongs to a different client.

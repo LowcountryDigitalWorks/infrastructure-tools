@@ -152,9 +152,12 @@ def _read_regular_private_bytes(path: Path) -> bytes:
 
 
 def _get_store_ledger_id(store: ReceiverCorrelationStore) -> str:
-    """Return the explicit persisted cryptographic/random ledger identity."""
+    """Verify persisted store integrity and return its cryptographic ledger ID."""
     if store.path is None:
         raise RelayError(409, "ADMISSION_LEDGER_UNPERSISTED")
+    verify = getattr(store, "verify_integrity", None)
+    if callable(verify) and (getattr(store, "_ledger_id_loaded", False) or store.path.exists()):
+        verify()
     ledger_id = getattr(store, "ledger_id", None)
     if not _is_sha256_hex(ledger_id):
         raise RelayError(409, "ADMISSION_LEDGER_UNBOUND")

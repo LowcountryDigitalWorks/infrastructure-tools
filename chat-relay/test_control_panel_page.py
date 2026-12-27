@@ -161,7 +161,7 @@ class TestControlPanelPage(unittest.TestCase):
         )
         self.assertEqual(page.count(">UNKNOWN</span>"), 2)
         self.assertIn("Registered clients", page)
-        self.assertIn("Live sessions", page)
+        self.assertNotIn("Live sessions", page)
         self.assertIn("Retained unrevoked families", page)
         self.assertIn("UNKNOWN (contradiction)", page)
         self.assertNotIn(">Ready</span><span class='crewstew-v'>True", page)
@@ -190,6 +190,42 @@ class TestTR460FreshnessFraming(unittest.TestCase):
             receiver={"status": "OK", "ready": True, "enabled": True, "persisted": True, "lastAcceptedAt": 1000.0},
         )
         self.assertIn("age unknown", unknown)
+
+        future = cpp.render_control_panel_section(
+            receiver={"status": "OK", "ready": True, "enabled": True, "persisted": True, "lastAcceptedAt": 2000.0},
+            observed_at=1000.0,
+            stale_after_s=3600.0,
+        )
+        self.assertIn("future timestamp", future)
+        self.assertIn("clock skew +1000s", future)
+        self.assertNotIn("fresh", future)
+
+    def test_lineage_bound_and_degraded_contradictions_and_snapshot_age(self) -> None:
+        unbound = cpp.render_control_panel_section(
+            receiver={"status": "OK", "ready": True, "enabled": True, "persisted": True, "lineageBound": False},
+        )
+        self.assertIn("UNKNOWN (contradiction)", unbound)
+
+        degraded_ready = cpp.render_control_panel_section(
+            receiver={"status": "DEGRADED", "ready": True, "enabled": True, "persisted": True},
+        )
+        self.assertIn("UNKNOWN (contradiction)", degraded_ready)
+
+        snap = cpp.render_control_panel_section(
+            receiver={
+                "status": "OK",
+                "ready": True,
+                "enabled": True,
+                "persisted": True,
+                "observedAt": 1000.0,
+                "lastAcceptedAt": 995.0,
+            },
+            observed_at=5000.0,
+            stale_after_s=3600.0,
+        )
+        self.assertIn("Snapshot age", snap)
+        self.assertIn("stale, 4000s ago", snap)
+        self.assertIn("Last accepted", snap)
 
 
 if __name__ == "__main__":

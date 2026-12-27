@@ -22,6 +22,7 @@ Security & accessibility invariants:
 from __future__ import annotations
 
 import html
+import math
 from typing import Any
 
 from control_panel_ux import (
@@ -169,13 +170,17 @@ def _format_freshness_label(
     observed_at: float | None = None,
     stale_after_s: float = 3600.0,
 ) -> str:
+    if not math.isfinite(last_accepted_at) or last_accepted_at < 0:
+        return "UNKNOWN (invalid timestamp)"
     ts_str = f"{last_accepted_at:.0f}"
-    if observed_at is None:
+    if observed_at is None or not math.isfinite(observed_at):
         return f"{ts_str} (age unknown)"
-    age_s = max(0.0, observed_at - last_accepted_at)
-    if age_s <= stale_after_s:
-        return f"{ts_str} (fresh, {int(age_s)}s ago)"
-    return f"{ts_str} (stale, {int(age_s)}s ago)"
+    delta_s = observed_at - last_accepted_at
+    if delta_s < 0:
+        return f"{ts_str} (future timestamp, clock skew +{int(-delta_s)}s)"
+    if delta_s <= stale_after_s:
+        return f"{ts_str} (fresh, {int(delta_s)}s ago)"
+    return f"{ts_str} (stale, {int(delta_s)}s ago)"
 
 
 def render_control_panel_section(
@@ -194,7 +199,13 @@ def render_control_panel_section(
         ready_val = _safe_strict_bool(receiver.get("ready"))
         enabled_val = _safe_strict_bool(receiver.get("enabled"))
         persisted_val = _safe_strict_bool(receiver.get("persisted"))
-        contradiction = ready_val is True and (enabled_val is False or persisted_val is False)
+        lineage_bound_val = _safe_strict_bool(receiver.get("lineageBound"))
+        contradiction = ready_val is True and (
+            enabled_val is False
+            or persisted_val is False
+            or lineage_bound_val is False
+            or status_val == "DEGRADED"
+        )
         if status_val is not None and not contradiction:
             recv_rows.append(_kv_row("Status", render_status_pill(status_val)))
         else:
@@ -242,11 +253,24 @@ def render_control_panel_section(
         last_stage = _safe_enum(receiver.get("last_stage"), _ALLOWED_STAGES)
         if last_stage is not None:
             recv_rows.append(_kv_row("Last stage", render_status_pill(last_stage)))
+        snap_observed_raw = receiver.get("observedAt")
+        snap_observed = (
+            float(snap_observed_raw)
+            if isinstance(snap_observed_raw, (int, float))
+            and not isinstance(snap_observed_raw, bool)
+            and math.isfinite(float(snap_observed_raw))
+            else None
+        )
+        obs = observed_at if observed_at is not None else snap_observed
+        if snap_observed is not None and observed_at is not None and math.isfinite(observed_at):
+            snap_label = _format_freshness_label(
+                snap_observed,
+                observed_at=observed_at,
+                stale_after_s=stale_after_s,
+            )
+            recv_rows.append(_kv_row("Snapshot age", html.escape(snap_label, quote=True)))
         last_accepted_at = receiver.get("lastAcceptedAt")
         if isinstance(last_accepted_at, (int, float)) and not isinstance(last_accepted_at, bool):
-            obs = observed_at
-            if obs is None and isinstance(receiver.get("observedAt"), (int, float)) and not isinstance(receiver.get("observedAt"), bool):
-                obs = float(receiver["observedAt"])
             fresh_label = _format_freshness_label(
                 float(last_accepted_at),
                 observed_at=obs,
@@ -265,7 +289,13 @@ def render_control_panel_section(
         o_ready = _safe_strict_bool(oauth.get("ready"))
         o_enabled = _safe_strict_bool(oauth.get("enabled"))
         o_persisted = _safe_strict_bool(oauth.get("persisted"))
-        o_contradiction = o_ready is True and (o_enabled is False or o_persisted is False)
+        o_lineage_bound = _safe_strict_bool(oauth.get("lineageBound"))
+        o_contradiction = o_ready is True and (
+            o_enabled is False
+            or o_persisted is False
+            or o_lineage_bound is False
+            or o_status == "DEGRADED"
+        )
         if o_status is not None and not o_contradiction:
             oauth_rows.append(_kv_row("Status", render_status_pill(o_status)))
         elif o_contradiction:
@@ -293,7 +323,7 @@ def render_control_panel_section(
         o_counters = oauth.get("counters") if isinstance(oauth.get("counters"), dict) else {}
         for label, primary, primary_keys, fallback, fallback_keys in (
             ("Registered clients", oauth, ("active_client_count", "activeClients"), o_index, ("registered_clients",)),
-            ("Live sessions", oauth, ("active_session_count", "activeSessions"), o_index, ("live_sessions", "unrevoked_families")),
+            ("Live sessions", oauth, ("active_session_count", "activeSessions"), o_index, ("live_sessions",)),
             ("Retained unrevoked families", o_index, ("retained_unrevoked_families",), o_index, ()),
             ("Revoked families", o_index, ("revoked_families",), o_index, ()),
             ("Retained families", o_index, ("total_families", "active_families"), o_index, ()),

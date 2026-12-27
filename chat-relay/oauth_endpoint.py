@@ -464,6 +464,12 @@ class OAuthEndpointService:
     ) -> tuple[int, dict[str, Any]]:
         """Handle public RFC 7009 ``POST /oauth/revoke`` (token revocation only).
 
+        Security seam note: this endpoint is a **public-client token-possession
+        seam**, NOT authenticated confidential-client or operator authority.
+        It trusts the form-supplied ``client_id`` label solely to check binding
+        against the presented token's digest lookup; callers must hold the raw
+        token to revoke it.
+
         Family-ID revocation is separated from the public token-revocation
         endpoint and requires authenticated operator authority via
         ``DurableOAuthStore.revoke_family()``. Validly scoped requests return

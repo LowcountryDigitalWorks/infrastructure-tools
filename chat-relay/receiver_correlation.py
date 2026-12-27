@@ -101,6 +101,7 @@ RECOVERY_PRE_DISPATCH_ROLLBACK = "PRE_DISPATCH_ROLLBACK"
 RECOVERY_POST_DISPATCH_PENDING = "POST_DISPATCH_PENDING"
 RECOVERY_POST_DISPATCH_IN_FLIGHT = "POST_DISPATCH_IN_FLIGHT"
 RECOVERY_POST_DISPATCH_TERMINAL = "POST_DISPATCH_TERMINAL"
+RECOVERY_POST_DISPATCH_UNCERTAIN = "POST_DISPATCH_UNCERTAIN"
 RECOVERY_TOMBSTONED_HOLD = "TOMBSTONED_HOLD"
 RECOVERY_HORIZON_EXPIRED_HOLD = "HORIZON_EXPIRED_HOLD"
 RECOVERY_HISTORY_EXHAUSTED_HOLD = "HISTORY_EXHAUSTED_HOLD"
@@ -297,7 +298,7 @@ class ReceiverCorrelationStore:
                     raise RelayError(403, "SYMLINK_REFUSED")
                 if not self._path.exists():
                     raise RelayError(503, "CORRELATION_STORE_MISSING")
-                self._load_unlocked(now=self._now())
+                self._load_unlocked(now=0.0, prune=False)
                 return self._ledger_id
 
     def _lock_context(self):
@@ -413,6 +414,8 @@ class ReceiverCorrelationStore:
             raise RelayError(400, "CORRELATION_TERMINAL_STATUS_REQUIRED")
         if STAGE_ORDER[stage] < STAGE_ORDER[STAGE_TERMINAL] and terminal_status is not None:
             raise RelayError(400, "CORRELATION_TERMINAL_STATUS_UNEXPECTED")
+        if stage == STAGE_REPLY and terminal_status == "UNCERTAIN":
+            raise RelayError(400, "CORRELATION_UNCERTAIN_REPLY_REFUSED")
         stage_times = rec.get("stage_times")
         if not isinstance(stage_times, dict):
             raise RelayError(400, "CORRELATION_STAGE_TIMES_INVALID")
@@ -441,7 +444,13 @@ class ReceiverCorrelationStore:
         if updated_at < validated_times[stage]:
             raise RelayError(400, "CORRELATION_UPDATED_AT_REGRESSION")
 
-        return {
+        reconciled_at_raw = rec.get("reconciled_at")
+        reconciled_by_raw = rec.get("reconciled_by")
+        has_rec_at = reconciled_at_raw is not None
+        has_rec_by = reconciled_by_raw is not None
+        if has_rec_at != has_rec_by:
+            raise RelayError(400, "CORRELATION_RECONCILIATION_INVALID")
+        out: dict[str, Any] = {
             "stage": stage,
             "duplicate_count": dup_count,
             "created_at": created_at,
@@ -449,6 +458,17 @@ class ReceiverCorrelationStore:
             "terminal_status": terminal_status,
             "stage_times": validated_times,
         }
+        if has_rec_at and has_rec_by:
+            reconciled_at = _validate_finite_timestamp(reconciled_at_raw, "CORRELATION_RECONCILIATION_INVALID")
+            if stage not in (STAGE_TERMINAL, STAGE_REPLY) or reconciled_at < validated_times[STAGE_TERMINAL]:
+                raise RelayError(400, "CORRELATION_RECONCILIATION_INVALID")
+            if type(reconciled_by_raw) is not str or not reconciled_by_raw.strip() or len(reconciled_by_raw) > 128:
+                raise RelayError(400, "CORRELATION_RECONCILIATION_INVALID")
+            if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in reconciled_by_raw):
+                raise RelayError(400, "CORRELATION_RECONCILIATION_INVALID")
+            out["reconciled_at"] = reconciled_at
+            out["reconciled_by"] = reconciled_by_raw.strip()
+        return out
 
     def _validate_tombstone(self, digest: str, tomb: Any) -> dict[str, Any]:
         if not _is_sha256_hex(digest):
@@ -491,6 +511,7 @@ class ReceiverCorrelationStore:
         self,
         *,
         now: float,
+        prune: bool = True,
     ) -> tuple[
         dict[str, dict[str, Any]],
         dict[str, dict[str, Any]],
@@ -503,6 +524,8 @@ class ReceiverCorrelationStore:
         if self._path.is_symlink():
             raise RelayError(403, "SYMLINK_REFUSED")
         if not self._path.exists():
+            if self._ledger_id_loaded:
+                raise RelayError(503, "CORRELATION_STORE_MISSING")
             return {}, {}, None, 0, 0, 0
         raw = _read_regular_private_bytes(self._path)
         try:
@@ -562,6 +585,17 @@ class ReceiverCorrelationStore:
                 raise RelayError(409, "CORRELATION_LEDGER_MISMATCH")
             self._ledger_id = disk_ledger_id
             self._ledger_id_loaded = True
+        elif self._ledger_id_loaded:
+            raise RelayError(409, "CORRELATION_LEDGER_MISMATCH")
+        if not prune:
+            return (
+                parsed_records,
+                parsed_tombstones,
+                pruned_through,
+                pruned_count,
+                pruned_dups,
+                pruned_unknown,
+            )
         return self._prune_unlocked(
             parsed_records,
             parsed_tombstones,
@@ -786,6 +820,8 @@ class ReceiverCorrelationStore:
                 raise RelayError(409, "CORRELATION_STAGE_REGRESSION_REFUSED")
             if new_order != cur_order + 1:
                 raise RelayError(409, "CORRELATION_STAGE_SKIP_REFUSED")
+            if prior_stage == STAGE_TERMINAL and stage == STAGE_REPLY and rec["terminal_status"] == "UNCERTAIN":
+                raise RelayError(409, "CORRELATION_UNCERTAIN_REQUIRES_RECONCILIATION")
             prior_ts = rec["stage_times"][prior_stage]
             if now < prior_ts:
                 raise RelayError(409, "CORRELATION_STAGE_TIMESTAMP_REGRESSION")
@@ -794,6 +830,51 @@ class ReceiverCorrelationStore:
             rec["updated_at"] = max(rec["updated_at"], now)
             if stage == STAGE_TERMINAL:
                 rec["terminal_status"] = terminal_status
+            return self._receipt(digest, rec, duplicate=False)
+
+        return self._mutate(_op)
+
+    def reconcile_uncertain(
+        self,
+        event_id: str,
+        *,
+        resolved_status: str,
+        authority_id: str,
+    ) -> CorrelationReceipt:
+        """Reconcile a durable ``UNCERTAIN`` terminal record monotonically.
+
+        Requires explicit authenticated operator/authority provenance
+        (``authority_id``) and only resolves to ``COMPLETED``, ``FAILED``, or
+        ``ABORTED``. Never blind-retries dispatch or fabricates ``STAGE_REPLY``.
+        """
+        if resolved_status not in ("COMPLETED", "FAILED", "ABORTED"):
+            raise RelayError(400, "CORRELATION_RECONCILIATION_STATUS_INVALID")
+        if type(authority_id) is not str or not authority_id.strip() or len(authority_id) > 128:
+            raise RelayError(400, "CORRELATION_RECONCILIATION_AUTHORITY_INVALID")
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in authority_id):
+            raise RelayError(400, "CORRELATION_RECONCILIATION_AUTHORITY_INVALID")
+        clean_authority = authority_id.strip()
+        digest = hash_event_id(event_id)
+
+        def _op(
+            records: dict[str, dict[str, Any]],
+            tombstones: dict[str, dict[str, Any]],
+            now: float,
+            _pruned_through: float | None,
+        ) -> CorrelationReceipt:
+            self._check_tombstone_replay(tombstones, digest, now)
+            rec = records.get(digest)
+            if rec is None:
+                raise RelayError(404, "CORRELATION_EVENT_NOT_FOUND")
+            if rec["stage"] != STAGE_TERMINAL or rec["terminal_status"] != "UNCERTAIN":
+                raise RelayError(409, "CORRELATION_NOT_UNCERTAIN")
+            prior_ts = rec["stage_times"][STAGE_TERMINAL]
+            if now < prior_ts:
+                raise RelayError(409, "CORRELATION_STAGE_TIMESTAMP_REGRESSION")
+            rec["terminal_status"] = resolved_status
+            rec["reconciled_at"] = now
+            rec["reconciled_by"] = clean_authority
+            rec["updated_at"] = max(rec["updated_at"], now)
             return self._receipt(digest, rec, duplicate=False)
 
         return self._mutate(_op)
@@ -912,13 +993,17 @@ class ReceiverCorrelationStore:
                 "duplicate_count": 0,
             }
         order = STAGE_ORDER[rec["stage"]]
-        if order >= STAGE_ORDER[STAGE_TERMINAL]:
+        requires_reconciliation = False
+        if order == STAGE_ORDER[STAGE_TERMINAL] and rec["terminal_status"] == "UNCERTAIN":
+            classification = RECOVERY_POST_DISPATCH_UNCERTAIN
+            requires_reconciliation = True
+        elif order >= STAGE_ORDER[STAGE_TERMINAL]:
             classification = RECOVERY_POST_DISPATCH_TERMINAL
         elif order == STAGE_ORDER[STAGE_START]:
             classification = RECOVERY_POST_DISPATCH_IN_FLIGHT
         else:
             classification = RECOVERY_POST_DISPATCH_PENDING
-        return {
+        out = {
             "classification": classification,
             "safe_to_rollback": False,
             "safe_to_blind_retry": False,
@@ -926,6 +1011,9 @@ class ReceiverCorrelationStore:
             "terminal_status": rec["terminal_status"],
             "duplicate_count": rec["duplicate_count"],
         }
+        if requires_reconciliation:
+            out["requires_reconciliation"] = True
+        return out
 
     def summary(self) -> dict[str, Any]:
         """Return redacted aggregate metrics (no digests or raw event IDs)."""
