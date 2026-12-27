@@ -26,7 +26,9 @@ Detailed release logs live in GitBook (`TJYWvAvxCyquoBTc5kVY`, synced via GM Dot
 | `#454` | Wire `rollout_verifier.py` into `docs/plex-pc-rollout.md` + cross-module E2E suite (`test_crewstew_integration_e2e.py`) | `9516817d` | `success` (5/5, `582/582`) |
 | `#455` | Stdlib HTTP loopback `receiver_endpoint.py` adapter + `test_receiver_endpoint.py` + `ROADMAP.md` `#454` fix | `62e972f0` | `success` (5/5, `592/592`) |
 | `#456` | Standalone zero-JS `control_panel_page.py` + `test_control_panel_page.py` (redacted receiver/OAuth/recovery cards, strict CSP, `>=44px` mobile) | `b787f38a` | `success` (5/5, `596/596`) |
-| *(this PR)* | Disabled/loopback-only stdlib HTTP OAuth 2.1/PKCE adapter (`oauth_endpoint.py` + `test_oauth_endpoint.py`) wrapping `oauth_store.py` v2 | *pending* | `unittest` OK |
+| `#457` | Disabled/loopback-only stdlib HTTP OAuth 2.1/PKCE adapter (`oauth_endpoint.py` + `test_oauth_endpoint.py`) wrapping `oauth_store.py` v2 | `0ab32833` | `success` (5/5, `604/604`) |
+| `#458` | Consolidated TR remediation closing findings from `#451`/`#452`/`#454`/`#455`/`#456` | `f8701783` | `success` (5/5, `602/602`) |
+| *(this PR)* | Full-stack localhost HTTP E2E suite (`test_crewstew_http_e2e.py`) + `control_panel_page.py` live `/oauth/status` schema alignment | *pending* | `unittest` OK |
 
 ## A. Production Cutover & Agent Relay Retirement Gate
 
