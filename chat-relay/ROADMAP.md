@@ -19,7 +19,11 @@ Detailed release logs live in GitBook (`TJYWvAvxCyquoBTc5kVY`, synced via GM Dot
 | `#439` | Strict JSON tail (`stage2/3/5`), `grokbot_webhook.py` no-follow/size/clock hardening | `d5e1eebb` | `success` (5/5) |
 | `#440` | CrewStew doc rename alignment, CF Signal `GET /signal/<room_id>` contract (`User-Agent` guard, `poll_room_once()`) | `8ef0276f` | `success` (5/5) |
 | `#441` | TR HOLD (`8085246976`) fixes: monotonic `(seq, etag)` checkpoint, `_NoRedirectHandler`, synthetic wake correlation e2e test | `73bb192d` | `success` (5/5, `501/501`) |
-| Next | `BO#470#8087238506` gap closure: durable `receiver_correlation.py` (`ACK`/`START`/`TERMINAL`/`REPLY` + `duplicate_count`), rollback vs. post-dispatch recovery e2e tests, OAuth 2.1/PKCE design contract, Roadmap v6 | current PR | pending CI |
+| `#442`–`#449` | Durable `receiver_correlation.py`, OAuth 2.1/PKCE (`oauth_pkce.py`), family purge & rollback hardening | through `19f06857` | `success` (5/5) |
+| `#450` | Durable atomic `oauth_store.py` & HMAC `admission_authority.py` seam (`540/540`) | `0adfb21a` | `success` (5/5) |
+| `#451` | Exact-match `rollout_verifier.py` + 31 unit tests (`571/571`) | `b8ebb89b` | `success` (5/5) |
+| `#452` | Closed both `#450` TR findings in `admission_authority.py` & `oauth_store.py` v2 | `3ec6e192` | `success` (5/5) |
+| `#453` | Wire `rollout_verifier.py` into `docs/plex-pc-rollout.md` + cross-module E2E suite (`test_crewstew_integration_e2e.py`) | current PR | pending CI |
 
 ## A. Production Cutover & Agent Relay Retirement Gate
 
