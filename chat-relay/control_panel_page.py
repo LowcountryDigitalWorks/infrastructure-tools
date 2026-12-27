@@ -51,6 +51,35 @@ RECOVERY_STATES: tuple[str, ...] = (
     "HISTORY_EXHAUSTED_HOLD",
 )
 
+_ALLOWED_STATUS_VALUES = frozenset({"OK", "DEGRADED", "UNKNOWN", "READY_READ_ONLY"})
+_ALLOWED_MODES = frozenset({"loopback_only", "poll_only", "disabled"})
+_ALLOWED_READINESS_MODES = frozenset({"executable", "receipt_only"})
+_ALLOWED_WAKE_AUTHORITIES = frozenset({"NONE", "MANUAL", "WEBHOOK"})
+_ALLOWED_STORAGE_MODES = frozenset({"hash_only", "sqlite_durable", "json_atomic", "memory_only"})
+_ALLOWED_STAGES = frozenset({"RECEIVED", "ACK", "START", "TERMINAL", "REPLY"})
+
+
+def control_panel_headers() -> dict[str, str]:
+    """Return strict HTTP response headers for any authenticated route mount."""
+    return {
+        "Content-Type": "text/html; charset=utf-8",
+        "Content-Security-Policy": CONTROL_PANEL_CSP,
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+    }
+
+
+def _safe_strict_bool(raw: Any) -> bool | None:
+    return raw if type(raw) is bool else None
+
+
+def _safe_enum(raw: Any, allowed: frozenset[str]) -> str | None:
+    if isinstance(raw, str):
+        val = raw.strip()
+        if val in allowed:
+            return val
+    return None
+
 CONTROL_PANEL_PAGE_CSS = (
     ":root{color-scheme:light dark;--bg:#fafafa;--card:#ffffff;--fg:#09090b;--muted:#52525b;"
     "--line:#e4e4e7;--row-hover:#f4f4f5;--badge:#f4f4f5;--accent:#eef2ff;--accent-fg:#3730a3;"
@@ -144,45 +173,71 @@ def render_control_panel_section(
     """Render redacted CrewStew receiver/OAuth/recovery HTML section (zero JS)."""
     recv_rows: list[str] = []
     if isinstance(receiver, dict):
-        if "ok" in receiver:
-            recv_rows.append(
-                _kv_row("Status", render_status_pill("OK" if bool(receiver.get("ok")) else "DEGRADED"))
-            )
-        for label, key in (("Mode", "mode"), ("wake_authority", "wake_authority")):
-            raw_val = receiver.get(key)
-            if isinstance(raw_val, str) and raw_val.strip():
-                recv_rows.append(_kv_row(label, html.escape(raw_val.strip(), quote=True)))
-        for label, keys in (
-            ("Accepted", ("accepted_count", "acceptedTotal")),
-            ("Duplicates", ("duplicate_count", "duplicatesTotal")),
-            ("Rejected", ("rejected_count", "rejectedTotal")),
-            ("Pending", ("pending_count", "pendingCount")),
-            ("In flight", ("in_flight_count", "inFlightCount")),
-            ("Tombstoned", ("tombstoned_count", "tombstoneCount", "tombstone_count")),
+        status_val = _safe_enum(receiver.get("status"), _ALLOWED_STATUS_VALUES)
+        if status_val is not None:
+            recv_rows.append(_kv_row("Status", render_status_pill(status_val)))
+        else:
+            recv_rows.append(_kv_row("Status", render_status_pill("UNKNOWN")))
+        ready_val = _safe_strict_bool(receiver.get("ready"))
+        if ready_val is not None:
+            recv_rows.append(_kv_row("Ready", str(ready_val)))
+        enabled_val = _safe_strict_bool(receiver.get("enabled"))
+        if enabled_val is not None:
+            recv_rows.append(_kv_row("Enabled", str(enabled_val)))
+        readiness_mode = _safe_enum(receiver.get("readinessMode"), _ALLOWED_READINESS_MODES)
+        if readiness_mode is not None:
+            recv_rows.append(_kv_row("Readiness mode", html.escape(readiness_mode, quote=True)))
+        mode_val = _safe_enum(receiver.get("mode"), _ALLOWED_MODES)
+        if mode_val is not None:
+            recv_rows.append(_kv_row("Mode", html.escape(mode_val, quote=True)))
+        wake_val = _safe_enum(receiver.get("wake_authority"), _ALLOWED_WAKE_AUTHORITIES)
+        if wake_val is not None:
+            recv_rows.append(_kv_row("wake_authority", html.escape(wake_val, quote=True)))
+
+        # Read actual nested /status dicts emitted by receiver_endpoint.py
+        counters = receiver.get("counters") if isinstance(receiver.get("counters"), dict) else {}
+        correlation = receiver.get("correlation") if isinstance(receiver.get("correlation"), dict) else {}
+        admission = receiver.get("admission") if isinstance(receiver.get("admission"), dict) else {}
+
+        for label, source, keys in (
+            ("Accepted", counters, ("acceptedTotal", "accepted_count")),
+            ("Duplicates", counters, ("duplicatesTotal", "duplicate_count")),
+            ("Rejected", counters, ("rejectedTotal", "rejected_count")),
+            ("Errors", counters, ("errorsTotal", "errors_count")),
+            ("Correlated", correlation, ("recordCount", "record_count")),
+            ("Tombstoned", correlation, ("tombstoneCount", "tombstone_count", "tombstoned_count")),
+            ("Total duplicates", correlation, ("totalDuplicates", "total_duplicates")),
+            ("Admissions", admission, ("recordCount", "record_count")),
+            ("Prepared", admission, ("preparedCount", "prepared_count")),
+            ("Consumed", admission, ("consumedCount", "consumed_count")),
         ):
-            val = _pick_nonneg_int(receiver, *keys)
+            val = _pick_nonneg_int(source, *keys)
             if val is not None:
                 recv_rows.append(_kv_row(label, str(val)))
-        if "history_exhausted" in receiver:
-            recv_rows.append(_kv_row("History exhausted", str(bool(receiver.get("history_exhausted")))))
-        last_stage = receiver.get("last_stage")
-        if isinstance(last_stage, str) and last_stage.strip():
-            recv_rows.append(_kv_row("Last stage", render_status_pill(last_stage.strip())))
+
+        history_exhausted = _safe_strict_bool(receiver.get("history_exhausted"))
+        if history_exhausted is not None:
+            recv_rows.append(_kv_row("History exhausted", str(history_exhausted)))
+        last_stage = _safe_enum(receiver.get("last_stage"), _ALLOWED_STAGES)
+        if last_stage is not None:
+            recv_rows.append(_kv_row("Last stage", render_status_pill(last_stage)))
     recv_html = (
         "".join(recv_rows)
         if recv_rows
-        else "<p class='muted'>Not reported (read-only snapshot).</p>"
+        else "<p class='muted'>UNKNOWN (no receiver snapshot reported).</p>"
     )
 
     oauth_rows: list[str] = []
     if isinstance(oauth, dict):
-        if "enabled" in oauth:
-            oauth_rows.append(_kv_row("Enabled", str(bool(oauth.get("enabled")))))
-        if "pkce_s256_required" in oauth:
-            oauth_rows.append(_kv_row("PKCE S256 required", str(bool(oauth.get("pkce_s256_required")))))
-        storage_mode = oauth.get("storage_mode")
-        if isinstance(storage_mode, str) and storage_mode.strip():
-            oauth_rows.append(_kv_row("Storage mode", html.escape(storage_mode.strip(), quote=True)))
+        o_enabled = _safe_strict_bool(oauth.get("enabled"))
+        if o_enabled is not None:
+            oauth_rows.append(_kv_row("Enabled", str(o_enabled)))
+        o_pkce = _safe_strict_bool(oauth.get("pkce_s256_required"))
+        if o_pkce is not None:
+            oauth_rows.append(_kv_row("PKCE S256 required", str(o_pkce)))
+        storage_mode = _safe_enum(oauth.get("storage_mode"), _ALLOWED_STORAGE_MODES)
+        if storage_mode is not None:
+            oauth_rows.append(_kv_row("Storage mode", html.escape(storage_mode, quote=True)))
         for label, keys in (
             ("Active clients", ("active_client_count", "activeClients")),
             ("Active sessions", ("active_session_count", "activeSessions")),
@@ -201,11 +256,13 @@ def render_control_panel_section(
     rec_rows: list[str] = []
     rec_counts: dict[str, int] = {}
     if isinstance(recovery, dict):
-        active_state = recovery.get("active_state") or recovery.get("state")
-        if isinstance(active_state, str) and active_state.strip():
-            st_str = active_state.strip()
-            rec_rows.append(_kv_row("Active state", render_status_pill(st_str)))
-            g_txt = format_error_guidance(st_str)
+        active_state = _safe_enum(
+            recovery.get("active_state") if "active_state" in recovery else recovery.get("state"),
+            frozenset(RECOVERY_STATES),
+        )
+        if active_state is not None:
+            rec_rows.append(_kv_row("Active state", render_status_pill(active_state)))
+            g_txt = format_error_guidance(active_state)
             if g_txt:
                 rec_rows.append(f"<p class='muted'>{html.escape(g_txt, quote=True)}</p>")
         raw_counts = recovery.get("counts")
@@ -219,7 +276,7 @@ def render_control_panel_section(
     rec_html = (
         "".join(rec_rows)
         if rec_rows
-        else "<p class='muted'>No active recovery holds reported.</p>"
+        else "<p class='muted'>UNKNOWN (no recovery snapshot reported).</p>"
     )
 
     guide_items: list[str] = []
@@ -284,7 +341,7 @@ def render_control_panel_page(
         "<div class='pill-row' role='status'>"
         "<span class='badge'>Read-only snapshot</span>"
         "<span class='badge'>Zero JS</span>"
-        "<span class='badge'>wake_authority: NONE</span>"
+        "<span class='badge'>Scope: operator view</span>"
         "</div></header>"
         f"<main id='main' tabindex='-1'>{section_html}</main>"
         "<footer><p class='muted'>"

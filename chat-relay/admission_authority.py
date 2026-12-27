@@ -151,12 +151,14 @@ def _read_regular_private_bytes(path: Path) -> bytes:
         os.close(fd)
 
 
-def _derive_store_ledger_id(store: ReceiverCorrelationStore) -> str:
-    """Derive a stable digest-only identifier for a persisted receiver ledger."""
+def _get_store_ledger_id(store: ReceiverCorrelationStore) -> str:
+    """Return the explicit persisted cryptographic/random ledger identity."""
     if store.path is None:
         raise RelayError(409, "ADMISSION_LEDGER_UNPERSISTED")
-    canonical_path = os.path.realpath(str(store.path))
-    return hashlib.sha256(f"crewstew-ledger-v1:{canonical_path}".encode("utf-8")).hexdigest()
+    ledger_id = getattr(store, "ledger_id", None)
+    if not _is_sha256_hex(ledger_id):
+        raise RelayError(409, "ADMISSION_LEDGER_UNBOUND")
+    return ledger_id
 
 
 @dataclass(frozen=True)
@@ -301,8 +303,9 @@ class AdmissionAuthority:
             raise RelayError(400, "ADMISSION_DIGEST_INVALID")
         lineage_epoch = non_empty_id(rec["lineage_epoch"], "INVALID_LINEAGE_EPOCH")
         rec_ledger_id = rec["ledger_id"]
-        if rec_ledger_id is not None:
-            rec_ledger_id = non_empty_id(rec_ledger_id, "INVALID_LEDGER_ID")
+        if rec_ledger_id is None:
+            raise RelayError(409, "ADMISSION_LINEAGE_MISMATCH")
+        rec_ledger_id = non_empty_id(rec_ledger_id, "INVALID_LEDGER_ID")
         if rec["history_format"] != ADMISSION_SCHEMA:
             raise RelayError(400, "ADMISSION_HISTORY_FORMAT_INVALID")
         issued_at = _validate_finite_float(rec["issued_at"])
@@ -427,12 +430,26 @@ class AdmissionAuthority:
         self._initialized = True
 
     def _check_or_bind_ledger(self, store: ReceiverCorrelationStore) -> str:
-        store_ledger_id = _derive_store_ledger_id(store)
+        store_ledger_id = _get_store_ledger_id(store)
         if self._ledger_id is None:
             self._ledger_id = store_ledger_id
         elif not hmac.compare_digest(self._ledger_id, store_ledger_id):
             raise RelayError(409, "ADMISSION_LINEAGE_MISMATCH")
         return self._ledger_id
+
+    def bind_ledger(self, store: ReceiverCorrelationStore) -> str:
+        """Explicitly bind and persist this authority to a receiver ledger identity."""
+        store_ledger_id = _get_store_ledger_id(store)
+        with self._thread_lock:
+            with self._lock_context():
+                now = self._now()
+                records = self._load_unlocked()
+                if self._ledger_id is None:
+                    self._ledger_id = store_ledger_id
+                    self._save_unlocked(records, now)
+                elif not hmac.compare_digest(self._ledger_id, store_ledger_id):
+                    raise RelayError(409, "ADMISSION_LINEAGE_MISMATCH")
+                return self._ledger_id
 
     def issue_admission(
         self,
@@ -463,6 +480,8 @@ class AdmissionAuthority:
                 proof_id = f"adm_{secrets.token_urlsafe(12)}"
                 issued_at = now
                 expires_at = round(now + effective_ttl, 6)
+                if self._ledger_id is None:
+                    raise RelayError(409, "ADMISSION_LEDGER_UNBOUND")
                 bound_ledger = self._ledger_id
                 mac = self._compute_proof_mac(
                     proof_id=proof_id,
@@ -515,9 +534,10 @@ class AdmissionAuthority:
             raise RelayError(403, "ADMISSION_PROOF_INVALID")
         if proof.lineage_epoch != self._lineage_epoch:
             raise RelayError(409, "ADMISSION_LINEAGE_MISMATCH")
-        if proof.ledger_id is not None and expected_ledger_id is not None:
-            if not hmac.compare_digest(proof.ledger_id, expected_ledger_id):
-                raise RelayError(409, "ADMISSION_LINEAGE_MISMATCH")
+        if proof.ledger_id is None or expected_ledger_id is None:
+            raise RelayError(409, "ADMISSION_LINEAGE_MISMATCH")
+        if not hmac.compare_digest(proof.ledger_id, expected_ledger_id):
+            raise RelayError(409, "ADMISSION_LINEAGE_MISMATCH")
         if not hmac.compare_digest(proof.room_id, room_id):
             raise RelayError(403, "ADMISSION_ROOM_MISMATCH")
         if not hmac.compare_digest(proof.event_digest, event_digest):
@@ -545,9 +565,10 @@ class AdmissionAuthority:
             raise RelayError(403, "ADMISSION_ROOM_MISMATCH")
         if rec["lineage_epoch"] != self._lineage_epoch or rec["history_format"] != ADMISSION_SCHEMA:
             raise RelayError(409, "ADMISSION_LINEAGE_MISMATCH")
-        if rec["ledger_id"] is not None and expected_ledger_id is not None:
-            if not hmac.compare_digest(rec["ledger_id"], expected_ledger_id):
-                raise RelayError(409, "ADMISSION_LINEAGE_MISMATCH")
+        if rec["ledger_id"] is None or expected_ledger_id is None:
+            raise RelayError(409, "ADMISSION_LINEAGE_MISMATCH")
+        if not hmac.compare_digest(rec["ledger_id"], expected_ledger_id):
+            raise RelayError(409, "ADMISSION_LINEAGE_MISMATCH")
         if not hmac.compare_digest(rec["mac"], proof.mac):
             raise RelayError(403, "ADMISSION_PROOF_TAMPERED")
         if require_unconsumed:
@@ -625,7 +646,7 @@ class AdmissionAuthority:
         clean_room = non_empty_id(room_id, "ADMISSION_ROOM_INVALID")
         event_digest = hash_event_id(event_id)
 
-        store_ledger_id = _derive_store_ledger_id(store)
+        store_ledger_id = _get_store_ledger_id(store)
         with self._thread_lock:
             with self._lock_context():
                 now_bind = self._now()

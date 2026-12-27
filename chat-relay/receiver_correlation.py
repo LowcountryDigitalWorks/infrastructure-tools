@@ -55,6 +55,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import secrets
 import stat
 import threading
 import time
@@ -186,6 +187,7 @@ class ReceiverCorrelationStore:
         tombstone_ttl_s: float = DEFAULT_TOMBSTONE_TTL_S,
         lock_timeout_s: float = DEFAULT_LOCK_TIMEOUT_S,
         clock: Any = None,
+        ledger_id: str | None = None,
     ) -> None:
         if type(max_records) is not int or max_records <= 0:
             raise RelayError(400, "INVALID_CORRELATION_MAX_RECORDS")
@@ -219,6 +221,13 @@ class ReceiverCorrelationStore:
         self._pruned_tombstone_count = 0
         self._pruned_duplicate_total = 0
         self._pruned_duplicate_count_unknown = 0
+        if ledger_id is not None:
+            if not _is_sha256_hex(ledger_id):
+                raise RelayError(400, "CORRELATION_LEDGER_ID_INVALID")
+            self._ledger_id = ledger_id
+        else:
+            self._ledger_id = secrets.token_hex(32)
+        self._ledger_id_loaded = False
 
         if self._path is not None and self._path.exists():
             with self._lock_context():
@@ -236,6 +245,10 @@ class ReceiverCorrelationStore:
     @property
     def path(self) -> Path | None:
         return self._path
+
+    @property
+    def ledger_id(self) -> str:
+        return self._ledger_id
 
     def _lock_context(self):
         assert self._path is not None
@@ -491,6 +504,14 @@ class ReceiverCorrelationStore:
         }
         if any(digest in parsed_records for digest in parsed_tombstones):
             raise RelayError(400, "CORRELATION_TOMBSTONE_CONFLICT")
+        if "ledger_id" in doc:
+            disk_ledger_id = doc["ledger_id"]
+            if not _is_sha256_hex(disk_ledger_id):
+                raise RelayError(400, "CORRELATION_LEDGER_ID_INVALID")
+            if self._ledger_id_loaded and disk_ledger_id != self._ledger_id:
+                raise RelayError(409, "CORRELATION_LEDGER_MISMATCH")
+            self._ledger_id = disk_ledger_id
+            self._ledger_id_loaded = True
         return self._prune_unlocked(
             parsed_records,
             parsed_tombstones,
@@ -515,6 +536,7 @@ class ReceiverCorrelationStore:
         assert self._path is not None
         payload = {
             "schema": CORRELATION_SCHEMA,
+            "ledger_id": self._ledger_id,
             "updated_at": round(now, 6),
             "max_records": self._max_records,
             "max_tombstones": self._max_tombstones,
@@ -619,6 +641,7 @@ class ReceiverCorrelationStore:
                     pruned_duplicate_total=pruned_dups,
                     pruned_duplicate_count_unknown=pruned_unknown,
                 )
+                self._ledger_id_loaded = True
                 self._records = records
                 self._tombstones = tombstones
                 self._history_pruned_through = pruned_through
@@ -881,6 +904,7 @@ class ReceiverCorrelationStore:
                     tombstone_duplicates += dc
             return {
                 "schema": CORRELATION_SCHEMA,
+                "ledger_id": self._ledger_id,
                 "record_count": len(records),
                 "tombstone_count": len(tombstones),
                 "max_tombstones": self._max_tombstones,

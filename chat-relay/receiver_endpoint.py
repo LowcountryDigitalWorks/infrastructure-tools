@@ -55,7 +55,7 @@ from admission_authority import (
     ADMISSION_SCHEMA,
     AdmissionAuthority,
     AdmissionProof,
-    _derive_store_ledger_id,
+    _get_store_ledger_id,
 )
 from grokbot_webhook import (
     ALLOWED_EVENT_NAMES,
@@ -303,7 +303,7 @@ class ReceiverEndpointConfig:
     room_id: str = DEFAULT_ROOM_ID
     lineage_epoch: str = "v1"
     auto_issue_admission: bool = True
-    auto_advance_stages: bool = True
+    auto_advance_stages: bool = False
 
     def __post_init__(self) -> None:
         if type(self.hmac_secret) is not str or not self.hmac_secret:
@@ -410,7 +410,7 @@ class ReceiverEndpointConfig:
         room_id = env.get("CREWSTEW_RECEIVER_ROOM_ID", "").strip() or DEFAULT_ROOM_ID
         lineage_epoch = env.get("CREWSTEW_LINEAGE_EPOCH", "").strip() or "v1"
         auto_issue = _parse_bool(env.get("CREWSTEW_AUTO_ISSUE_ADMISSION"), default=True)
-        auto_advance = _parse_bool(env.get("CREWSTEW_AUTO_ADVANCE_STAGES"), default=True)
+        auto_advance = _parse_bool(env.get("CREWSTEW_AUTO_ADVANCE_STAGES"), default=False)
 
         return cls(
             hmac_secret=hmac_secret,
@@ -481,7 +481,7 @@ class ReceiverEndpointService:
             if correlation_store is not None
             else ReceiverCorrelationStore(config.correlation_path, clock=self._clock)
         )
-        expected_ledger_id = _derive_store_ledger_id(self.correlation_store)
+        expected_ledger_id = _get_store_ledger_id(self.correlation_store)
 
         if admission_authority is not None:
             if (
@@ -521,10 +521,18 @@ class ReceiverEndpointService:
         """Return redacted liveness/readiness payload (zero secrets, zero digests)."""
         ready = True
         persisted = False
+        lineage_bound = False
         try:
-            persisted = self.correlation_store.path is not None and self.admission_authority.path.exists()
+            corr_ok = self.correlation_store.path is not None and self.correlation_store.path.exists()
+            adm_ok = self.admission_authority.path.exists()
+            lineage_bound = (
+                self.admission_authority.ledger_id is not None
+                and hmac.compare_digest(self.admission_authority.ledger_id, self._ledger_id)
+            )
+            persisted = bool(corr_ok and adm_ok)
         except OSError:
             ready = False
+        executor_ready = self._dispatch_fn is not None
         return {
             "status": "OK" if ready else "DEGRADED",
             "service": "crewstew-receiver",
@@ -532,6 +540,9 @@ class ReceiverEndpointService:
             "mode": "loopback_only",
             "ready": ready and self.config.enabled,
             "persisted": persisted,
+            "lineageBound": lineage_bound,
+            "executorReady": executor_ready,
+            "readinessMode": "executable" if executor_ready else "receipt_only",
             "correlationSchema": CORRELATION_SCHEMA,
             "admissionSchema": ADMISSION_SCHEMA,
         }
@@ -628,9 +639,10 @@ class ReceiverEndpointService:
 
             if receipt.duplicate:
                 self._inc("duplicatesTotal")
-                return 409, {
+                return 200, {
                     "status": "DUPLICATE",
                     "code": "DUPLICATE_EVENT",
+                    "idempotentReplay": True,
                     "seq": seq,
                     "eventDigest": _truncate_digest(receipt.event_digest),
                     "stage": receipt.stage,
@@ -639,28 +651,30 @@ class ReceiverEndpointService:
                     "terminalStatus": receipt.terminal_status,
                 }
 
-            if self.config.auto_advance_stages:
+            if self._dispatch_fn is not None:
                 receipt = self.correlation_store.advance_stage(event_id, STAGE_ACK)
                 receipt = self.correlation_store.advance_stage(event_id, STAGE_START)
-                terminal_status = "COMPLETED"
-                if self._dispatch_fn is not None:
-                    try:
-                        candidate = self._dispatch_fn(envelope)
-                    except Exception:
-                        terminal_status = "FAILED"
+                try:
+                    candidate = self._dispatch_fn(envelope)
+                except Exception:
+                    terminal_status = "FAILED"
+                else:
+                    if candidate is None:
+                        terminal_status = "COMPLETED"
+                    elif candidate in TERMINAL_STATUSES:
+                        terminal_status = candidate
                     else:
-                        if candidate is None:
-                            terminal_status = "COMPLETED"
-                        elif candidate in TERMINAL_STATUSES:
-                            terminal_status = candidate
-                        else:
-                            terminal_status = "FAILED"
+                        terminal_status = "FAILED"
                 receipt = self.correlation_store.advance_stage(
                     event_id,
                     STAGE_TERMINAL,
                     terminal_status=terminal_status,
                 )
-                receipt = self.correlation_store.advance_stage(event_id, STAGE_REPLY)
+                if terminal_status == "COMPLETED":
+                    receipt = self.correlation_store.advance_stage(event_id, STAGE_REPLY)
+            elif self.config.auto_advance_stages:
+                # Without a real dispatcher, only record ACK; never fabricate START/COMPLETED/REPLY.
+                receipt = self.correlation_store.advance_stage(event_id, STAGE_ACK)
 
             self._record_accepted(self._now())
             return 200, {

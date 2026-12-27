@@ -104,7 +104,8 @@ class TestLinuxSystemdVerifier(unittest.TestCase):
     def test_exact_match_stopped_passes(self) -> None:
         res = self._verify(LINUX_UNIT_STOPPED, disposition="stopped")
         self.assertTrue(res.ok, res.errors)
-        self.assertEqual(res.details["exec_argv"], LINUX_EXEC_ARGV)
+        self.assertTrue(res.details["exec_argv_matched"])
+        self.assertEqual(res.details["exec_argv_len"], len(LINUX_EXEC_ARGV))
 
     def test_exact_match_poll_only_passes(self) -> None:
         res = self._verify(LINUX_UNIT_POLL_ONLY, disposition="poll_only")
@@ -205,7 +206,8 @@ class TestWindowsTaskVerifier(unittest.TestCase):
     def test_exact_match_stopped_passes(self) -> None:
         res = self._verify(_win_task_dict(), disposition="stopped")
         self.assertTrue(res.ok, res.errors)
-        self.assertEqual(res.details["arguments_argv"], WIN_ARGS_ARGV)
+        self.assertTrue(res.details["arguments_argv_matched"])
+        self.assertEqual(res.details["arguments_argv_len"], len(WIN_ARGS_ARGV))
 
     def test_exact_match_poll_only_passes(self) -> None:
         res = self._verify(
@@ -358,7 +360,6 @@ class TestCLI(unittest.TestCase):
                         "--check-unit", str(unit_p),
                         "--check-env", str(env_p),
                         "--check-config", str(cfg_p),
-                        "--check-health", str(health_p),
                         "--expect-json", str(exp_p),
                         "--format", "json",
                     ]
@@ -366,7 +367,9 @@ class TestCLI(unittest.TestCase):
             self.assertEqual(rc, 0, buf.getvalue())
             out = json.loads(buf.getvalue())
             self.assertTrue(out["ok"])
-            self.assertEqual(len(out["checks"]), 4)
+            self.assertTrue(out["complete_bundle"])
+            self.assertFalse(out["partial"])
+            self.assertEqual(len(out["checks"]), 3)
 
             # Corrupt env file -> exit 1
             env_p.write_text("export GROKBOT_WEBHOOK_ENABLED=0\n", encoding="utf-8")
@@ -381,6 +384,60 @@ class TestCLI(unittest.TestCase):
                 )
             self.assertEqual(rc2, 1)
             self.assertIn("FAIL", buf2.getvalue())
+
+
+
+
+class TestTR451Regressions(unittest.TestCase):
+    def test_windows_null_state_rejected(self) -> None:
+        doc = _win_task_dict()
+        doc["State"] = None
+        res = rv.verify_windows_task(
+            json.dumps(doc),
+            expected_task_name="LDW-CrewStew-Relay",
+            expected_task_path="\\",
+            expected_principal="PLEXPC\\eddie",
+            expected_execute=r"C:\Windows\py.exe",
+            expected_arguments_argv=WIN_ARGS_ARGV,
+            expected_working_directory=r"C:\Users\eddie\infrastructure-tools",
+            disposition="stopped",
+        )
+        self.assertFalse(res.ok)
+        self.assertTrue(any("State" in e for e in res.errors))
+
+    def test_windows_unresolved_py_exe_rejected(self) -> None:
+        doc = _win_task_dict(execute="py.exe")
+        res = rv.verify_windows_task(
+            json.dumps(doc),
+            expected_task_name="LDW-CrewStew-Relay",
+            expected_task_path="\\",
+            expected_principal="PLEXPC\\eddie",
+            expected_execute="py.exe",
+            expected_arguments_argv=WIN_ARGS_ARGV,
+            expected_working_directory=r"C:\Users\eddie\infrastructure-tools",
+            disposition="stopped",
+        )
+        self.assertFalse(res.ok)
+        self.assertTrue(any("unresolved" in e for e in res.errors))
+
+    def test_linux_stopped_rejects_non_dead_substate(self) -> None:
+        bad = LINUX_UNIT_STOPPED.replace("SubState=dead", "SubState=running")
+        res = rv.verify_linux_unit(
+            bad,
+            expected_id="ldw-relay-server.service",
+            expected_fragment_path="/home/eddie/.config/systemd/user/ldw-relay-server.service",
+            expected_working_directory="/home/eddie/infrastructure-tools",
+            expected_user="eddie",
+            expected_exec_argv=LINUX_EXEC_ARGV,
+            disposition="stopped",
+        )
+        self.assertFalse(res.ok)
+        self.assertTrue(any("SubState" in e for e in res.errors))
+
+    def test_live_health_rejected_under_stopped_disposition(self) -> None:
+        health = json.dumps({"ok": True, "status": "READY_READ_ONLY", "wake_authority": "NONE"})
+        res = rv.verify_health_json(health, disposition="stopped")
+        self.assertFalse(res.ok)
 
 
 if __name__ == "__main__":

@@ -64,13 +64,21 @@ class TestControlPanelPage(unittest.TestCase):
         )
         page = cpp.render_control_panel_page(
             receiver={
-                "ok": True,
+                "status": "OK",
+                "ready": True,
+                "enabled": True,
+                "readinessMode": "receipt_only",
                 "mode": "loopback_only",
                 "wake_authority": "NONE",
-                "acceptedTotal": 12,
-                "duplicatesTotal": 3,
-                "rejectedTotal": 1,
-                "tombstoneCount": 4,
+                "counters": {
+                    "acceptedTotal": 12,
+                    "duplicatesTotal": 3,
+                    "rejectedTotal": 1,
+                },
+                "correlation": {
+                    "tombstoneCount": 4,
+                    "totalDuplicates": 3,
+                },
                 "history_exhausted": False,
                 "last_stage": "ACK",
                 "hmac_secret": "hmac_sig_value_mno",
@@ -111,6 +119,25 @@ class TestControlPanelPage(unittest.TestCase):
         self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", page)
         self.assertNotIn(">Accepted</span><span class='crewstew-v'>True", page)
         self.assertNotIn(">-5<", page)
+
+
+
+    def test_unknown_on_missing_or_invalid_snapshots_and_headers_helper(self) -> None:
+        page = cpp.render_control_panel_page(
+            receiver={"status": "BOGUS", "ready": "yes", "mode": "public"},
+            oauth={"enabled": "true", "storage_mode": "plaintext"},
+            recovery={"active_state": "NOT_A_STATE"},
+        )
+        self.assertIn("UNKNOWN", page)
+        self.assertNotIn("BOGUS", page)
+        self.assertNotIn("plaintext", page)
+        self.assertNotIn("NOT_A_STATE", page)
+        self.assertNotIn("wake_authority: NONE", page)
+
+        hdrs = cpp.control_panel_headers()
+        self.assertEqual(hdrs["Content-Security-Policy"], cpp.CONTROL_PANEL_CSP)
+        self.assertEqual(hdrs["Cache-Control"], "no-store")
+        self.assertEqual(hdrs["X-Content-Type-Options"], "nosniff")
 
 
 if __name__ == "__main__":
