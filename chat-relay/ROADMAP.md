@@ -25,7 +25,8 @@ Detailed release logs live in GitBook (`TJYWvAvxCyquoBTc5kVY`, synced via GM Dot
 | `#452` | Closed both `#450` TR findings in `admission_authority.py` & `oauth_store.py` v2 | `3ec6e192` | `success` (5/5) |
 | `#454` | Wire `rollout_verifier.py` into `docs/plex-pc-rollout.md` + cross-module E2E suite (`test_crewstew_integration_e2e.py`) | `9516817d` | `success` (5/5, `582/582`) |
 | `#455` | Stdlib HTTP loopback `receiver_endpoint.py` adapter + `test_receiver_endpoint.py` + `ROADMAP.md` `#454` fix | `62e972f0` | `success` (5/5, `592/592`) |
-| *(this PR)* | Standalone zero-JS `control_panel_page.py` + `test_control_panel_page.py` wrapping `control_panel_ux.py` (allowlist-only redacted receiver/OAuth/recovery cards, 7 state pills, strict CSP, `>=44px` mobile; 1-line mount: `from control_panel_page import render_control_panel_section`) | *pending* | `unittest` OK |
+| `#456` | Standalone zero-JS `control_panel_page.py` + `test_control_panel_page.py` (redacted receiver/OAuth/recovery cards, strict CSP, `>=44px` mobile) | `b787f38a` | `success` (5/5, `596/596`) |
+| *(this PR)* | Disabled/loopback-only stdlib HTTP OAuth 2.1/PKCE adapter (`oauth_endpoint.py` + `test_oauth_endpoint.py`) wrapping `oauth_store.py` v2 | *pending* | `unittest` OK |
 
 ## A. Production Cutover & Agent Relay Retirement Gate
 
@@ -46,7 +47,7 @@ Detailed release logs live in GitBook (`TJYWvAvxCyquoBTc5kVY`, synced via GM Dot
 
 ## C. OAuth 2.1 / PKCE + Control Panel & User App UX
 
-- **OAuth 2.1 / PKCE (`docs/oauth21-pkce-contract.md`):** Design contract complete (mandatory `S256`, least-privilege scopes `relay:read|send|signal|admin`, `SHA-256` hash-only storage, refresh rotation with reuse detection, stdlib-only `$0`). Implementation follows production cutover behind feature flag.
+- **OAuth 2.1 / PKCE (`docs/oauth21-pkce-contract.md`):** Core (`oauth_pkce.py`), durable store (`oauth_store.py` v2), and disabled/loopback-only HTTP adapter (`oauth_endpoint.py`) implemented with mandatory `S256`, server-derived `ClientPolicy`, digest-only persistence, and refresh-token reuse revocation. Live enablement follows production cutover behind explicit opt-in flags.
 - **Control panel / user app UX improvements:** Unified zero-JS control panel views for room health, redacted correlation/duplicate-count status, token lifecycle summary, and keyboard-first WCAG 2.2 AA polish across desktop and mobile (`>=44px` targets, `@media print`).
 
 ## D. Smart Collaboration Layer
