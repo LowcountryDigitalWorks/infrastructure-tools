@@ -52,6 +52,8 @@ fixes (``#207#issuecomment-8089169462``):
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import math
 import os
@@ -102,6 +104,36 @@ RECOVERY_POST_DISPATCH_PENDING = "POST_DISPATCH_PENDING"
 RECOVERY_POST_DISPATCH_IN_FLIGHT = "POST_DISPATCH_IN_FLIGHT"
 RECOVERY_POST_DISPATCH_TERMINAL = "POST_DISPATCH_TERMINAL"
 RECOVERY_POST_DISPATCH_UNCERTAIN = "POST_DISPATCH_UNCERTAIN"
+
+
+def compute_reconciliation_mac(
+    secret: bytes,
+    *,
+    ledger_id: str,
+    event_digest: str,
+    resolved_status: str,
+    authority_id: str,
+    reply_delivered: bool,
+) -> str:
+    """Compute HMAC-SHA256 binding authenticated reconciliation evidence."""
+    if not isinstance(secret, (bytes, bytearray)) or len(secret) < 1:
+        raise RelayError(400, "CORRELATION_RECONCILIATION_SECRET_INVALID")
+    if type(reply_delivered) is not bool:
+        raise RelayError(400, "CORRELATION_RECONCILIATION_INVALID")
+    payload = json.dumps(
+        {
+            "purpose": "crewstew-reconcile-uncertain-v1",
+            "ledger_id": ledger_id,
+            "event_digest": event_digest,
+            "resolved_status": resolved_status,
+            "authority_id": authority_id,
+            "reply_delivered": reply_delivered,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
+    return hmac.new(bytes(secret), payload, hashlib.sha256).hexdigest()
 RECOVERY_TOMBSTONED_HOLD = "TOMBSTONED_HOLD"
 RECOVERY_HORIZON_EXPIRED_HOLD = "HORIZON_EXPIRED_HOLD"
 RECOVERY_HISTORY_EXHAUSTED_HOLD = "HISTORY_EXHAUSTED_HOLD"
@@ -460,7 +492,14 @@ class ReceiverCorrelationStore:
         }
         if has_rec_at and has_rec_by:
             reconciled_at = _validate_finite_timestamp(reconciled_at_raw, "CORRELATION_RECONCILIATION_INVALID")
-            if stage not in (STAGE_TERMINAL, STAGE_REPLY) or reconciled_at < validated_times[STAGE_TERMINAL]:
+            if (
+                stage not in (STAGE_TERMINAL, STAGE_REPLY)
+                or terminal_status == "UNCERTAIN"
+                or reconciled_at < validated_times[STAGE_TERMINAL]
+                or reconciled_at > updated_at
+            ):
+                raise RelayError(400, "CORRELATION_RECONCILIATION_INVALID")
+            if stage == STAGE_REPLY and validated_times[STAGE_REPLY] < reconciled_at:
                 raise RelayError(400, "CORRELATION_RECONCILIATION_INVALID")
             if type(reconciled_by_raw) is not str or not reconciled_by_raw.strip() or len(reconciled_by_raw) > 128:
                 raise RelayError(400, "CORRELATION_RECONCILIATION_INVALID")
@@ -468,6 +507,11 @@ class ReceiverCorrelationStore:
                 raise RelayError(400, "CORRELATION_RECONCILIATION_INVALID")
             out["reconciled_at"] = reconciled_at
             out["reconciled_by"] = reconciled_by_raw.strip()
+            if "reconciliation_digest" in rec:
+                rec_digest = rec.get("reconciliation_digest")
+                if not _is_sha256_hex(rec_digest):
+                    raise RelayError(400, "CORRELATION_RECONCILIATION_INVALID")
+                out["reconciliation_digest"] = rec_digest
         return out
 
     def _validate_tombstone(self, digest: str, tomb: Any) -> dict[str, Any]:
@@ -840,19 +884,31 @@ class ReceiverCorrelationStore:
         *,
         resolved_status: str,
         authority_id: str,
+        reconciliation_secret: bytes,
+        evidence_mac: str,
+        reply_delivered: bool = False,
     ) -> CorrelationReceipt:
-        """Reconcile a durable ``UNCERTAIN`` terminal record monotonically.
+        """Reconcile a durable ``UNCERTAIN`` terminal record atomically and monotonically.
 
-        Requires explicit authenticated operator/authority provenance
-        (``authority_id``) and only resolves to ``COMPLETED``, ``FAILED``, or
-        ``ABORTED``. Never blind-retries dispatch or fabricates ``STAGE_REPLY``.
+        Requires HMAC-bound authenticated evidence (``evidence_mac``) over
+        ``(ledger_id, event_digest, resolved_status, authority_id, reply_delivered)``.
+        Freeform ``authority_id`` labels alone are refused. When
+        ``resolved_status == "COMPLETED"`` and ``reply_delivered is True``,
+        reconciliation and ``STAGE_REPLY`` commit inside the same transaction so
+        ``REPLY`` is never advanced solely on a post-commit caller boolean.
         """
-        if resolved_status not in ("COMPLETED", "FAILED", "ABORTED"):
+        if type(resolved_status) is not str or resolved_status not in ("COMPLETED", "FAILED", "ABORTED"):
             raise RelayError(400, "CORRELATION_RECONCILIATION_STATUS_INVALID")
         if type(authority_id) is not str or not authority_id.strip() or len(authority_id) > 128:
             raise RelayError(400, "CORRELATION_RECONCILIATION_AUTHORITY_INVALID")
         if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in authority_id):
             raise RelayError(400, "CORRELATION_RECONCILIATION_AUTHORITY_INVALID")
+        if type(reply_delivered) is not bool:
+            raise RelayError(400, "CORRELATION_RECONCILIATION_INVALID")
+        if reply_delivered and resolved_status != "COMPLETED":
+            raise RelayError(400, "CORRELATION_UNCERTAIN_REPLY_REFUSED")
+        if not _is_sha256_hex(evidence_mac):
+            raise RelayError(403, "CORRELATION_RECONCILIATION_UNAUTHENTICATED")
         clean_authority = authority_id.strip()
         digest = hash_event_id(event_id)
 
@@ -862,6 +918,16 @@ class ReceiverCorrelationStore:
             now: float,
             _pruned_through: float | None,
         ) -> CorrelationReceipt:
+            expected_mac = compute_reconciliation_mac(
+                reconciliation_secret,
+                ledger_id=self._ledger_id,
+                event_digest=digest,
+                resolved_status=resolved_status,
+                authority_id=clean_authority,
+                reply_delivered=reply_delivered,
+            )
+            if not hmac.compare_digest(evidence_mac, expected_mac):
+                raise RelayError(403, "CORRELATION_RECONCILIATION_UNAUTHENTICATED")
             self._check_tombstone_replay(tombstones, digest, now)
             rec = records.get(digest)
             if rec is None:
@@ -874,7 +940,11 @@ class ReceiverCorrelationStore:
             rec["terminal_status"] = resolved_status
             rec["reconciled_at"] = now
             rec["reconciled_by"] = clean_authority
+            rec["reconciliation_digest"] = hashlib.sha256(evidence_mac.encode("ascii")).hexdigest()
             rec["updated_at"] = max(rec["updated_at"], now)
+            if resolved_status == "COMPLETED" and reply_delivered:
+                rec["stage"] = STAGE_REPLY
+                rec["stage_times"][STAGE_REPLY] = now
             return self._receipt(digest, rec, duplicate=False)
 
         return self._mutate(_op)

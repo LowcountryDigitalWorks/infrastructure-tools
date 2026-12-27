@@ -1,12 +1,20 @@
-"""Inert control-flow tests for rollback snippets in docs/plex-pc-rollout.md."""
+"""Inert control-flow tests for rollback snippets in docs/plex-pc-rollout.md.
+
+Covers real ``rollout_verifier.py`` JSON schema (``ok: true``,
+``status: "PASS_PARTIAL"``), dual-unit pre-mutation identity checks, exact
+single-backup preservation (capturing count, regular/non-symlink type, mode,
+and exact bytes inside ``TemporaryDirectory`` scope), explicit process + socket
+absence proofs, and static PowerShell structural checks (``pwsh`` absent on
+this Linux VM).
+"""
 from __future__ import annotations
 
-import os
 import re
 import stat
 import subprocess
 import tempfile
 import unittest
+from dataclasses import dataclass
 from pathlib import Path
 
 DOC_PATH = Path(__file__).resolve().parent / "docs" / "plex-pc-rollout.md"
@@ -26,6 +34,38 @@ def _write_exec(path: Path, body: str) -> None:
     path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IRUSR)
 
 
+@dataclass(frozen=True)
+class BackupSnapshot:
+    name: str
+    is_regular: bool
+    is_symlink: bool
+    mode: int
+    content: bytes
+
+
+@dataclass(frozen=True)
+class RollbackRunResult:
+    returncode: int
+    stdout: str
+    stderr: str
+    calls: list[str]
+    backups: list[BackupSnapshot]
+    final_env_bytes: bytes
+
+
+def _verify_single_preserved_backup(backups: list[BackupSnapshot], expected_bytes: bytes) -> None:
+    """Strictly require exactly one regular, non-symlink 0600 backup matching original bytes."""
+    if len(backups) != 1:
+        raise AssertionError(f"Expected exactly 1 backup, found {len(backups)}: {[b.name for b in backups]}")
+    b = backups[0]
+    if b.is_symlink or not b.is_regular:
+        raise AssertionError(f"Backup {b.name!r} must be a regular non-symlink file")
+    if stat.S_IMODE(b.mode) != 0o600:
+        raise AssertionError(f"Backup {b.name!r} mode expected 0600, got {oct(stat.S_IMODE(b.mode))}")
+    if b.content != expected_bytes:
+        raise AssertionError(f"Backup {b.name!r} bytes mismatch: got {b.content!r}, expected {expected_bytes!r}")
+
+
 class TestRolloutRollbackControlFlow(unittest.TestCase):
     def setUp(self) -> None:
         self.doc = DOC_PATH.read_text(encoding="utf-8")
@@ -40,23 +80,29 @@ class TestRolloutRollbackControlFlow(unittest.TestCase):
         webhook_identity_rc: int = 0,
         server_identity_rc: int = 0,
         verifier_stopped_rc: int = 2,
-        verifier_stopped_verdict: str = "PASS_PARTIAL",
+        verifier_stopped_ok: bool = True,
+        verifier_stopped_status: str = "PASS_PARTIAL",
+        verifier_stopped_use_legacy_verdict_key: bool = False,
         ss_rc: int = 0,
         ss_stdout: str = "",
+        pgrep_rc: int = 1,
+        pgrep_stdout: str = "",
         curl_rc: int = 0,
-    ) -> tuple[subprocess.CompletedProcess[str], list[str], Path]:
+    ) -> tuple[RollbackRunResult, bytes]:
+        original_env_bytes = f"GROKBOT_WEBHOOK_ENABLED={env_value}\nFICTIONAL_KEY=fixture-only\n".encode("utf-8")
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             home = root / "home"
             bin_dir = root / "bin"
             log_file = root / "calls.log"
             bin_dir.mkdir(parents=True)
-            (home / ".config" / "ldw-relay").mkdir(parents=True)
+            cfg_dir = home / ".config" / "ldw-relay"
+            cfg_dir.mkdir(parents=True)
             (home / ".config" / "systemd" / "user").mkdir(parents=True)
             (home / ".local" / "state" / "ldw-relay").mkdir(parents=True)
             (home / "infrastructure-tools" / "chat-relay").mkdir(parents=True)
-            env_file = home / ".config" / "ldw-relay" / "grokbot-webhook.env"
-            env_file.write_text(f"GROKBOT_WEBHOOK_ENABLED={env_value}\n", encoding="utf-8")
+            env_file = cfg_dir / "grokbot-webhook.env"
+            env_file.write_bytes(original_env_bytes)
             env_file.chmod(0o600)
 
             real_python = subprocess.check_output(["which", "python3"], text=True).strip()
@@ -74,6 +120,14 @@ exit 0
 echo "ss $*" >> "{log_file}"
 printf '%s' "{ss_stdout}"
 exit {ss_rc}
+""",
+            )
+            _write_exec(
+                bin_dir / "pgrep",
+                f"""#!/usr/bin/env bash
+echo "pgrep $*" >> "{log_file}"
+printf '%s' "{pgrep_stdout}"
+exit {pgrep_rc}
 """,
             )
             _write_exec(
@@ -96,7 +150,6 @@ log = Path({str(log_file)!r})
 with log.open("a", encoding="utf-8") as fh:
     fh.write("python3 " + " ".join(args) + "\\n")
 
-# Inline JSON parser used by run_component_verifier
 if len(args) >= 2 and args[0] == "-":
     code = sys.stdin.read()
     ns = {{"__name__": "__main__"}}
@@ -112,25 +165,42 @@ if "--disposition" in args:
     disp = args[args.index("--disposition") + 1]
     if disp == "identity_only":
         unit_file = args[args.index("--check-unit") + 1]
-        if "webhook" in unit_file:
-            sys.exit({webhook_identity_rc})
-        sys.exit({server_identity_rc})
+        rc = {webhook_identity_rc} if "webhook" in unit_file else {server_identity_rc}
+        status = "PASS_FULL" if rc == 0 else "FAIL"
+        print(json.dumps({{"ok": rc == 0, "status": status, "disposition": "identity_only", "partial": False, "external_proof_required": []}}))
+        sys.exit(rc)
     if disp == "stopped":
-        print(json.dumps({{
-            "verdict": {verifier_stopped_verdict!r},
-            "external_proof_required": ["ss_socket_absence"],
-        }}))
+        if {verifier_stopped_use_legacy_verdict_key!r}:
+            payload = {{"verdict": {verifier_stopped_status!r}, "external_proof_required": ["process_socket_absence"]}}
+        else:
+            payload = {{
+                "ok": {verifier_stopped_ok!r},
+                "status": {verifier_stopped_status!r},
+                "disposition": "stopped",
+                "complete_bundle": False,
+                "partial": True,
+                "external_proof_required": ["process_socket_absence"],
+            }}
+        print(json.dumps(payload))
         sys.exit({verifier_stopped_rc})
     if disp == "poll_only":
-        print(json.dumps({{"verdict": "PASS"}}))
+        print(json.dumps({{"ok": True, "status": "PASS_FULL", "disposition": "poll_only", "partial": False, "external_proof_required": []}}))
         sys.exit(0)
 
 if "--check-env" in args:
     exp = args[args.index("--expected-env-value") + 1]
     actual = Path(args[args.index("--check-env") + 1]).read_text(encoding="utf-8")
     if f"GROKBOT_WEBHOOK_ENABLED={{exp}}" in actual:
-        print(json.dumps({{"verdict": "PASS_PARTIAL", "external_proof_required": ["unit_identity"]}}))
+        print(json.dumps({{
+            "ok": True,
+            "status": "PASS_PARTIAL",
+            "disposition": "stopped",
+            "complete_bundle": False,
+            "partial": True,
+            "external_proof_required": ["process_socket_absence"],
+        }}))
         sys.exit(2)
+    print(json.dumps({{"ok": False, "status": "FAIL", "partial": True, "external_proof_required": ["process_socket_absence"]}}))
     sys.exit(1)
 
 sys.exit(0)
@@ -152,56 +222,129 @@ sys.exit(0)
                 check=False,
             )
             calls = log_file.read_text(encoding="utf-8").splitlines() if log_file.exists() else []
-            backups = list((home / ".config" / "ldw-relay").glob("grokbot-webhook.env.rollback.*"))
-            return proc, calls, (backups[0] if backups else Path(""))
+            # Capture all backup metadata and exact bytes INSIDE TemporaryDirectory scope.
+            backups: list[BackupSnapshot] = []
+            for p in sorted(cfg_dir.glob("grokbot-webhook.env.rollback.*")):
+                st = p.lstat()
+                backups.append(
+                    BackupSnapshot(
+                        name=p.name,
+                        is_regular=stat.S_ISREG(st.st_mode),
+                        is_symlink=stat.S_ISLNK(st.st_mode),
+                        mode=st.st_mode,
+                        content=p.read_bytes() if stat.S_ISREG(st.st_mode) else b"",
+                    )
+                )
+            final_env_bytes = env_file.read_bytes()
+            return (
+                RollbackRunResult(
+                    returncode=proc.returncode,
+                    stdout=proc.stdout,
+                    stderr=proc.stderr,
+                    calls=calls,
+                    backups=backups,
+                    final_env_bytes=final_env_bytes,
+                ),
+                original_env_bytes,
+            )
 
-    def test_bash_stopped_env_1_continues_past_partial_exit_2_to_ss_proof(self) -> None:
-        proc, calls, backup = self._run_bash_fixture(mode="stopped", env_value="1")
-        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
-        self.assertTrue(str(backup))
-        self.assertTrue(any("systemctl --user stop ldw-relay-grokbot-webhook.service" in c for c in calls))
-        self.assertTrue(any("systemctl --user disable --now ldw-relay-server.service" in c for c in calls))
-        self.assertTrue(any(c.startswith("ss -tlnH") for c in calls))
+    def test_backup_verifier_rejects_omission_duplicate_and_wrong_bytes(self) -> None:
+        good = BackupSnapshot("env.rollback.1", True, False, 0o100600, b"ORIG")
+        with self.assertRaises(AssertionError):
+            _verify_single_preserved_backup([], b"ORIG")
+        with self.assertRaises(AssertionError):
+            _verify_single_preserved_backup([good, BackupSnapshot("env.rollback.2", True, False, 0o100600, b"ORIG")], b"ORIG")
+        with self.assertRaises(AssertionError):
+            _verify_single_preserved_backup([BackupSnapshot("env.rollback.1", True, False, 0o100600, b"WRONG")], b"ORIG")
+        with self.assertRaises(AssertionError):
+            _verify_single_preserved_backup([BackupSnapshot("env.rollback.1", False, True, 0o120600, b"ORIG")], b"ORIG")
 
-    def test_bash_stopped_env_0_succeeds(self) -> None:
-        proc, calls, _ = self._run_bash_fixture(mode="stopped", env_value="0")
-        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
-        self.assertTrue(any(c.startswith("ss -tlnH") for c in calls))
+    def test_bash_stopped_env_1_preserves_single_backup_and_runs_socket_and_process_proof(self) -> None:
+        res, orig = self._run_bash_fixture(mode="stopped", env_value="1")
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+        _verify_single_preserved_backup(res.backups, orig)
+        self.assertIn(b"GROKBOT_WEBHOOK_ENABLED=0\n", res.final_env_bytes)
+        self.assertTrue(any("systemctl --user stop ldw-relay-grokbot-webhook.service" in c for c in res.calls))
+        self.assertTrue(any("systemctl --user disable --now ldw-relay-server.service" in c for c in res.calls))
+        self.assertTrue(any(c.startswith("ss -tlnH") for c in res.calls))
+        self.assertTrue(any(c.startswith("pgrep -af") for c in res.calls))
+        # Both identity checks must precede env check / mutation / stop.
+        idx_wh_id = next(i for i, c in enumerate(res.calls) if "webhook_unit_pre.txt" in c and "identity_only" in c)
+        idx_sv_id = next(i for i, c in enumerate(res.calls) if "server_unit_pre.txt" in c and "identity_only" in c)
+        idx_env = next(i for i, c in enumerate(res.calls) if "--check-env" in c)
+        self.assertLess(idx_wh_id, idx_env)
+        self.assertLess(idx_sv_id, idx_env)
+
+    def test_bash_stopped_env_0_preserves_single_backup(self) -> None:
+        res, orig = self._run_bash_fixture(mode="stopped", env_value="0")
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+        _verify_single_preserved_backup(res.backups, orig)
+        self.assertEqual(res.final_env_bytes, orig)
+        self.assertTrue(any(c.startswith("ss -tlnH") for c in res.calls))
+        self.assertTrue(any(c.startswith("pgrep -af") for c in res.calls))
 
     def test_bash_poll_only_succeeds(self) -> None:
-        proc, calls, _ = self._run_bash_fixture(mode="poll_only", env_value="1")
-        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
-        self.assertTrue(any("systemctl --user restart ldw-relay-server.service" in c for c in calls))
-        self.assertTrue(any("curl -sf http://127.0.0.1:8788/health" in c for c in calls))
+        res, orig = self._run_bash_fixture(mode="poll_only", env_value="1")
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+        _verify_single_preserved_backup(res.backups, orig)
+        self.assertTrue(any("systemctl --user restart ldw-relay-server.service" in c for c in res.calls))
+        self.assertTrue(any("curl -sf http://127.0.0.1:8788/health" in c for c in res.calls))
 
-    def test_bash_identity_mismatch_aborts_before_backup_or_stop(self) -> None:
-        proc, calls, backup = self._run_bash_fixture(mode="stopped", webhook_identity_rc=1)
-        self.assertNotEqual(proc.returncode, 0)
-        self.assertEqual(str(backup), ".")
-        self.assertFalse(any("systemctl --user stop" in c for c in calls))
+    def test_bash_webhook_identity_mismatch_leaves_zero_backups_and_untouched_env(self) -> None:
+        res, orig = self._run_bash_fixture(mode="stopped", webhook_identity_rc=1)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual(len(res.backups), 0)
+        self.assertEqual(res.final_env_bytes, orig)
+        self.assertFalse(any("systemctl --user stop" in c for c in res.calls))
+
+    def test_bash_server_identity_mismatch_leaves_zero_backups_and_untouched_env(self) -> None:
+        res, orig = self._run_bash_fixture(mode="stopped", server_identity_rc=1)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual(len(res.backups), 0)
+        self.assertEqual(res.final_env_bytes, orig)
+        self.assertFalse(any("systemctl --user stop" in c for c in res.calls))
 
     def test_bash_nonzero_ss_query_fails_closed(self) -> None:
-        proc, _calls, _ = self._run_bash_fixture(mode="stopped", ss_rc=1)
-        self.assertNotEqual(proc.returncode, 0)
+        res, _orig = self._run_bash_fixture(mode="stopped", ss_rc=1)
+        self.assertNotEqual(res.returncode, 0)
 
-    def test_bash_partial_without_pass_partial_verdict_fails_closed(self) -> None:
-        proc, calls, _ = self._run_bash_fixture(
+    def test_bash_process_still_running_fails_closed(self) -> None:
+        res, _orig = self._run_bash_fixture(mode="stopped", pgrep_rc=0, pgrep_stdout="12345 python3 relay_server.py")
+        self.assertNotEqual(res.returncode, 0)
+
+    def test_bash_pgrep_query_error_fails_closed(self) -> None:
+        res, _orig = self._run_bash_fixture(mode="stopped", pgrep_rc=2)
+        self.assertNotEqual(res.returncode, 0)
+
+    def test_bash_legacy_verdict_key_without_status_fails_closed(self) -> None:
+        res, _orig = self._run_bash_fixture(
             mode="stopped",
             verifier_stopped_rc=2,
-            verifier_stopped_verdict="FAIL",
+            verifier_stopped_status="PASS_PARTIAL",
+            verifier_stopped_use_legacy_verdict_key=True,
         )
-        self.assertNotEqual(proc.returncode, 0)
-        self.assertFalse(any(c.startswith("ss -tlnH") for c in calls))
+        self.assertNotEqual(res.returncode, 0)
+        self.assertFalse(any(c.startswith("ss -tlnH") for c in res.calls))
 
-    def test_powershell_structural_exit_and_identity_guards(self) -> None:
+    def test_bash_partial_without_pass_partial_status_fails_closed(self) -> None:
+        res, _orig = self._run_bash_fixture(
+            mode="stopped",
+            verifier_stopped_rc=2,
+            verifier_stopped_ok=False,
+            verifier_stopped_status="FAIL",
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertFalse(any(c.startswith("ss -tlnH") for c in res.calls))
+
+    def test_powershell_structural_status_schema_and_process_absence_guards(self) -> None:
         # Static verification (pwsh is not installed on Linux VM).
         self.assertIn("function Invoke-ComponentVerifier", self.ps_block)
-        self.assertIn("$Rc -eq 2 -and $AllowPartial", self.ps_block)
-        self.assertIn('verdict -eq "PASS_PARTIAL"', self.ps_block)
+        self.assertIn('$Parsed.ok -eq $true -and $Parsed.status -eq "PASS_PARTIAL"', self.ps_block)
+        self.assertNotIn("verdict", self.ps_block)
         self.assertIn('"--expected-env-value", "1"', self.ps_block)
         self.assertIn('"--expected-env-value", "0"', self.ps_block)
         self.assertIn("Get-NetTCPConnection -State Listen -ErrorAction Stop", self.ps_block)
-        # Pre-mutation identity check must appear before backup creation.
+        self.assertIn("Get-CimInstance Win32_Process -ErrorAction Stop", self.ps_block)
         idx_identity = self.ps_block.index("--disposition identity_only")
         idx_backup = self.ps_block.index("Copy-Item -LiteralPath $EnvFile -Destination $Backup")
         self.assertLess(idx_identity, idx_backup)

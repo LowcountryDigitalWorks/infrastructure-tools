@@ -70,6 +70,7 @@ from grokbot_webhook import (
     _parse_bounded_int,
     parse_env_file,
 )
+from webhook_dedupe import hash_event_id
 from receiver_correlation import (
     CORRELATION_SCHEMA,
     RECOVERY_HISTORY_EXHAUSTED_HOLD,
@@ -80,6 +81,7 @@ from receiver_correlation import (
     STAGE_START,
     STAGE_TERMINAL,
     TERMINAL_STATUSES,
+    compute_reconciliation_mac,
     ReceiverCorrelationStore,
 )
 from relay_common import RelayError, non_empty_id
@@ -692,11 +694,13 @@ class ReceiverEndpointService:
                         cand_status = candidate.get("status")
                         reply_delivered = bool(candidate.get("reply_delivered") is True)
                         terminal_status = (
-                            cand_status if cand_status in TERMINAL_STATUSES else "UNCERTAIN"
+                            cand_status
+                            if isinstance(cand_status, str) and cand_status in TERMINAL_STATUSES
+                            else "UNCERTAIN"
                         )
                     elif candidate is None:
                         terminal_status = "UNCERTAIN"
-                    elif candidate in TERMINAL_STATUSES:
+                    elif isinstance(candidate, str) and candidate in TERMINAL_STATUSES:
                         terminal_status = candidate
                     else:
                         terminal_status = "UNCERTAIN"
@@ -742,33 +746,56 @@ class ReceiverEndpointService:
             self._inc("errorsTotal")
             return 500, {"status": "ERROR", "code": "INTERNAL_ERROR"}
 
-    def reconcile_uncertain_event(
+    def compute_reconciliation_evidence_mac(
         self,
         event_id: str,
         *,
         resolved_status: str,
         authority_id: str,
         reply_delivered: bool = False,
-    ) -> dict[str, Any]:
-        """Authenticated monotonic reconciliation for an ``UNCERTAIN`` event.
+    ) -> str:
+        """Compute HMAC-SHA256 evidence MAC bound to this receiver's ledger and secret."""
+        ledger_id = self.correlation_store.verify_integrity()
+        return compute_reconciliation_mac(
+            self.config.hmac_secret.encode("utf-8"),
+            ledger_id=ledger_id,
+            event_digest=hash_event_id(event_id),
+            resolved_status=resolved_status,
+            authority_id=authority_id.strip() if isinstance(authority_id, str) else "",
+            reply_delivered=reply_delivered,
+        )
 
-        Advances to ``STAGE_REPLY`` only when ``resolved_status == "COMPLETED"``
-        and explicit ``reply_delivered=True`` evidence is supplied.
+    def reconcile_uncertain_event(
+        self,
+        event_id: str,
+        *,
+        resolved_status: str,
+        authority_id: str,
+        evidence_mac: str,
+        reply_delivered: bool = False,
+    ) -> dict[str, Any]:
+        """Authenticated atomic monotonic reconciliation for an ``UNCERTAIN`` event.
+
+        Requires HMAC-bound ``evidence_mac`` over ``(ledger_id, event_digest,
+        resolved_status, authority_id, reply_delivered)`` and commits ``STAGE_REPLY``
+        in the same transaction when ``resolved_status == "COMPLETED"`` and
+        ``reply_delivered is True``.
         """
         self.correlation_store.verify_integrity()
         receipt = self.correlation_store.reconcile_uncertain(
             event_id,
             resolved_status=resolved_status,
             authority_id=authority_id,
+            reconciliation_secret=self.config.hmac_secret.encode("utf-8"),
+            evidence_mac=evidence_mac,
+            reply_delivered=reply_delivered,
         )
-        if resolved_status == "COMPLETED" and reply_delivered is True:
-            receipt = self.correlation_store.advance_stage(event_id, STAGE_REPLY)
         return {
             "status": "RECONCILED",
             "eventDigest": _truncate_digest(receipt.event_digest),
             "stage": receipt.stage,
             "terminalStatus": receipt.terminal_status,
-            "replyDelivered": bool(resolved_status == "COMPLETED" and reply_delivered is True),
+            "replyDelivered": bool(receipt.stage == STAGE_REPLY),
             "updatedAt": receipt.updated_at,
         }
 

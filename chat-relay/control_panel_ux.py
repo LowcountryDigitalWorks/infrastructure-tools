@@ -7,7 +7,7 @@ semantic status dots, strict CSP, zero JavaScript, zero external assets):
 - Correlation stage and exact ``receiver_correlation.py`` recovery status pills
   (``RECEIVED``, ``ACK``, ``START``, ``TERMINAL``, ``REPLY``,
   ``PRE_DISPATCH_ROLLBACK``, ``POST_DISPATCH_PENDING``, ``POST_DISPATCH_IN_FLIGHT``,
-  ``POST_DISPATCH_TERMINAL``, ``TOMBSTONED_HOLD``, ``HORIZON_EXPIRED_HOLD``,
+  ``POST_DISPATCH_TERMINAL``, ``POST_DISPATCH_UNCERTAIN``, ``TOMBSTONED_HOLD``, ``HORIZON_EXPIRED_HOLD``,
   ``HISTORY_EXHAUSTED_HOLD``, plus ``POST_DISPATCH_RECOVERY`` alias).
 - Plain-language error and rollback state guidance (never implying terminal success
   from stage alone).
@@ -68,6 +68,11 @@ _STAGE_PILL_STYLES: dict[str, tuple[str, str, str]] = {
         "status-dot",
         "Post-dispatch terminal recorded — verify outcome",
     ),
+    "POST_DISPATCH_UNCERTAIN": (
+        "badge badge-stage-rollback",
+        "status-dot status-dot-warn",
+        "Post-dispatch outcome uncertain — authenticated reconciliation required",
+    ),
     "POST_DISPATCH_RECOVERY": (
         "badge badge-stage-rollback",
         "status-dot status-dot-warn",
@@ -108,6 +113,10 @@ ERROR_GUIDANCE: dict[str, str] = {
     "POST_DISPATCH_TERMINAL": (
         "A terminal stage is recorded (outcome not implied as success). "
         "Verify the recorded status and REPLY before taking further action."
+    ),
+    "POST_DISPATCH_UNCERTAIN": (
+        "Dispatch outcome is durably UNCERTAIN. Do not blind-retry or fabricate REPLY; "
+        "reconcile via authenticated monotonic evidence bound to the ledger."
     ),
     "POST_DISPATCH_RECOVERY": "Dispatch may have started before the error. Reconcile the exact message ID before retrying.",
     "TOMBSTONED_HOLD": (
