@@ -350,7 +350,7 @@ test -f "$EXPECT_SERVER" && cp -f "$EXPECT_SERVER" "$TMP_DIR/expect_server.json"
 systemctl --user show "$WEBHOOK_UNIT" \
   -p Id,FragmentPath,ActiveState,SubState,UnitFileState,WorkingDirectory,User,ExecStart \
   > "$TMP_DIR/webhook_unit_pre.txt"
-python3 "$VERIFIER" --platform linux --disposition stopped \
+python3 "$VERIFIER" --platform linux --disposition identity_only \
   --expect-json "$TMP_DIR/expect_webhook.json" --check-unit "$TMP_DIR/webhook_unit_pre.txt" --json >/dev/null
 
 # 2. Validate existing env file is canonical before editing, set GROKBOT_WEBHOOK_ENABLED=0,
@@ -379,7 +379,7 @@ python3 "$VERIFIER" \
 systemctl --user show "$SERVER_UNIT" \
   -p Id,FragmentPath,ActiveState,SubState,UnitFileState,WorkingDirectory,User,ExecStart \
   > "$TMP_DIR/server_unit_pre.txt"
-python3 "$VERIFIER" --platform linux --disposition "$MODE" \
+python3 "$VERIFIER" --platform linux --disposition identity_only \
   --expect-json "$TMP_DIR/expect_server.json" --check-unit "$TMP_DIR/server_unit_pre.txt" --json >/dev/null
 
 # 5. Mutually exclusive server disposition:
@@ -492,12 +492,18 @@ try {
     } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $OutPath -Encoding UTF8
   }
 
-  # Preserve rollback backup before modifying.
+  # 1. Read-only pre-mutation Scheduled Task identity check BEFORE mutating env/backup/task.
+  $TaskPreSnap = Join-Path $TmpDir "task_snapshot_pre.json"
+  Export-TaskSnapshot -OutPath $TaskPreSnap
+  & py -3.11 $Verifier --platform windows --disposition identity_only --expect-json $ExpectPath --check-unit $TaskPreSnap --json | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw "Pre-mutation Scheduled Task identity check failed ($LASTEXITCODE)" }
+
+  # 2. Preserve rollback backup before modifying.
   $Backup = "$EnvFile.rollback." + (Get-Date).ToUniversalTime().ToString("yyyyMMddTHHmmssZ")
   Copy-Item -LiteralPath $EnvFile -Destination $Backup -Force
   Assert-OwnerOnlyAcl -TargetPath $Backup -IsDirectory $false
 
-  # Validate canonical key before editing, disable dispatch, and re-verify ACL.
+  # 3. Validate canonical key before editing, disable dispatch, and re-verify ACL.
   & py -3.11 $Verifier --platform windows --check-env $EnvFile --expected-env-value 1 --json | Out-Null
   if ($LASTEXITCODE -ne 0) {
     & py -3.11 $Verifier --platform windows --check-env $EnvFile --expected-env-value 0 --json | Out-Null
@@ -510,12 +516,6 @@ try {
   $CheckConfigPath = Join-Path $TmpDir "check_config.json"
   & py -3.11 $WebhookScript --env-file $EnvFile --check-config | Set-Content -LiteralPath $CheckConfigPath -Encoding UTF8
   if ($LASTEXITCODE -ne 0) { throw "grokbot_webhook --check-config failed ($LASTEXITCODE)" }
-
-  # Read-only pre-mutation Scheduled Task identity check BEFORE disabling/stopping/starting.
-  $TaskPreSnap = Join-Path $TmpDir "task_snapshot_pre.json"
-  Export-TaskSnapshot -OutPath $TaskPreSnap
-  & py -3.11 $Verifier --platform windows --disposition $Disposition --expect-json $ExpectPath --check-unit $TaskPreSnap --json | Out-Null
-  if ($LASTEXITCODE -ne 0) { throw "Pre-mutation Scheduled Task identity check failed ($LASTEXITCODE)" }
 
   $TaskSnap = Join-Path $TmpDir "task_snapshot.json"
   if ($Disposition -eq "stopped") {

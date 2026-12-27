@@ -460,8 +460,12 @@ class TestCrewStewIntegrationE2E(unittest.TestCase):
                     "--json",
                 ]
             )
-            self.assertEqual(code, 0, report)
+            self.assertEqual(code, 2, report)
             self.assertTrue(report["ok"])
+            self.assertEqual(report["status"], "PASS_PARTIAL")
+            self.assertTrue(report["partial"])
+            self.assertFalse(report["complete_bundle"])
+            self.assertEqual(report["external_proof_required"], ["process_socket_absence"])
 
             linux_poll = td / "linux_poll.txt"
             linux_poll.write_text(
@@ -570,8 +574,11 @@ class TestCrewStewIntegrationE2E(unittest.TestCase):
                     "--json",
                 ]
             )
-            self.assertEqual(code, 0, report)
+            self.assertEqual(code, 2, report)
             self.assertTrue(report["ok"])
+            self.assertEqual(report["status"], "PASS_PARTIAL")
+            self.assertTrue(report["partial"])
+            self.assertFalse(report["complete_bundle"])
 
             win_poll = td / "win_poll.json"
             win_poll.write_text(

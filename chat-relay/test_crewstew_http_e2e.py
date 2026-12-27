@@ -431,7 +431,7 @@ class CrewStewFullStackHttpE2ETests(unittest.TestCase):
                 ">Consumed</span><span class='crewstew-v'>1",
                 ">PKCE S256 required</span><span class='crewstew-v'>True",
                 ">Registered clients</span><span class='crewstew-v'>1",
-                ">Active (unrevoked) sessions</span><span class='crewstew-v'>0",
+                ">Live sessions</span><span class='crewstew-v'>0",
                 ">Revoked families</span><span class='crewstew-v'>1",
                 ">Retained families</span><span class='crewstew-v'>1",
                 ">Reuse alerts</span><span class='crewstew-v'>1",

@@ -523,15 +523,25 @@ class ReceiverEndpointService:
         persisted = False
         lineage_bound = False
         try:
-            corr_ok = self.correlation_store.path is not None and self.correlation_store.path.exists()
+            corr_ledger_id = self.correlation_store.verify_integrity()
+            corr_ok = (
+                self.correlation_store.path is not None
+                and self.correlation_store.path.exists()
+                and hmac.compare_digest(corr_ledger_id, self._ledger_id)
+            )
+            adm_summary = self.admission_authority.summary()
+            adm_ledger_id = adm_summary.get("ledger_id")
             adm_ok = self.admission_authority.path.exists()
             lineage_bound = (
-                self.admission_authority.ledger_id is not None
-                and hmac.compare_digest(self.admission_authority.ledger_id, self._ledger_id)
+                isinstance(adm_ledger_id, str)
+                and hmac.compare_digest(adm_ledger_id, self._ledger_id)
+                and hmac.compare_digest(adm_ledger_id, corr_ledger_id)
             )
             persisted = bool(corr_ok and adm_ok)
-        except OSError:
+        except (OSError, RelayError):
             ready = False
+            persisted = False
+            lineage_bound = False
         executor_ready = self._dispatch_fn is not None
         fully_ready = ready and persisted and lineage_bound and self.config.enabled
         if not ready:
@@ -646,7 +656,7 @@ class ReceiverEndpointService:
 
             if receipt.duplicate:
                 self._inc("duplicatesTotal")
-                return 200, {
+                dup_payload: dict[str, Any] = {
                     "status": "DUPLICATE",
                     "code": "DUPLICATE_EVENT",
                     "idempotentReplay": True,
@@ -657,6 +667,9 @@ class ReceiverEndpointService:
                     "duplicateCount": receipt.duplicate_count,
                     "terminalStatus": receipt.terminal_status,
                 }
+                if receipt.terminal_status == "UNCERTAIN":
+                    dup_payload["dispatchOutcome"] = "UNCERTAIN"
+                return 200, dup_payload
 
             dispatch_outcome: str | None = None
             reply_delivered = False
@@ -666,21 +679,21 @@ class ReceiverEndpointService:
                 try:
                     candidate = self._dispatch_fn(envelope)
                 except Exception:
-                    terminal_status = "FAILED"
+                    terminal_status = "UNCERTAIN"
                     dispatch_outcome = "UNCERTAIN"
                 else:
                     if isinstance(candidate, dict):
                         cand_status = candidate.get("status")
                         reply_delivered = bool(candidate.get("reply_delivered") is True)
                         terminal_status = (
-                            cand_status if cand_status in TERMINAL_STATUSES else "FAILED"
+                            cand_status if cand_status in TERMINAL_STATUSES else "UNCERTAIN"
                         )
                     elif candidate is None:
-                        terminal_status = "COMPLETED"
+                        terminal_status = "UNCERTAIN"
                     elif candidate in TERMINAL_STATUSES:
                         terminal_status = candidate
                     else:
-                        terminal_status = "FAILED"
+                        terminal_status = "UNCERTAIN"
                     dispatch_outcome = terminal_status
                 receipt = self.correlation_store.advance_stage(
                     event_id,

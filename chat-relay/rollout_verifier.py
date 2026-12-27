@@ -37,7 +37,7 @@ from typing import Any
 
 EXPECTED_WEBHOOK_ENV_KEY = "GROKBOT_WEBHOOK_ENABLED"
 LINUX_STOPPED_UNIT_FILE_STATES = frozenset({"disabled", "masked", "static"})
-VALID_DISPOSITIONS = frozenset({"stopped", "poll_only"})
+VALID_DISPOSITIONS = frozenset({"stopped", "poll_only", "identity_only"})
 
 
 class VerificationError(ValueError):
@@ -794,7 +794,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--platform", choices=("linux", "windows"), required=True)
     parser.add_argument(
         "--disposition",
-        choices=("stopped", "poll_only"),
+        choices=("stopped", "poll_only", "identity_only"),
         default="stopped",
         help="Expected service/task disposition (default: stopped).",
     )
@@ -937,14 +937,17 @@ def main(argv: list[str] | None = None) -> int:
         )
         if present
     }
-    required_bundle = (
-        {"unit", "env", "config"}
-        if args.disposition == "stopped"
-        else {"unit", "env", "config", "health"}
-    )
-    complete_bundle = required_bundle.issubset(provided_checks)
+    if args.disposition == "stopped":
+        required_bundle = {"unit", "env", "config"}
+        external_proof_required = ["process_socket_absence"]
+    elif args.disposition == "identity_only":
+        required_bundle = {"unit"}
+        external_proof_required = []
+    else:
+        required_bundle = {"unit", "env", "config", "health"}
+        external_proof_required = []
+    complete_bundle = required_bundle.issubset(provided_checks) and not external_proof_required
     all_ok = all(r.ok for r in results) and len(results) > 0
-    external_proof_required = ["process_socket_absence"] if args.disposition == "stopped" else []
     report_status = (
         "PASS_FULL" if (all_ok and complete_bundle) else ("PASS_PARTIAL" if all_ok else "FAIL")
     )
@@ -964,7 +967,9 @@ def main(argv: list[str] | None = None) -> int:
     else:
         print(_format_table(report))
 
-    return 0 if all_ok else 1
+    if not all_ok:
+        return 1
+    return 0 if report_status == "PASS_FULL" else 2
 
 
 if __name__ == "__main__":

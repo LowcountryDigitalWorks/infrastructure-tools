@@ -163,12 +163,29 @@ def _kv_row(label: str, value_html: str) -> str:
     )
 
 
+def _format_freshness_label(
+    last_accepted_at: float,
+    *,
+    observed_at: float | None = None,
+    stale_after_s: float = 3600.0,
+) -> str:
+    ts_str = f"{last_accepted_at:.0f}"
+    if observed_at is None:
+        return f"{ts_str} (age unknown)"
+    age_s = max(0.0, observed_at - last_accepted_at)
+    if age_s <= stale_after_s:
+        return f"{ts_str} (fresh, {int(age_s)}s ago)"
+    return f"{ts_str} (stale, {int(age_s)}s ago)"
+
+
 def render_control_panel_section(
     *,
     receiver: dict[str, Any] | None = None,
     oauth: dict[str, Any] | None = None,
     recovery: dict[str, Any] | None = None,
     disclosure_open: bool = False,
+    observed_at: float | None = None,
+    stale_after_s: float = 3600.0,
 ) -> str:
     """Render redacted CrewStew receiver/OAuth/recovery HTML section (zero JS)."""
     recv_rows: list[str] = []
@@ -182,7 +199,9 @@ def render_control_panel_section(
             recv_rows.append(_kv_row("Status", render_status_pill(status_val)))
         else:
             recv_rows.append(_kv_row("Status", render_status_pill("UNKNOWN")))
-        if ready_val is not None:
+        if contradiction:
+            recv_rows.append(_kv_row("Ready", "UNKNOWN (contradiction)"))
+        elif ready_val is not None:
             recv_rows.append(_kv_row("Ready", str(ready_val)))
         if enabled_val is not None:
             recv_rows.append(_kv_row("Enabled", str(enabled_val)))
@@ -225,7 +244,15 @@ def render_control_panel_section(
             recv_rows.append(_kv_row("Last stage", render_status_pill(last_stage)))
         last_accepted_at = receiver.get("lastAcceptedAt")
         if isinstance(last_accepted_at, (int, float)) and not isinstance(last_accepted_at, bool):
-            recv_rows.append(_kv_row("Last accepted (epoch)", html.escape(str(last_accepted_at), quote=True)))
+            obs = observed_at
+            if obs is None and isinstance(receiver.get("observedAt"), (int, float)) and not isinstance(receiver.get("observedAt"), bool):
+                obs = float(receiver["observedAt"])
+            fresh_label = _format_freshness_label(
+                float(last_accepted_at),
+                observed_at=obs,
+                stale_after_s=stale_after_s,
+            )
+            recv_rows.append(_kv_row("Last accepted", html.escape(fresh_label, quote=True)))
     recv_html = (
         "".join(recv_rows)
         if recv_rows
@@ -243,7 +270,9 @@ def render_control_panel_section(
             oauth_rows.append(_kv_row("Status", render_status_pill(o_status)))
         elif o_contradiction:
             oauth_rows.append(_kv_row("Status", render_status_pill("UNKNOWN")))
-        if o_ready is not None:
+        if o_contradiction:
+            oauth_rows.append(_kv_row("Ready", "UNKNOWN (contradiction)"))
+        elif o_ready is not None:
             oauth_rows.append(_kv_row("Ready", str(o_ready)))
         if o_enabled is not None:
             oauth_rows.append(_kv_row("Enabled", str(o_enabled)))
@@ -264,7 +293,8 @@ def render_control_panel_section(
         o_counters = oauth.get("counters") if isinstance(oauth.get("counters"), dict) else {}
         for label, primary, primary_keys, fallback, fallback_keys in (
             ("Registered clients", oauth, ("active_client_count", "activeClients"), o_index, ("registered_clients",)),
-            ("Active (unrevoked) sessions", oauth, ("active_session_count", "activeSessions"), o_index, ("unrevoked_families",)),
+            ("Live sessions", oauth, ("active_session_count", "activeSessions"), o_index, ("live_sessions", "unrevoked_families")),
+            ("Retained unrevoked families", o_index, ("retained_unrevoked_families",), o_index, ()),
             ("Revoked families", o_index, ("revoked_families",), o_index, ()),
             ("Retained families", o_index, ("total_families", "active_families"), o_index, ()),
             ("Active codes", o_index, ("active_codes",), o_index, ()),

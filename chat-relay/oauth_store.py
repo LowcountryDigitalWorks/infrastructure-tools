@@ -810,15 +810,27 @@ class DurableOAuthStore:
 
     def index_stats(self) -> dict[str, int]:
         """Return redacted counts and configured bounds (zero tokens, zero hashes)."""
-        def _op(state: _StoreState, _now: float) -> dict[str, int]:
+        def _op(state: _StoreState, now: float) -> dict[str, int]:
             revoked_families = sum(1 for f in state.families.values() if f.revoked)
-            unrevoked_families = len(state.families) - revoked_families
+            retained_unrevoked_families = len(state.families) - revoked_families
+            live_sessions = sum(
+                1
+                for f in state.families.values()
+                if (
+                    not f.revoked
+                    and now < f.access_expires_at
+                    and now < f.absolute_expires_at
+                    and bool(state.family_access_active.get(f.family_id, False))
+                )
+            )
             reuse_revoked_families = sum(1 for f in state.families.values() if f.reuse_detected)
             return {
                 "registered_clients": len(state.clients),
                 "active_codes": len(state.codes),
                 "active_families": len(state.families),
-                "unrevoked_families": unrevoked_families,
+                "live_sessions": live_sessions,
+                "unrevoked_families": live_sessions,
+                "retained_unrevoked_families": retained_unrevoked_families,
                 "revoked_families": revoked_families,
                 "total_families": len(state.families),
                 "reuse_revoked_families": reuse_revoked_families,

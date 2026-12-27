@@ -95,7 +95,7 @@ STAGE_ORDER: dict[str, int] = {
     STAGE_REPLY: 5,
 }
 
-TERMINAL_STATUSES = frozenset({"COMPLETED", "FAILED", "ABORTED"})
+TERMINAL_STATUSES = frozenset({"COMPLETED", "FAILED", "ABORTED", "UNCERTAIN"})
 
 RECOVERY_PRE_DISPATCH_ROLLBACK = "PRE_DISPATCH_ROLLBACK"
 RECOVERY_POST_DISPATCH_PENDING = "POST_DISPATCH_PENDING"
@@ -251,11 +251,18 @@ class ReceiverCorrelationStore:
         return self._ledger_id
 
     def ensure_persisted(self) -> str:
-        """Persist the initialized ledger generation atomically before first mutation."""
+        """Persist the initialized ledger generation atomically before first mutation.
+
+        Once a store has been initialized/persisted, an absent file fails closed
+        with ``503 CORRELATION_STORE_MISSING`` instead of silently recreating an
+        empty ledger.
+        """
         if self._path is None:
             return self._ledger_id
         with self._thread_lock:
             with self._lock_context():
+                if self._path.is_symlink():
+                    raise RelayError(403, "SYMLINK_REFUSED")
                 if self._path.exists():
                     (
                         self._records,
@@ -265,6 +272,8 @@ class ReceiverCorrelationStore:
                         self._pruned_duplicate_total,
                         self._pruned_duplicate_count_unknown,
                     ) = self._load_unlocked(now=self._now())
+                elif self._ledger_id_loaded:
+                    raise RelayError(503, "CORRELATION_STORE_MISSING")
                 else:
                     self._save_unlocked(
                         self._records,
@@ -276,6 +285,19 @@ class ReceiverCorrelationStore:
                         pruned_duplicate_count_unknown=self._pruned_duplicate_count_unknown,
                     )
                     self._ledger_id_loaded = True
+                return self._ledger_id
+
+    def verify_integrity(self) -> str:
+        """Reload and validate persisted correlation store integrity and ledger ID."""
+        if self._path is None:
+            return self._ledger_id
+        with self._thread_lock:
+            with self._lock_context():
+                if self._path.is_symlink():
+                    raise RelayError(403, "SYMLINK_REFUSED")
+                if not self._path.exists():
+                    raise RelayError(503, "CORRELATION_STORE_MISSING")
+                self._load_unlocked(now=self._now())
                 return self._ledger_id
 
     def _lock_context(self):

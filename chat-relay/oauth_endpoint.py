@@ -77,7 +77,7 @@ _AUTH_CODE_ALLOWED_KEYS = frozenset(
     {"grant_type", "code", "client_id", "redirect_uri", "code_verifier"}
 )
 _REFRESH_ALLOWED_KEYS = frozenset({"grant_type", "refresh_token", "client_id"})
-_REVOKE_ALLOWED_KEYS = frozenset({"family_id", "client_id", "token", "token_type_hint"})
+_REVOKE_ALLOWED_KEYS = frozenset({"token", "client_id", "token_type_hint"})
 _FORBIDDEN_POLICY_KEYS = frozenset(
     {"allowed_scopes", "registered_redirect_uris", "allow_admin", "policy_version"}
 )
@@ -462,7 +462,14 @@ class OAuthEndpointService:
         content_type: str | None,
         raw_body: bytes,
     ) -> tuple[int, dict[str, Any]]:
-        """Handle ``POST /oauth/revoke`` (RFC 7009 token revocation or explicit family revocation)."""
+        """Handle public RFC 7009 ``POST /oauth/revoke`` (token revocation only).
+
+        Family-ID revocation is separated from the public token-revocation
+        endpoint and requires authenticated operator authority via
+        ``DurableOAuthStore.revoke_family()``. Validly scoped requests return
+        uniform RFC 7009 ``200 {"status": "OK"}`` with no ``revoked`` boolean
+        differential.
+        """
         self._inc("requestsTotal")
         not_ready = self._check_ready_for_mutation()
         if not_ready is not None:
@@ -477,58 +484,38 @@ class OAuthEndpointService:
             if any(k in _FORBIDDEN_POLICY_KEYS for k in form):
                 self._inc("rejectedTotal")
                 return 400, {"error": "invalid_request", "error_code": "CALLER_POLICY_REFUSED"}
+            if "family_id" in form:
+                self._inc("rejectedTotal")
+                return 400, {
+                    "error": "invalid_request",
+                    "error_code": "FAMILY_REVOKE_REQUIRES_OPERATOR_AUTH",
+                }
             extra = set(form.keys()) - _REVOKE_ALLOWED_KEYS
             if extra:
                 self._inc("rejectedTotal")
                 return 400, {"error": "invalid_request", "error_code": "UNEXPECTED_FORM_FIELD"}
 
             token = form.get("token")
-            family_id = form.get("family_id", "")
             claimed_client = form.get("client_id")
             token_type_hint = form.get("token_type_hint")
             if token_type_hint is not None and token_type_hint not in ("access_token", "refresh_token"):
                 self._inc("rejectedTotal")
                 return 400, {"error": "unsupported_token_type", "error_code": "UNSUPPORTED_TOKEN_TYPE"}
 
-            if token is not None:
-                if not token:
-                    self._inc("rejectedTotal")
-                    return 400, {"error": "invalid_request", "error_code": "MISSING_TOKEN"}
-                if not claimed_client or not claimed_client.strip():
-                    self._inc("rejectedTotal")
-                    return 401, {"error": "invalid_client", "error_code": "MISSING_CLIENT_ID"}
-                revoked = self.store.revoke_token(
-                    token,
-                    client_id=claimed_client,
-                    token_type_hint=token_type_hint,
-                )
-                if revoked:
-                    self._inc("revocationsTotal")
-                return 200, {"status": "OK", "revoked": bool(revoked)}
-
-            if not family_id:
+            if not token:
                 self._inc("rejectedTotal")
-                return 400, {"error": "invalid_request", "error_code": "MISSING_FAMILY_ID"}
-
-            # If caller supplies client_id, verify binding before revoking so one
-            # client cannot revoke another client's family via mismatching claim.
-            # Only treat invalid_grant (unknown family_id) as a 200 no-op; fail closed
-            # on storage/corruption faults.
-            if claimed_client is not None:
-                try:
-                    info = self.store.family_status(family_id)
-                except OAuthError as exc:
-                    if exc.error == "invalid_grant":
-                        return 200, {"status": "OK", "revoked": False}
-                    raise
-                if not hmac.compare_digest(claimed_client.strip(), info["client_id"]):
-                    self._inc("rejectedTotal")
-                    return 401, {"error": "invalid_client", "error_code": "CLIENT_ID_MISMATCH"}
-
-            revoked = self.store.revoke_family(family_id)
+                return 400, {"error": "invalid_request", "error_code": "MISSING_TOKEN"}
+            if not claimed_client or not claimed_client.strip():
+                self._inc("rejectedTotal")
+                return 401, {"error": "invalid_client", "error_code": "MISSING_CLIENT_ID"}
+            revoked = self.store.revoke_token(
+                token,
+                client_id=claimed_client,
+                token_type_hint=token_type_hint,
+            )
             if revoked:
                 self._inc("revocationsTotal")
-            return 200, {"status": "OK", "revoked": bool(revoked)}
+            return 200, {"status": "OK"}
         except RelayError as exc:
             self._inc("rejectedTotal")
             return exc.status, {"error": "invalid_request", "error_code": exc.code}
@@ -557,7 +544,7 @@ def make_handler_class(service: OAuthEndpointService) -> type[BaseHTTPRequestHan
             # Suppress default stderr logging so tokens/paths/headers never leak.
             return
 
-        def _send_json(self, status: int, payload: dict[str, Any]) -> None:
+        def _send_json(self, status: int, payload: dict[str, Any], *, write_body: bool = True) -> None:
             body = (
                 json.dumps(payload, separators=(",", ":"), sort_keys=True, allow_nan=False) + "\n"
             ).encode("utf-8")
@@ -570,7 +557,8 @@ def make_handler_class(service: OAuthEndpointService) -> type[BaseHTTPRequestHan
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Connection", "close")
             self.end_headers()
-            self.wfile.write(body)
+            if write_body and self.command != "HEAD":
+                self.wfile.write(body)
 
         def _route_path(self) -> str:
             return urlsplit(self.path).path
@@ -582,14 +570,19 @@ def make_handler_class(service: OAuthEndpointService) -> type[BaseHTTPRequestHan
                 self._send_json(400, {"error": "invalid_request", "error_code": "TRANSFER_ENCODING_REFUSED"})
                 return None
 
-            raw_cl = self.headers.get("Content-Length")
-            if raw_cl is None:
+            cl_values = self.headers.get_all("Content-Length") or []
+            if len(cl_values) == 0:
                 service._inc("requestsTotal")
                 service._inc("rejectedTotal")
                 self._send_json(411, {"error": "invalid_request", "error_code": "CONTENT_LENGTH_REQUIRED"})
                 return None
+            if len(cl_values) > 1:
+                service._inc("requestsTotal")
+                service._inc("rejectedTotal")
+                self._send_json(400, {"error": "invalid_request", "error_code": "DUPLICATE_CONTENT_LENGTH"})
+                return None
 
-            cleaned_cl = raw_cl.strip()
+            cleaned_cl = cl_values[0].strip()
             if not _ASCII_NONNEG_INT_RE.match(cleaned_cl):
                 service._inc("requestsTotal")
                 service._inc("rejectedTotal")
@@ -658,7 +651,11 @@ def make_handler_class(service: OAuthEndpointService) -> type[BaseHTTPRequestHan
             self._send_json(405, {"error": "invalid_request", "error_code": "METHOD_NOT_ALLOWED"})
 
         def do_HEAD(self) -> None:  # noqa: N802
-            self._send_json(405, {"error": "invalid_request", "error_code": "METHOD_NOT_ALLOWED"})
+            self._send_json(
+                405,
+                {"error": "invalid_request", "error_code": "METHOD_NOT_ALLOWED"},
+                write_body=False,
+            )
 
         def do_OPTIONS(self) -> None:  # noqa: N802
             self._send_json(405, {"error": "invalid_request", "error_code": "METHOD_NOT_ALLOWED"})
