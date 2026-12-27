@@ -1,0 +1,117 @@
+"""Unit tests for standalone zero-JS CrewStew control_panel_page."""
+from __future__ import annotations
+
+import unittest
+
+import control_panel_page as cpp
+import receiver_correlation as rc
+
+
+class TestControlPanelPage(unittest.TestCase):
+    def test_csp_is_strict_and_zero_js(self) -> None:
+        self.assertIn("default-src 'none'", cpp.CONTROL_PANEL_CSP)
+        self.assertIn("frame-ancestors 'none'", cpp.CONTROL_PANEL_CSP)
+        self.assertIn("form-action 'none'", cpp.CONTROL_PANEL_CSP)
+        self.assertNotIn("script-src", cpp.CONTROL_PANEL_CSP)
+
+        page = cpp.render_control_panel_page()
+        self.assertNotIn("<script", page.lower())
+        self.assertIn("<!doctype html>", page.lower())
+        self.assertIn("class='skip-link' href='#main'", page)
+        self.assertIn("<main id='main' tabindex='-1'>", page)
+        self.assertIn("Read-only snapshot", page)
+        self.assertIn("min-height:44px", cpp.CONTROL_PANEL_PAGE_CSS)
+        self.assertIn("overflow-wrap:anywhere", cpp.CONTROL_PANEL_PAGE_CSS)
+        self.assertEqual(
+            cpp.CONTROL_PANEL_PAGE_CSS.count("{"),
+            cpp.CONTROL_PANEL_PAGE_CSS.count("}"),
+        )
+
+    def test_renders_all_seven_exact_recovery_states_with_guidance(self) -> None:
+        expected_states = (
+            rc.RECOVERY_PRE_DISPATCH_ROLLBACK,
+            rc.RECOVERY_POST_DISPATCH_PENDING,
+            rc.RECOVERY_POST_DISPATCH_IN_FLIGHT,
+            rc.RECOVERY_POST_DISPATCH_TERMINAL,
+            rc.RECOVERY_TOMBSTONED_HOLD,
+            rc.RECOVERY_HORIZON_EXPIRED_HOLD,
+            rc.RECOVERY_HISTORY_EXHAUSTED_HOLD,
+        )
+        self.assertEqual(cpp.RECOVERY_STATES, expected_states)
+        page = cpp.render_control_panel_page(
+            recovery={
+                "active_state": rc.RECOVERY_POST_DISPATCH_PENDING,
+                "counts": {st: idx for idx, st in enumerate(expected_states)},
+            },
+            disclosure_open=True,
+        )
+        for st in expected_states:
+            with self.subTest(state=st):
+                self.assertIn(st, page)
+        self.assertIn("not implied as success", page)
+        self.assertIn("authenticated durable admission authority", page)
+        self.assertIn("Tracked states", page)
+        self.assertIn(">21<", page)
+
+    def test_redacts_secrets_and_supports_receiver_endpoint_camelcase(self) -> None:
+        secret_values = (
+            "tok_secret_value_abc",
+            "ref_secret_value_def",
+            "cli_secret_value_ghi",
+            "sha256_hash_value_jkl",
+            "hmac_sig_value_mno",
+            "pkce_verifier_value_pqr",
+        )
+        page = cpp.render_control_panel_page(
+            receiver={
+                "ok": True,
+                "mode": "loopback_only",
+                "wake_authority": "NONE",
+                "acceptedTotal": 12,
+                "duplicatesTotal": 3,
+                "rejectedTotal": 1,
+                "tombstoneCount": 4,
+                "history_exhausted": False,
+                "last_stage": "ACK",
+                "hmac_secret": "hmac_sig_value_mno",
+                "access_token": "tok_secret_value_abc",
+            },
+            oauth={
+                "enabled": False,
+                "pkce_s256_required": True,
+                "storage_mode": "hash_only",
+                "active_client_count": 2,
+                "active_session_count": 1,
+                "refresh_reuse_alerts": 0,
+                "revoked_count": 0,
+                "refresh_token": "ref_secret_value_def",
+                "client_secret": "cli_secret_value_ghi",
+                "token_hash": "sha256_hash_value_jkl",
+                "code_verifier": "pkce_verifier_value_pqr",
+            },
+        )
+        self.assertIn("12", page)
+        self.assertIn("hash_only", page)
+        self.assertIn("badge-stage-ack", page)
+        for secret in secret_values:
+            with self.subTest(secret=secret):
+                self.assertNotIn(secret, page)
+
+    def test_escapes_xss_and_rejects_bool_or_negative_counters(self) -> None:
+        xss = "<script>alert(1)</script>"
+        page = cpp.render_control_panel_page(
+            receiver={"mode": xss, "accepted_count": True, "rejected_count": -5},
+            oauth={"storage_mode": xss},
+            recovery={"active_state": xss},
+            title=xss,
+            heading=xss,
+        )
+        self.assertNotIn(xss, page)
+        self.assertNotIn("<script", page.lower())
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", page)
+        self.assertNotIn(">Accepted</span><span class='crewstew-v'>True", page)
+        self.assertNotIn(">-5<", page)
+
+
+if __name__ == "__main__":
+    unittest.main()
