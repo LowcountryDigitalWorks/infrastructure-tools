@@ -452,5 +452,163 @@ class OAuthEndpointHTTPTests(unittest.TestCase):
             self.assertFalse(p["ready"])
 
 
+    def test_rfc7009_token_revoke_unpersisted_not_ready_and_method_headers(self) -> None:
+        code, verifier = self._issue_code(["relay:read"])
+        server = create_oauth_server(self._config(), store=self.store, clock=lambda: self.now)
+
+        with _ServerHarness(server) as h:
+            ex_body = urlencode(
+                {
+                    "grant_type": "authorization_code",
+                    "code": code,
+                    "client_id": _CLIENT_ID,
+                    "redirect_uri": _REDIRECT_URI,
+                    "code_verifier": verifier,
+                }
+            ).encode("utf-8")
+            st, ex_payload, _ = _http_request(
+                h.host, h.port, "POST", "/oauth/token", body=ex_body, headers={"Content-Type": _FORM_CT}
+            )
+            self.assertEqual(st, 200)
+            refresh_tok = str(ex_payload["refresh_token"])
+            access_tok = str(ex_payload["access_token"])
+
+            # Missing client_id on token revocation -> 401.
+            st, _, hdrs = _http_request(
+                h.host,
+                h.port,
+                "POST",
+                "/oauth/revoke",
+                body=urlencode({"token": refresh_tok}).encode("utf-8"),
+                headers={"Content-Type": _FORM_CT},
+            )
+            self.assertEqual(st, 401)
+            _assert_security_headers(self, hdrs)
+
+            # Wrong client_id -> 401.
+            st, _, hdrs = _http_request(
+                h.host,
+                h.port,
+                "POST",
+                "/oauth/revoke",
+                body=urlencode({"token": refresh_tok, "client_id": "other-client"}).encode("utf-8"),
+                headers={"Content-Type": _FORM_CT},
+            )
+            self.assertEqual(st, 401)
+            _assert_security_headers(self, hdrs)
+
+            # Unsupported token_type_hint -> 400.
+            st, _, hdrs = _http_request(
+                h.host,
+                h.port,
+                "POST",
+                "/oauth/revoke",
+                body=urlencode(
+                    {"token": refresh_tok, "client_id": _CLIENT_ID, "token_type_hint": "id_token"}
+                ).encode("utf-8"),
+                headers={"Content-Type": _FORM_CT},
+            )
+            self.assertEqual(st, 400)
+            _assert_security_headers(self, hdrs)
+
+            # Authorized RFC 7009 token revoke -> 200 revoked=True.
+            st, rev, hdrs = _http_request(
+                h.host,
+                h.port,
+                "POST",
+                "/oauth/revoke",
+                body=urlencode(
+                    {"token": refresh_tok, "client_id": _CLIENT_ID, "token_type_hint": "refresh_token"}
+                ).encode("utf-8"),
+                headers={"Content-Type": _FORM_CT},
+            )
+            self.assertEqual(st, 200)
+            _assert_security_headers(self, hdrs)
+            self.assertTrue(rev["revoked"])
+            with self.assertRaises(OAuthError):
+                self.store.verify_access_token(access_tok)
+
+            # Repeated revoke & unknown token -> 200 revoked=False.
+            st, rev2, hdrs = _http_request(
+                h.host,
+                h.port,
+                "POST",
+                "/oauth/revoke",
+                body=urlencode({"token": refresh_tok, "client_id": _CLIENT_ID}).encode("utf-8"),
+                headers={"Content-Type": _FORM_CT},
+            )
+            self.assertEqual(st, 200)
+            _assert_security_headers(self, hdrs)
+            self.assertFalse(rev2["revoked"])
+
+            # HEAD and OPTIONS carry full security headers.
+            conn = http.client.HTTPConnection(h.host, h.port, timeout=5.0)
+            try:
+                conn.request("OPTIONS", "/oauth/token")
+                resp = conn.getresponse()
+                resp.read()
+                self.assertEqual(resp.status, 405)
+                _assert_security_headers(self, {k.lower(): v for k, v in resp.getheaders()})
+            finally:
+                conn.close()
+
+        # Storage fault during family_status must fail closed (500/503), not 200.
+        orig_family_status = self.store.family_status
+        def _corrupt(_fid: str) -> dict[str, object]:
+            raise OAuthError("corrupt_state", "disk corrupt")
+        self.store.family_status = _corrupt  # type: ignore[method-assign]
+        try:
+            fault_srv = create_oauth_server(self._config(), store=self.store, clock=lambda: self.now)
+            with _ServerHarness(fault_srv) as hf:
+                st, _, hdrs = _http_request(
+                    hf.host,
+                    hf.port,
+                    "POST",
+                    "/oauth/revoke",
+                    body=urlencode({"family_id": "fam_x", "client_id": _CLIENT_ID}).encode("utf-8"),
+                    headers={"Content-Type": _FORM_CT},
+                )
+                self.assertGreaterEqual(st, 500)
+                _assert_security_headers(self, hdrs)
+        finally:
+            self.store.family_status = orig_family_status  # type: ignore[method-assign]
+
+        # Missing/unpersisted store fails closed with 503 NOT_READY.
+        missing_path = self.root / "missing_oauth.json"
+        missing_store = DurableOAuthStore(missing_path, clock=lambda: self.now, bootstrap=False)
+        missing_cfg = OAuthEndpointConfig(store_path=missing_path, host="127.0.0.1", port=0, enabled=True)
+        missing_srv = create_oauth_server(missing_cfg, store=missing_store, clock=lambda: self.now)
+        with _ServerHarness(missing_srv) as hm:
+            st, st_p, hdrs = _http_request(hm.host, hm.port, "GET", "/oauth/status")
+            self.assertEqual(st, 503)
+            self.assertEqual(st_p["status"], "NOT_READY")
+            self.assertFalse(st_p["ready"])
+            _assert_security_headers(self, hdrs)
+
+            st, tok_p, hdrs = _http_request(
+                hm.host,
+                hm.port,
+                "POST",
+                "/oauth/token",
+                body=b"grant_type=refresh_token&refresh_token=x&client_id=y",
+                headers={"Content-Type": _FORM_CT},
+            )
+            self.assertEqual(st, 503)
+            self.assertEqual(tok_p["error_code"], "NOT_READY")
+            _assert_security_headers(self, hdrs)
+
+            st, rev_p, hdrs = _http_request(
+                hm.host,
+                hm.port,
+                "POST",
+                "/oauth/revoke",
+                body=b"token=x&client_id=y",
+                headers={"Content-Type": _FORM_CT},
+            )
+            self.assertEqual(st, 503)
+            self.assertEqual(rev_p["error_code"], "NOT_READY")
+            _assert_security_headers(self, hdrs)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -126,7 +126,8 @@ class TestLinuxSystemdVerifier(unittest.TestCase):
         spoofed = LINUX_UNIT_STOPPED.replace("relay_server.py", "relay_server.py.evil.py")
         res = self._verify(spoofed)
         self.assertFalse(res.ok)
-        self.assertTrue(any("ExecStart argv mismatch" in e for e in res.errors))
+        self.assertTrue(any("ExecStart argv mismatch" in e and "values redacted" in e for e in res.errors))
+        self.assertFalse(any("evil.py" in e for e in res.errors))
 
     def test_rejects_extra_arg(self) -> None:
         extra = LINUX_UNIT_STOPPED.replace(
@@ -225,7 +226,8 @@ class TestWindowsTaskVerifier(unittest.TestCase):
         bad_args = WIN_ARGS_STR + " --extra-flag"
         res = self._verify(_win_task_dict(arguments=bad_args))
         self.assertFalse(res.ok)
-        self.assertTrue(any("Arguments argv mismatch" in e for e in res.errors))
+        self.assertTrue(any("Arguments argv mismatch" in e and "values redacted" in e for e in res.errors))
+        self.assertFalse(any("--extra-flag" in e for e in res.errors))
 
     def test_rejects_mismatched_principal(self) -> None:
         res = self._verify(_win_task_dict(principal=r"NT AUTHORITY\SYSTEM"))

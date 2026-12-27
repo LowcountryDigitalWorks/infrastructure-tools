@@ -250,6 +250,34 @@ class ReceiverCorrelationStore:
     def ledger_id(self) -> str:
         return self._ledger_id
 
+    def ensure_persisted(self) -> str:
+        """Persist the initialized ledger generation atomically before first mutation."""
+        if self._path is None:
+            return self._ledger_id
+        with self._thread_lock:
+            with self._lock_context():
+                if self._path.exists():
+                    (
+                        self._records,
+                        self._tombstones,
+                        self._history_pruned_through,
+                        self._pruned_tombstone_count,
+                        self._pruned_duplicate_total,
+                        self._pruned_duplicate_count_unknown,
+                    ) = self._load_unlocked(now=self._now())
+                else:
+                    self._save_unlocked(
+                        self._records,
+                        self._tombstones,
+                        now=self._now(),
+                        history_pruned_through=self._history_pruned_through,
+                        pruned_tombstone_count=self._pruned_tombstone_count,
+                        pruned_duplicate_total=self._pruned_duplicate_total,
+                        pruned_duplicate_count_unknown=self._pruned_duplicate_count_unknown,
+                    )
+                    self._ledger_id_loaded = True
+                return self._ledger_id
+
     def _lock_context(self):
         assert self._path is not None
         lock_path = self._path.with_name(f"{self._path.name}.lock")

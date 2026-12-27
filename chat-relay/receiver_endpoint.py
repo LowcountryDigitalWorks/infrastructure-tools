@@ -533,12 +533,19 @@ class ReceiverEndpointService:
         except OSError:
             ready = False
         executor_ready = self._dispatch_fn is not None
+        fully_ready = ready and persisted and lineage_bound and self.config.enabled
+        if not ready:
+            status = "DEGRADED"
+        elif not (persisted and lineage_bound):
+            status = "NOT_READY"
+        else:
+            status = "OK"
         return {
-            "status": "OK" if ready else "DEGRADED",
+            "status": status,
             "service": "crewstew-receiver",
             "enabled": self.config.enabled,
             "mode": "loopback_only",
-            "ready": ready and self.config.enabled,
+            "ready": fully_ready,
             "persisted": persisted,
             "lineageBound": lineage_bound,
             "executorReady": executor_ready,
@@ -651,6 +658,8 @@ class ReceiverEndpointService:
                     "terminalStatus": receipt.terminal_status,
                 }
 
+            dispatch_outcome: str | None = None
+            reply_delivered = False
             if self._dispatch_fn is not None:
                 receipt = self.correlation_store.advance_stage(event_id, STAGE_ACK)
                 receipt = self.correlation_store.advance_stage(event_id, STAGE_START)
@@ -658,26 +667,35 @@ class ReceiverEndpointService:
                     candidate = self._dispatch_fn(envelope)
                 except Exception:
                     terminal_status = "FAILED"
+                    dispatch_outcome = "UNCERTAIN"
                 else:
-                    if candidate is None:
+                    if isinstance(candidate, dict):
+                        cand_status = candidate.get("status")
+                        reply_delivered = bool(candidate.get("reply_delivered") is True)
+                        terminal_status = (
+                            cand_status if cand_status in TERMINAL_STATUSES else "FAILED"
+                        )
+                    elif candidate is None:
                         terminal_status = "COMPLETED"
                     elif candidate in TERMINAL_STATUSES:
                         terminal_status = candidate
                     else:
                         terminal_status = "FAILED"
+                    dispatch_outcome = terminal_status
                 receipt = self.correlation_store.advance_stage(
                     event_id,
                     STAGE_TERMINAL,
                     terminal_status=terminal_status,
                 )
-                if terminal_status == "COMPLETED":
+                # Only advance to STAGE_REPLY when explicit reply delivery evidence is provided.
+                if terminal_status == "COMPLETED" and reply_delivered:
                     receipt = self.correlation_store.advance_stage(event_id, STAGE_REPLY)
             elif self.config.auto_advance_stages:
                 # Without a real dispatcher, only record ACK; never fabricate START/COMPLETED/REPLY.
                 receipt = self.correlation_store.advance_stage(event_id, STAGE_ACK)
 
             self._record_accepted(self._now())
-            return 200, {
+            resp_payload: dict[str, Any] = {
                 "status": "ACCEPTED",
                 "seq": seq,
                 "eventDigest": _truncate_digest(receipt.event_digest),
@@ -685,7 +703,11 @@ class ReceiverEndpointService:
                 "duplicate": False,
                 "duplicateCount": receipt.duplicate_count,
                 "terminalStatus": receipt.terminal_status,
+                "replyDelivered": reply_delivered,
             }
+            if dispatch_outcome is not None:
+                resp_payload["dispatchOutcome"] = dispatch_outcome
+            return 200, resp_payload
         except RelayError as exc:
             if exc.status in (409,) and exc.code in {
                 "CORRELATION_REPLAY_TOMBSTONED",

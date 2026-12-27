@@ -375,7 +375,14 @@ python3 "$VERIFIER" \
   --check-config "$TMP_DIR/check_config.json" \
   --json
 
-# 4. Mutually exclusive server disposition:
+# 4. Read-only pre-mutation server identity verification BEFORE disabling/restarting server unit.
+systemctl --user show "$SERVER_UNIT" \
+  -p Id,FragmentPath,ActiveState,SubState,UnitFileState,WorkingDirectory,User,ExecStart \
+  > "$TMP_DIR/server_unit_pre.txt"
+python3 "$VERIFIER" --platform linux --disposition "$MODE" \
+  --expect-json "$TMP_DIR/expect_server.json" --check-unit "$TMP_DIR/server_unit_pre.txt" --json >/dev/null
+
+# 5. Mutually exclusive server disposition:
 if [ "$MODE" = "stopped" ]; then
   systemctl --user disable --now "$SERVER_UNIT"
   systemctl --user show "$SERVER_UNIT" \
@@ -390,8 +397,9 @@ if [ "$MODE" = "stopped" ]; then
     --expected-env-value 0 \
     --check-config "$TMP_DIR/check_config.json" \
     --json
-  # Distinct stopped socket/process absence proof (fail closed if port listens or query fails).
-  if ss -tlnH 'sport = :8788' | grep -q .; then
+  # Distinct stopped socket/process absence proof (verify ss exit status independently).
+  SS_OUT="$(ss -tlnH 'sport = :8788')"
+  if [ -n "$SS_OUT" ]; then
     echo "Port 8788 is still listening after stop" >&2
     exit 1
   fi
@@ -502,6 +510,12 @@ try {
   $CheckConfigPath = Join-Path $TmpDir "check_config.json"
   & py -3.11 $WebhookScript --env-file $EnvFile --check-config | Set-Content -LiteralPath $CheckConfigPath -Encoding UTF8
   if ($LASTEXITCODE -ne 0) { throw "grokbot_webhook --check-config failed ($LASTEXITCODE)" }
+
+  # Read-only pre-mutation Scheduled Task identity check BEFORE disabling/stopping/starting.
+  $TaskPreSnap = Join-Path $TmpDir "task_snapshot_pre.json"
+  Export-TaskSnapshot -OutPath $TaskPreSnap
+  & py -3.11 $Verifier --platform windows --disposition $Disposition --expect-json $ExpectPath --check-unit $TaskPreSnap --json | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw "Pre-mutation Scheduled Task identity check failed ($LASTEXITCODE)" }
 
   $TaskSnap = Join-Path $TmpDir "task_snapshot.json"
   if ($Disposition -eq "stopped") {

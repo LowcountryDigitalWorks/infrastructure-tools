@@ -28,7 +28,8 @@ Detailed release logs live in GitBook (`TJYWvAvxCyquoBTc5kVY`, synced via GM Dot
 | `#456` | Standalone zero-JS `control_panel_page.py` + `test_control_panel_page.py` (redacted receiver/OAuth/recovery cards, strict CSP, `>=44px` mobile) | `b787f38a` | `success` (5/5, `596/596`) |
 | `#457` | Disabled/loopback-only stdlib HTTP OAuth 2.1/PKCE adapter (`oauth_endpoint.py` + `test_oauth_endpoint.py`) wrapping `oauth_store.py` v2 | `0ab32833` | `success` (5/5, `604/604`) |
 | `#458` | Consolidated TR remediation closing findings from `#451`/`#452`/`#454`/`#455`/`#456` | `f8701783` | `success` (5/5, `602/602`) |
-| *(this PR)* | Full-stack localhost HTTP E2E suite (`test_crewstew_http_e2e.py`) + `control_panel_page.py` live `/oauth/status` schema alignment | *pending* | `unittest` OK |
+| `#459` | Full-stack localhost HTTP E2E suite (`test_crewstew_http_e2e.py`) + `control_panel_page.py` live `/oauth/status` schema alignment | `bcf4257e` | `success` (5/5, `612/612`) |
+| *(this PR)* | Cohesive TR remediation for `#457`/`#458`/`#459`: RFC 7009 revocation/readiness/headers, redacted argv & `PASS_PARTIAL`, pre-receipt `ledger_id` persistence, honest `STAGE_TERMINAL`/uncertain dispatch, accurate OAuth UI labels, lost-response pusher recovery test | *pending* | `unittest` OK |
 
 ## A. Production Cutover & Agent Relay Retirement Gate
 

@@ -140,5 +140,31 @@ class TestControlPanelPage(unittest.TestCase):
         self.assertEqual(hdrs["X-Content-Type-Options"], "nosniff")
 
 
+    def test_contradictory_ready_snapshots_render_unknown_and_accurate_labels(self) -> None:
+        page = cpp.render_control_panel_page(
+            receiver={"status": "OK", "ready": True, "enabled": False, "persisted": True},
+            oauth={
+                "status": "OK",
+                "ready": True,
+                "enabled": True,
+                "persisted": False,
+                "indexStats": {
+                    "registered_clients": 2,
+                    "unrevoked_families": 0,
+                    "revoked_families": 1,
+                    "total_families": 1,
+                    "reuse_revoked_families": 1,
+                },
+                "counters": {"revocationsTotal": 3},
+            },
+        )
+        self.assertEqual(page.count(">UNKNOWN</span>"), 2)
+        self.assertIn("Registered clients", page)
+        self.assertIn("Active (unrevoked) sessions", page)
+        self.assertIn("Revoked families", page)
+        self.assertIn("Retained families", page)
+        self.assertIn("Revocations (process)", page)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -51,7 +51,7 @@ RECOVERY_STATES: tuple[str, ...] = (
     "HISTORY_EXHAUSTED_HOLD",
 )
 
-_ALLOWED_STATUS_VALUES = frozenset({"OK", "DEGRADED", "UNKNOWN", "READY_READ_ONLY"})
+_ALLOWED_STATUS_VALUES = frozenset({"OK", "DEGRADED", "NOT_READY", "UNKNOWN", "READY_READ_ONLY"})
 _ALLOWED_MODES = frozenset({"loopback_only", "poll_only", "disabled"})
 _ALLOWED_READINESS_MODES = frozenset({"executable", "receipt_only"})
 _ALLOWED_WAKE_AUTHORITIES = frozenset({"NONE", "MANUAL", "WEBHOOK"})
@@ -174,14 +174,16 @@ def render_control_panel_section(
     recv_rows: list[str] = []
     if isinstance(receiver, dict):
         status_val = _safe_enum(receiver.get("status"), _ALLOWED_STATUS_VALUES)
-        if status_val is not None:
+        ready_val = _safe_strict_bool(receiver.get("ready"))
+        enabled_val = _safe_strict_bool(receiver.get("enabled"))
+        persisted_val = _safe_strict_bool(receiver.get("persisted"))
+        contradiction = ready_val is True and (enabled_val is False or persisted_val is False)
+        if status_val is not None and not contradiction:
             recv_rows.append(_kv_row("Status", render_status_pill(status_val)))
         else:
             recv_rows.append(_kv_row("Status", render_status_pill("UNKNOWN")))
-        ready_val = _safe_strict_bool(receiver.get("ready"))
         if ready_val is not None:
             recv_rows.append(_kv_row("Ready", str(ready_val)))
-        enabled_val = _safe_strict_bool(receiver.get("enabled"))
         if enabled_val is not None:
             recv_rows.append(_kv_row("Enabled", str(enabled_val)))
         readiness_mode = _safe_enum(receiver.get("readinessMode"), _ALLOWED_READINESS_MODES)
@@ -221,6 +223,9 @@ def render_control_panel_section(
         last_stage = _safe_enum(receiver.get("last_stage"), _ALLOWED_STAGES)
         if last_stage is not None:
             recv_rows.append(_kv_row("Last stage", render_status_pill(last_stage)))
+        last_accepted_at = receiver.get("lastAcceptedAt")
+        if isinstance(last_accepted_at, (int, float)) and not isinstance(last_accepted_at, bool):
+            recv_rows.append(_kv_row("Last accepted (epoch)", html.escape(str(last_accepted_at), quote=True)))
     recv_html = (
         "".join(recv_rows)
         if recv_rows
@@ -230,18 +235,21 @@ def render_control_panel_section(
     oauth_rows: list[str] = []
     if isinstance(oauth, dict):
         o_status = _safe_enum(oauth.get("status"), _ALLOWED_STATUS_VALUES)
-        if o_status is not None:
-            oauth_rows.append(_kv_row("Status", render_status_pill(o_status)))
         o_ready = _safe_strict_bool(oauth.get("ready"))
+        o_enabled = _safe_strict_bool(oauth.get("enabled"))
+        o_persisted = _safe_strict_bool(oauth.get("persisted"))
+        o_contradiction = o_ready is True and (o_enabled is False or o_persisted is False)
+        if o_status is not None and not o_contradiction:
+            oauth_rows.append(_kv_row("Status", render_status_pill(o_status)))
+        elif o_contradiction:
+            oauth_rows.append(_kv_row("Status", render_status_pill("UNKNOWN")))
         if o_ready is not None:
             oauth_rows.append(_kv_row("Ready", str(o_ready)))
-        o_enabled = _safe_strict_bool(oauth.get("enabled"))
         if o_enabled is not None:
             oauth_rows.append(_kv_row("Enabled", str(o_enabled)))
         o_mode = _safe_enum(oauth.get("mode"), _ALLOWED_MODES)
         if o_mode is not None:
             oauth_rows.append(_kv_row("Mode", html.escape(o_mode, quote=True)))
-        o_persisted = _safe_strict_bool(oauth.get("persisted"))
         if o_persisted is not None:
             oauth_rows.append(_kv_row("Persisted", str(o_persisted)))
         o_pkce = _safe_strict_bool(oauth.get("pkce_s256_required"))
@@ -255,13 +263,15 @@ def render_control_panel_section(
         o_index = oauth.get("indexStats") if isinstance(oauth.get("indexStats"), dict) else {}
         o_counters = oauth.get("counters") if isinstance(oauth.get("counters"), dict) else {}
         for label, primary, primary_keys, fallback, fallback_keys in (
-            ("Active clients", oauth, ("active_client_count", "activeClients"), o_index, ("registered_clients",)),
-            ("Active sessions", oauth, ("active_session_count", "activeSessions"), o_index, ("active_families",)),
+            ("Registered clients", oauth, ("active_client_count", "activeClients"), o_index, ("registered_clients",)),
+            ("Active (unrevoked) sessions", oauth, ("active_session_count", "activeSessions"), o_index, ("unrevoked_families",)),
+            ("Revoked families", o_index, ("revoked_families",), o_index, ()),
+            ("Retained families", o_index, ("total_families", "active_families"), o_index, ()),
             ("Active codes", o_index, ("active_codes",), o_index, ()),
             ("Tokens issued", o_counters, ("tokensIssuedTotal",), o_counters, ()),
             ("Tokens rotated", o_counters, ("tokensRotatedTotal",), o_counters, ()),
-            ("Reuse alerts", oauth, ("refresh_reuse_alerts", "refreshReuseAlerts"), oauth, ()),
-            ("Revoked", oauth, ("revoked_count", "revokedCount"), o_counters, ("revocationsTotal",)),
+            ("Reuse alerts", oauth, ("refresh_reuse_alerts", "refreshReuseAlerts"), o_index, ("reuse_revoked_families",)),
+            ("Revocations (process)", oauth, ("revoked_count", "revokedCount"), o_counters, ("revocationsTotal",)),
             ("Rejected", o_counters, ("rejectedTotal",), o_counters, ()),
         ):
             val = _pick_nonneg_int(primary, *primary_keys)
