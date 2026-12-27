@@ -8,6 +8,7 @@ import stat
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
@@ -38,8 +39,15 @@ from webhook_dedupe import hash_event_id
 class TestAdmissionAuthority(unittest.TestCase):
     _SECRET = b"synth-admission-master-secret-32b"
 
-    def _complete_event(self, store: ReceiverCorrelationStore, auth: AdmissionAuthority, room: str, eid: str) -> None:
-        r = auth.admit_receipt(store, room_id=room, event_id=eid)
+    def _complete_event(
+        self,
+        store: ReceiverCorrelationStore,
+        auth: AdmissionAuthority,
+        room: str,
+        eid: str,
+    ) -> None:
+        proof = auth.issue_admission(room_id=room, event_id=eid, ttl_s=600.0)
+        r = auth.admit_receipt(store, room_id=room, event_id=eid, proof=proof)
         self.assertFalse(r.duplicate)
         store.advance_stage(eid, STAGE_ACK)
         store.advance_stage(eid, STAGE_START)
@@ -93,6 +101,113 @@ class TestAdmissionAuthority(unittest.TestCase):
                 with self.assertRaises(RelayError) as ctx:
                     AdmissionAuthority(link, master_secret=self._SECRET, clock=lambda: now[0])
                 self.assertEqual(ctx.exception.code, "SYMLINK_REFUSED")
+
+    def test_initial_pre_prune_receipt_requires_proof_and_records_evidence(self) -> None:
+        now = [1_798_400_500.0]
+
+        def clock() -> float:
+            now[0] += 1.0
+            return now[0]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            adm_path = Path(tmp) / "admission.json"
+            corr_path = Path(tmp) / "correlation.json"
+            auth = AdmissionAuthority(adm_path, master_secret=self._SECRET, lineage_epoch="lin-init", clock=clock)
+            store = ReceiverCorrelationStore(corr_path, clock=clock)
+
+            # First receipt WITHOUT proof must fail closed (never record_count == 0).
+            with self.assertRaises(RelayError) as ctx:
+                auth.admit_receipt(store, room_id="pilot-room", event_id="evt-no-proof")
+            self.assertEqual(ctx.exception.code, "ADMISSION_PROOF_REQUIRED")
+            self.assertEqual(auth.summary()["record_count"], 0)
+            self.assertEqual(store.summary()["record_count"], 0)
+
+            # With valid proof, receipt succeeds AND authority positively records it.
+            proof = auth.issue_admission(room_id="pilot-room", event_id="evt-with-proof")
+            receipt = auth.admit_receipt(store, room_id="pilot-room", event_id="evt-with-proof", proof=proof)
+            self.assertFalse(receipt.duplicate)
+            self.assertEqual(receipt.stage, STAGE_RECEIVED)
+            summary = auth.summary()
+            self.assertEqual(summary["schema"], ADMISSION_SCHEMA)
+            self.assertEqual(summary["record_count"], 1)
+            self.assertEqual(summary["prepared_count"], 0)
+            self.assertEqual(summary["consumed_count"], 1)
+            self.assertIsNotNone(summary["ledger_id"])
+
+            # Binding to a DIFFERENT receiver ledger path fails closed.
+            other_corr = ReceiverCorrelationStore(Path(tmp) / "other_correlation.json", clock=clock)
+            other_proof = auth.issue_admission(room_id="pilot-room", event_id="evt-other-ledger")
+            with self.assertRaises(RelayError) as ctx:
+                auth.admit_receipt(other_corr, room_id="pilot-room", event_id="evt-other-ledger", proof=other_proof)
+            self.assertEqual(ctx.exception.code, "ADMISSION_LINEAGE_MISMATCH")
+
+            # Unpersisted in-memory receiver store refused.
+            mem_store = ReceiverCorrelationStore(None, clock=clock)
+            with self.assertRaises(RelayError) as ctx:
+                auth.admit_receipt(mem_store, room_id="pilot-room", event_id="evt-mem", proof=other_proof)
+            self.assertEqual(ctx.exception.code, "ADMISSION_LEDGER_UNPERSISTED")
+
+    def test_prepared_consumed_recovery_across_crash_and_restart(self) -> None:
+        now = [1_798_400_800.0]
+
+        def clock() -> float:
+            now[0] += 1.0
+            return now[0]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            adm_path = Path(tmp) / "admission.json"
+            corr_path = Path(tmp) / "correlation.json"
+            auth = AdmissionAuthority(adm_path, master_secret=self._SECRET, lineage_epoch="lin-rec", clock=clock)
+            store = ReceiverCorrelationStore(corr_path, clock=clock)
+
+            # Case A: crash BEFORE record_receipt commits -> stays PREPARED, recovers cleanly after restart.
+            proof_a = auth.issue_admission(room_id="pilot-room", event_id="evt-crash-before")
+            with patch.object(store, "record_receipt", side_effect=RuntimeError("simulated disk crash")):
+                with self.assertRaises(RuntimeError):
+                    auth.admit_receipt(store, room_id="pilot-room", event_id="evt-crash-before", proof=proof_a)
+
+            auth_r = AdmissionAuthority(adm_path, master_secret=self._SECRET, lineage_epoch="lin-rec", clock=clock)
+            s_prep = auth_r.summary()
+            self.assertEqual(s_prep["prepared_count"], 1)
+            self.assertEqual(s_prep["consumed_count"], 0)
+            with self.assertRaises(RelayError) as ctx:
+                auth_r.verify_proof(proof_a, room_id="pilot-room", event_id="evt-crash-before", require_unconsumed=True)
+            self.assertEqual(ctx.exception.code, "ADMISSION_PROOF_PREPARED_PENDING_RECOVERY")
+
+            # Retry after restart completes RECEIVED and finalizes CONSUMED.
+            r_a = auth_r.admit_receipt(store, room_id="pilot-room", event_id="evt-crash-before", proof=proof_a)
+            self.assertEqual(r_a.stage, STAGE_RECEIVED)
+            self.assertFalse(r_a.duplicate)
+            s_done = auth_r.summary()
+            self.assertEqual(s_done["prepared_count"], 0)
+            self.assertEqual(s_done["consumed_count"], 1)
+
+            # Case B: crash AFTER record_receipt commits but BEFORE CONSUMED saved -> reconciles forward.
+            proof_b = auth_r.issue_admission(room_id="pilot-room", event_id="evt-crash-after")
+            orig_mark = auth_r._mark_consumed_unlocked
+            with patch.object(auth_r, "_mark_consumed_unlocked", side_effect=RuntimeError("simulated crash after receive")):
+                with self.assertRaises(RuntimeError):
+                    auth_r.admit_receipt(store, room_id="pilot-room", event_id="evt-crash-after", proof=proof_b)
+            self.assertEqual(auth_r.summary()["prepared_count"], 1)
+            self.assertEqual(auth_r.summary()["consumed_count"], 1)
+
+            # On restart/replay, receiver already has evt-crash-after; authority reconciles forward to CONSUMED.
+            auth_r2 = AdmissionAuthority(adm_path, master_secret=self._SECRET, lineage_epoch="lin-rec", clock=clock)
+            dup_b = auth_r2.admit_receipt(store, room_id="pilot-room", event_id="evt-crash-after")
+            self.assertTrue(dup_b.duplicate)
+            self.assertEqual(auth_r2.summary()["prepared_count"], 0)
+            self.assertEqual(auth_r2.summary()["consumed_count"], 2)
+            _ = orig_mark
+
+    def test_missing_previously_initialized_authority_store_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            adm_path = Path(tmp) / "admission.json"
+            auth = AdmissionAuthority(adm_path, master_secret=self._SECRET, clock=lambda: 1000.0)
+            auth.issue_admission(room_id="pilot-room", event_id="evt-1")
+            adm_path.unlink()
+            with self.assertRaises(RelayError) as ctx:
+                AdmissionAuthority(adm_path, master_secret=self._SECRET, clock=lambda: 1001.0)
+            self.assertEqual(ctx.exception.code, "ADMISSION_STORE_MISSING")
 
     def test_rejects_unchecked_external_known_new_and_legacy_pruned_history(self) -> None:
         now = [1_798_401_000.0]
@@ -252,9 +367,6 @@ class TestAdmissionAuthority(unittest.TestCase):
             self.assertEqual(ctx.exception.code, "CORRELATION_HISTORY_EXHAUSTED")
 
             # Pre-horizon proof issued BEFORE pruning horizon is refused.
-            # (eid-2 was issued before history_pruned_through).
-            # Issue a fresh pre-horizon proof by saving a separate authority check? Better: issue eid-4 now,
-            # advance past TTL and prune, then try using eid-4's old proof.
             pre_proof = auth_r.issue_admission(room_id="pilot-room", event_id="eid-pre-horizon", ttl_s=600.0)
             now[0] += 30.0
             # Complete eid-5 with a fresh post-horizon proof to push history_pruned_through forward.
@@ -287,6 +399,7 @@ class TestAdmissionAuthority(unittest.TestCase):
                 issued_at=fresh_proof.issued_at,
                 expires_at=fresh_proof.expires_at,
                 mac="0" * 64,
+                ledger_id=fresh_proof.ledger_id,
             )
             with self.assertRaises(RelayError) as ctx:
                 auth_r.admit_receipt(corr_r, room_id="pilot-room", event_id="eid-fresh-6", proof=tampered)
@@ -299,7 +412,7 @@ class TestAdmissionAuthority(unittest.TestCase):
 
             # Restart and verify proof is marked consumed (single-use).
             auth_r2 = AdmissionAuthority(adm_file, master_secret=self._SECRET, lineage_epoch="lin-1", clock=clock)
-            self.assertGreaterEqual(auth_r2.summary()["consumed_count"], 2)
+            self.assertGreaterEqual(auth_r2.summary()["consumed_count"], 5)
             with self.assertRaises(RelayError) as ctx:
                 auth_r2.verify_proof(fresh_proof, room_id="pilot-room", event_id="eid-fresh-6", require_unconsumed=True)
             self.assertEqual(ctx.exception.code, "ADMISSION_PROOF_ALREADY_CONSUMED")

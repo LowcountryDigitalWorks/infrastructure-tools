@@ -5,9 +5,18 @@ persistence and fail-closed patterns from ``receiver_correlation.py`` and
 ``posix_open_safe.py``:
 
 - Server-derived client registry (``client_id``, ``redirect_uris``,
-  ``allowed_scopes``, ``allow_admin``). Issuance NEVER accepts caller-supplied
-  redirect allowlists, scope allowlists, or admin booleans.
-- Digest-only persistence (schema ``crewstew-oauth-store-v1``): stores ONLY
+  ``allowed_scopes``, ``allow_admin``, ``policy_version``). Issuance NEVER
+  accepts caller-supplied redirect allowlists, scope allowlists, or admin
+  booleans.
+- Policy generation binding: every issued authorization code and token family
+  binds the client's server-derived ``policy_version``. Calling
+  ``register_client(..., replace=True)`` increments ``policy_version`` and
+  explicitly invalidates prior grants (marks prior codes used and revokes
+  prior token families while retaining refresh replay history through
+  ``absolute_expires_at``). ``exchange_authorization_code()``,
+  ``rotate_refresh_token()``, and ``verify_access_token()`` all recheck the
+  current client policy and generation.
+- Digest-only persistence (schema ``crewstew-oauth-store-v2``): stores ONLY
   lowercase 64-char ``SHA-256`` hex digests of authorization codes, access
   tokens, and refresh tokens. Plaintext secrets are never written to disk.
 - Atomic durable writes via ``atomic_write_bytes(..., mode=0o600,
@@ -18,17 +27,20 @@ persistence and fail-closed patterns from ``receiver_correlation.py`` and
 - Strict RFC 8259 JSON (duplicate-key rejection, non-finite constant
   rejection, ``allow_nan=False``) and fail-closed schema/unknown-field/capacity
   validation.
+- Explicit ``bootstrapped`` marker distinguishing first-time bootstrap from a
+  missing previously initialized store (fails closed if a previously initialized
+  store disappears or lacks its bootstrap marker).
+- Persists explicit ``access_active`` status per family AND rebuilds
+  ``_access_index`` using the current wall clock sampled inside the acquired
+  lock so purged expired access tokens never reappear after reload.
 - Single-use authorization-code exchange, refresh-token rotation, reuse
   revocation, and explicit family revocation execute inside atomic durable
   transactions so state survives process restarts identically.
-- Token families (including rotated-refresh replay markers and ``revoked``
-  state) are retained through ``absolute_expires_at`` so ``purge_expired()``
-  remains clock-consistent before and after restart.
 """
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hmac
 import json
 import math
@@ -43,7 +55,6 @@ from typing import Any
 
 from oauth_pkce import (
     ADMIN_SCOPE,
-    ALLOWED_SCOPES,
     DEFAULT_ACCESS_TOKEN_TTL_S,
     DEFAULT_AUTH_CODE_TTL_S,
     DEFAULT_MAX_ACTIVE_CODES,
@@ -69,13 +80,14 @@ from oauth_pkce import (
 from posix_open_safe import advisory_file_lock, atomic_write_bytes
 from relay_common import RelayError
 
-OAUTH_STORE_SCHEMA = "crewstew-oauth-store-v1"
+OAUTH_STORE_SCHEMA = "crewstew-oauth-store-v2"
 DEFAULT_MAX_CLIENTS = 256
 DEFAULT_LOCK_TIMEOUT_S = 5.0
 
 _TOP_LEVEL_KEYS = frozenset(
     {
         "schema",
+        "bootstrapped",
         "updated_at",
         "access_ttl_s",
         "refresh_ttl_s",
@@ -89,9 +101,19 @@ _TOP_LEVEL_KEYS = frozenset(
         "families",
     }
 )
-_POLICY_KEYS = frozenset({"client_id", "redirect_uris", "allowed_scopes", "allow_admin"})
+_POLICY_KEYS = frozenset(
+    {"client_id", "redirect_uris", "allowed_scopes", "allow_admin", "policy_version"}
+)
 _CODE_KEYS = frozenset(
-    {"client_id", "redirect_uri", "code_challenge", "scopes", "expires_at", "used"}
+    {
+        "client_id",
+        "redirect_uri",
+        "code_challenge",
+        "scopes",
+        "expires_at",
+        "used",
+        "policy_version",
+    }
 )
 _FAMILY_KEYS = frozenset(
     {
@@ -102,11 +124,13 @@ _FAMILY_KEYS = frozenset(
         "absolute_expires_at",
         "active_access_sha256",
         "access_expires_at",
+        "access_active",
         "active_refresh_sha256",
         "refresh_expires_at",
         "rotated_refresh_sha256s",
         "revoked",
         "reuse_detected",
+        "policy_version",
     }
 )
 _CLIENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-:]{0,127}$")
@@ -128,6 +152,7 @@ class ClientPolicy:
     redirect_uris: tuple[str, ...]
     allowed_scopes: tuple[str, ...]
     allow_admin: bool = False
+    policy_version: int = 1
 
 
 @dataclass
@@ -137,6 +162,9 @@ class _StoreState:
     families: dict[str, _TokenFamily]
     access_index: dict[str, str]
     refresh_index: dict[str, str]
+    code_policy_versions: dict[str, int] = field(default_factory=dict)
+    family_policy_versions: dict[str, int] = field(default_factory=dict)
+    family_access_active: dict[str, bool] = field(default_factory=dict)
 
 
 def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -192,10 +220,13 @@ def _build_client_policy(
     redirect_uris: Iterable[str],
     allowed_scopes: Iterable[str],
     allow_admin: bool = False,
+    policy_version: int = 1,
 ) -> ClientPolicy:
     cid = _validate_client_id(client_id)
     if type(allow_admin) is not bool:
         raise OAuthError("invalid_client", "allow_admin must be a boolean")
+    if type(policy_version) is not int or policy_version <= 0:
+        raise OAuthError("corrupt_state", "policy_version must be a positive integer")
     if isinstance(redirect_uris, (str, bytes)) or not isinstance(redirect_uris, Iterable):
         raise OAuthError("invalid_redirect_uri", "redirect_uris must be an iterable of exact URI strings")
     raw_uris = list(redirect_uris)
@@ -218,6 +249,7 @@ def _build_client_policy(
         redirect_uris=tuple(sorted(seen_uris)),
         allowed_scopes=tuple(sorted(norm_allowed)),
         allow_admin=allow_admin,
+        policy_version=policy_version,
     )
 
 
@@ -245,6 +277,13 @@ def _read_regular_private_bytes(path: Path) -> bytes:
         os.close(fd)
 
 
+def _scopes_allowed_by_policy(scopes: tuple[str, ...], policy: ClientPolicy) -> bool:
+    allowed = set(policy.allowed_scopes)
+    if ADMIN_SCOPE in scopes and not policy.allow_admin:
+        return False
+    return set(scopes).issubset(allowed)
+
+
 class DurableOAuthStore:
     """Thread-safe, process-restart-safe durable OAuth 2.1 / PKCE (S256) store.
 
@@ -267,6 +306,7 @@ class DurableOAuthStore:
         max_active_families: int = DEFAULT_MAX_ACTIVE_FAMILIES,
         max_clients: int = DEFAULT_MAX_CLIENTS,
         lock_timeout_s: float = DEFAULT_LOCK_TIMEOUT_S,
+        bootstrap: bool = False,
     ) -> None:
         self._path = Path(path)
         self._clock: Callable[[], float] = clock or time.time
@@ -290,14 +330,26 @@ class DurableOAuthStore:
             or lock_timeout_s < 0
         ):
             raise OAuthError("invalid_request", "lock_timeout_s must be a non-negative finite number")
+        if type(bootstrap) is not bool:
+            raise OAuthError("invalid_request", "bootstrap must be a boolean")
         self._lock_timeout_s = float(lock_timeout_s)
         self._thread_lock = threading.Lock()
+        self._initialized = False
 
         if self._path.is_symlink():
             raise OAuthError("corrupt_state", "symlink refused for OAuth store")
+        lock_path = self._path.with_name(f"{self._path.name}.lock")
         if self._path.exists():
             with self._lock_context():
-                self._load_unlocked()
+                now = self._now()
+                self._load_unlocked(now)
+            self._initialized = True
+        elif lock_path.exists() and not bootstrap:
+            raise OAuthError("corrupt_state", "previously initialized OAuth store is missing")
+        elif bootstrap:
+            with self._lock_context():
+                now = self._now()
+                self._save_unlocked(self._empty_state(), now)
 
     @property
     def path(self) -> Path:
@@ -320,9 +372,13 @@ class DurableOAuthStore:
             families={},
             access_index={},
             refresh_index={},
+            code_policy_versions={},
+            family_policy_versions={},
+            family_access_active={},
         )
 
     def _remove_active_access_index(self, state: _StoreState, family: _TokenFamily) -> None:
+        state.family_access_active[family.family_id] = False
         if family.active_access_sha256:
             if state.access_index.get(family.active_access_sha256) == family.family_id:
                 del state.access_index[family.active_access_sha256]
@@ -342,6 +398,7 @@ class DurableOAuthStore:
         ]
         for digest in expired_codes:
             del state.codes[digest]
+            state.code_policy_versions.pop(digest, None)
 
         expired_families = [
             fid for fid, fam in state.families.items()
@@ -350,25 +407,40 @@ class DurableOAuthStore:
         for fid in expired_families:
             fam = state.families.pop(fid)
             self._remove_active_access_index(state, fam)
+            state.family_policy_versions.pop(fid, None)
+            state.family_access_active.pop(fid, None)
             state.refresh_index.pop(fam.active_refresh_sha256, None)
             for old_rt in fam.rotated_refresh_sha256s:
                 state.refresh_index.pop(old_rt, None)
 
-        stale_access = [
+        stale_access_count = 0
+        for fid, fam in state.families.items():
+            if not state.family_access_active.get(fid, False):
+                continue
+            if fam.revoked or now >= fam.access_expires_at or now >= fam.absolute_expires_at:
+                state.family_access_active[fid] = False
+                if state.access_index.get(fam.active_access_sha256) == fid:
+                    del state.access_index[fam.active_access_sha256]
+                stale_access_count += 1
+
+        # Also clean any orphaned entries in access_index.
+        orphaned = [
             digest for digest, fid in state.access_index.items()
             if fid not in state.families
             or state.families[fid].revoked
+            or not state.family_access_active.get(fid, False)
             or not hmac.compare_digest(digest, state.families[fid].active_access_sha256)
             or now >= state.families[fid].access_expires_at
             or now >= state.families[fid].absolute_expires_at
         ]
-        for digest in stale_access:
+        for digest in orphaned:
             del state.access_index[digest]
+            stale_access_count += 1
 
         return {
             "purged_codes": len(expired_codes),
             "purged_families": len(expired_families),
-            "purged_stale_access": len(stale_access),
+            "purged_stale_access": stale_access_count,
         }
 
     def _deserialize_policy(self, key: str, raw: Any) -> ClientPolicy:
@@ -381,9 +453,10 @@ class DurableOAuthStore:
             redirect_uris=obj["redirect_uris"],
             allowed_scopes=obj["allowed_scopes"],
             allow_admin=obj["allow_admin"],
+            policy_version=obj["policy_version"],
         )
 
-    def _deserialize_code(self, digest: str, raw: Any) -> _AuthCodeRecord:
+    def _deserialize_code(self, digest: str, raw: Any) -> tuple[_AuthCodeRecord, int]:
         _validate_digest_hex(digest, "code_digest")
         obj = _validate_exact_keys(raw, _CODE_KEYS, "auth code record")
         cid = _validate_client_id(obj["client_id"])
@@ -402,16 +475,22 @@ class DurableOAuthStore:
         used = obj["used"]
         if type(used) is not bool:
             raise OAuthError("corrupt_state", "code.used must be a boolean")
-        return _AuthCodeRecord(
-            client_id=cid,
-            redirect_uri=redirect_uri,
-            code_challenge=challenge,
-            scopes=scopes,
-            expires_at=expires_at,
-            used=used,
+        policy_version = obj["policy_version"]
+        if type(policy_version) is not int or policy_version <= 0:
+            raise OAuthError("corrupt_state", "code.policy_version must be a positive integer")
+        return (
+            _AuthCodeRecord(
+                client_id=cid,
+                redirect_uri=redirect_uri,
+                code_challenge=challenge,
+                scopes=scopes,
+                expires_at=expires_at,
+                used=used,
+            ),
+            policy_version,
         )
 
-    def _deserialize_family(self, fid_key: str, raw: Any) -> _TokenFamily:
+    def _deserialize_family(self, fid_key: str, raw: Any) -> tuple[_TokenFamily, int, bool]:
         obj = _validate_exact_keys(raw, _FAMILY_KEYS, "token family")
         fid = obj["family_id"]
         if type(fid) is not str or not fid or fid != fid_key:
@@ -431,6 +510,9 @@ class DurableOAuthStore:
             raise OAuthError("corrupt_state", "family token expiry exceeds absolute_expires_at")
         active_at = _validate_digest_hex(obj["active_access_sha256"], "active_access_sha256")
         active_rt = _validate_digest_hex(obj["active_refresh_sha256"], "active_refresh_sha256")
+        access_active = obj["access_active"]
+        if type(access_active) is not bool:
+            raise OAuthError("corrupt_state", "family.access_active must be a boolean")
         rotated_raw = obj["rotated_refresh_sha256s"]
         if not isinstance(rotated_raw, list):
             raise OAuthError("corrupt_state", "rotated_refresh_sha256s must be a list")
@@ -448,25 +530,34 @@ class DurableOAuthStore:
         reuse_detected = obj["reuse_detected"]
         if type(revoked) is not bool or type(reuse_detected) is not bool:
             raise OAuthError("corrupt_state", "family revocation flags must be booleans")
-        return _TokenFamily(
-            family_id=fid,
-            client_id=cid,
-            scopes=scopes,
-            created_at=created_at,
-            absolute_expires_at=abs_exp,
-            active_access_sha256=active_at,
-            access_expires_at=access_exp,
-            active_refresh_sha256=active_rt,
-            refresh_expires_at=refresh_exp,
-            rotated_refresh_sha256s=rotated,
-            revoked=revoked,
-            reuse_detected=reuse_detected,
+        policy_version = obj["policy_version"]
+        if type(policy_version) is not int or policy_version <= 0:
+            raise OAuthError("corrupt_state", "family.policy_version must be a positive integer")
+        return (
+            _TokenFamily(
+                family_id=fid,
+                client_id=cid,
+                scopes=scopes,
+                created_at=created_at,
+                absolute_expires_at=abs_exp,
+                active_access_sha256=active_at,
+                access_expires_at=access_exp,
+                active_refresh_sha256=active_rt,
+                refresh_expires_at=refresh_exp,
+                rotated_refresh_sha256s=rotated,
+                revoked=revoked,
+                reuse_detected=reuse_detected,
+            ),
+            policy_version,
+            access_active,
         )
 
-    def _load_unlocked(self) -> _StoreState:
+    def _load_unlocked(self, now: float) -> _StoreState:
         if self._path.is_symlink():
             raise OAuthError("corrupt_state", "symlink refused for OAuth store")
         if not self._path.exists():
+            if self._initialized:
+                raise OAuthError("corrupt_state", "previously initialized OAuth store is missing")
             return self._empty_state()
         raw = _read_regular_private_bytes(self._path)
         try:
@@ -483,6 +574,8 @@ class DurableOAuthStore:
         doc = _validate_exact_keys(doc, _TOP_LEVEL_KEYS, "OAuth store")
         if doc["schema"] != OAUTH_STORE_SCHEMA:
             raise OAuthError("corrupt_state", "unsupported OAuth store schema")
+        if doc["bootstrapped"] is not True:
+            raise OAuthError("corrupt_state", "missing or invalid bootstrap marker in OAuth store")
         _validate_finite_float(doc["updated_at"], "updated_at")
         for field_name in ("access_ttl_s", "refresh_ttl_s", "max_family_lifetime_s"):
             _validate_finite_positive(doc[field_name], field_name)
@@ -511,19 +604,33 @@ class DurableOAuthStore:
             cid: self._deserialize_policy(cid, pol)
             for cid, pol in raw_clients.items()
         }
-        codes = {
-            digest: self._deserialize_code(digest, rec)
-            for digest, rec in raw_codes.items()
-        }
-        families = {
-            fid: self._deserialize_family(fid, fam)
-            for fid, fam in raw_families.items()
-        }
+        codes: dict[str, _AuthCodeRecord] = {}
+        code_policy_versions: dict[str, int] = {}
+        for digest, rec in raw_codes.items():
+            code_obj, code_ver = self._deserialize_code(digest, rec)
+            codes[digest] = code_obj
+            code_policy_versions[digest] = code_ver
 
+        families: dict[str, _TokenFamily] = {}
+        family_policy_versions: dict[str, int] = {}
+        family_access_active: dict[str, bool] = {}
+        for fid, fam in raw_families.items():
+            fam_obj, fam_ver, access_active = self._deserialize_family(fid, fam)
+            families[fid] = fam_obj
+            family_policy_versions[fid] = fam_ver
+            family_access_active[fid] = access_active
+
+        # Rebuild access_index using explicit access_active status AND current clock.
         access_index: dict[str, str] = {}
         refresh_index: dict[str, str] = {}
         for fid, fam in families.items():
-            if not fam.revoked:
+            is_access_live = (
+                not fam.revoked
+                and family_access_active[fid]
+                and now < fam.access_expires_at
+                and now < fam.absolute_expires_at
+            )
+            if is_access_live:
                 if fam.active_access_sha256 in access_index:
                     raise OAuthError("corrupt_state", "duplicate active_access_sha256 across families")
                 access_index[fam.active_access_sha256] = fid
@@ -535,17 +642,22 @@ class DurableOAuthStore:
                     raise OAuthError("corrupt_state", "duplicate rotated_refresh_sha256 across families")
                 refresh_index[old_rt] = fid
 
+        self._initialized = True
         return _StoreState(
             clients=clients,
             codes=codes,
             families=families,
             access_index=access_index,
             refresh_index=refresh_index,
+            code_policy_versions=code_policy_versions,
+            family_policy_versions=family_policy_versions,
+            family_access_active=family_access_active,
         )
 
     def _save_unlocked(self, state: _StoreState, now: float) -> None:
         payload = {
             "schema": OAUTH_STORE_SCHEMA,
+            "bootstrapped": True,
             "updated_at": round(now, 6),
             "access_ttl_s": self._access_ttl_s,
             "refresh_ttl_s": self._refresh_ttl_s,
@@ -560,6 +672,7 @@ class DurableOAuthStore:
                     "redirect_uris": list(pol.redirect_uris),
                     "allowed_scopes": list(pol.allowed_scopes),
                     "allow_admin": pol.allow_admin,
+                    "policy_version": pol.policy_version,
                 }
                 for cid, pol in sorted(state.clients.items())
             },
@@ -571,6 +684,7 @@ class DurableOAuthStore:
                     "scopes": list(rec.scopes),
                     "expires_at": rec.expires_at,
                     "used": rec.used,
+                    "policy_version": state.code_policy_versions.get(digest, 1),
                 }
                 for digest, rec in sorted(state.codes.items())
             },
@@ -583,11 +697,15 @@ class DurableOAuthStore:
                     "absolute_expires_at": fam.absolute_expires_at,
                     "active_access_sha256": fam.active_access_sha256,
                     "access_expires_at": fam.access_expires_at,
+                    "access_active": bool(
+                        state.family_access_active.get(fid, not fam.revoked)
+                    ),
                     "active_refresh_sha256": fam.active_refresh_sha256,
                     "refresh_expires_at": fam.refresh_expires_at,
                     "rotated_refresh_sha256s": sorted(fam.rotated_refresh_sha256s),
                     "revoked": fam.revoked,
                     "reuse_detected": fam.reuse_detected,
+                    "policy_version": state.family_policy_versions.get(fid, 1),
                 }
                 for fid, fam in sorted(state.families.items())
             },
@@ -599,12 +717,14 @@ class DurableOAuthStore:
             atomic_write_bytes(self._path, data, mode=0o600, refuse_symlink=True, fsync_dir_after=True)
         except RelayError as exc:
             raise OAuthError("server_error", f"atomic write failed: {exc.code}") from exc
+        self._initialized = True
 
     def _transact(self, fn: Callable[[_StoreState, float], Any], *, persist: bool = True) -> Any:
-        now = self._now()
         with self._thread_lock:
             with self._lock_context():
-                state = self._load_unlocked()
+                # Sample wall clock strictly INSIDE the acquired lock.
+                now = self._now()
+                state = self._load_unlocked(now)
                 try:
                     result = fn(state, now)
                 except _PersistAndRaise as sentinel:
@@ -623,8 +743,16 @@ class DurableOAuthStore:
         allow_admin: bool = False,
         replace: bool = False,
     ) -> ClientPolicy:
-        """Persist a server-derived client policy in the durable registry."""
-        policy = _build_client_policy(
+        """Persist a server-derived client policy in the durable registry.
+
+        When ``replace=True`` updates an existing client:
+        - ``policy_version`` is incremented monotonically.
+        - All prior unused authorization codes for that client are marked ``used=True``.
+        - All prior token families for that client are revoked (``access_active=False``
+          and removed from ``access_index``) while retaining refresh replay history
+          through ``absolute_expires_at``.
+        """
+        base_policy = _build_client_policy(
             client_id=client_id,
             redirect_uris=redirect_uris,
             allowed_scopes=allowed_scopes,
@@ -632,10 +760,28 @@ class DurableOAuthStore:
         )
 
         def _op(state: _StoreState, _now: float) -> ClientPolicy:
-            if policy.client_id in state.clients and not replace:
-                raise OAuthError("invalid_client", f"client_id already registered: {policy.client_id}")
-            if policy.client_id not in state.clients and len(state.clients) >= self._max_clients:
+            existing = state.clients.get(base_policy.client_id)
+            if existing is not None and not replace:
+                raise OAuthError("invalid_client", f"client_id already registered: {base_policy.client_id}")
+            if existing is None and len(state.clients) >= self._max_clients:
                 raise OAuthError("server_error", "client registry capacity exceeded")
+            if existing is not None:
+                policy = ClientPolicy(
+                    client_id=base_policy.client_id,
+                    redirect_uris=base_policy.redirect_uris,
+                    allowed_scopes=base_policy.allowed_scopes,
+                    allow_admin=base_policy.allow_admin,
+                    policy_version=existing.policy_version + 1,
+                )
+                # Explicitly invalidate all prior grants issued under the older generation.
+                for rec in state.codes.values():
+                    if rec.client_id == policy.client_id:
+                        rec.used = True
+                for fam in state.families.values():
+                    if fam.client_id == policy.client_id:
+                        self._revoke_family(state, fam)
+            else:
+                policy = base_policy
             state.clients[policy.client_id] = policy
             return policy
 
@@ -720,6 +866,7 @@ class DurableOAuthStore:
                 scopes=norm_scopes,
                 expires_at=round(now + code_ttl, 6),
             )
+            state.code_policy_versions[code_digest] = policy.policy_version
             return raw_code
 
         return self._transact(_op)
@@ -761,6 +908,16 @@ class DurableOAuthStore:
             if not verify_code_challenge(code_verifier, record.code_challenge, method="S256"):
                 raise _PersistAndRaise(OAuthError("invalid_grant", "PKCE S256 verification failed"))
 
+            policy = state.clients.get(record.client_id)
+            code_version = state.code_policy_versions.get(code_digest, 1)
+            if (
+                policy is None
+                or policy.policy_version != code_version
+                or record.redirect_uri not in policy.redirect_uris
+                or not _scopes_allowed_by_policy(record.scopes, policy)
+            ):
+                raise _PersistAndRaise(OAuthError("invalid_grant", "client policy changed; re-authenticate"))
+
             family_id = f"fam_{secrets.token_urlsafe(12)}"
             access_token = secrets.token_urlsafe(32)
             refresh_token = secrets.token_urlsafe(32)
@@ -783,6 +940,8 @@ class DurableOAuthStore:
                 rotated_refresh_sha256s=set(),
             )
             state.families[family_id] = family
+            state.family_policy_versions[family_id] = policy.policy_version
+            state.family_access_active[family_id] = True
             state.access_index[access_digest] = family_id
             state.refresh_index[refresh_digest] = family_id
             expires_in = max(0, int(access_expires_at - now))
@@ -826,6 +985,15 @@ class DurableOAuthStore:
                 raise _PersistAndRaise(
                     OAuthError("refresh_token_reused", "refresh token mismatch; family revoked")
                 )
+            policy = state.clients.get(family.client_id)
+            fam_version = state.family_policy_versions.get(family_id, 1)
+            if (
+                policy is None
+                or policy.policy_version != fam_version
+                or not _scopes_allowed_by_policy(family.scopes, policy)
+            ):
+                self._revoke_family(state, family)
+                raise _PersistAndRaise(OAuthError("invalid_grant", "client policy changed; re-authenticate"))
             if len(family.rotated_refresh_sha256s) >= self._max_rotations_per_family:
                 raise OAuthError(
                     "invalid_grant",
@@ -848,6 +1016,7 @@ class DurableOAuthStore:
             family.access_expires_at = min(round(now + self._access_ttl_s, 6), family.absolute_expires_at)
             family.active_refresh_sha256 = new_refresh_digest
             family.refresh_expires_at = min(round(now + self._refresh_ttl_s, 6), family.absolute_expires_at)
+            state.family_access_active[family_id] = True
 
             state.access_index[new_access_digest] = family_id
             state.refresh_index[new_refresh_digest] = family_id
@@ -878,12 +1047,20 @@ class DurableOAuthStore:
             if family_id is None:
                 raise OAuthError("invalid_token", "unknown access_token")
             family = state.families[family_id]
-            if family.revoked:
+            if family.revoked or not state.family_access_active.get(family_id, False):
                 raise OAuthError("invalid_token", "token family is revoked")
             if not hmac.compare_digest(digest, family.active_access_sha256):
                 raise OAuthError("invalid_token", "access_token has been superseded")
             if now >= family.access_expires_at or now >= family.absolute_expires_at:
                 raise OAuthError("invalid_token", "access_token expired")
+            policy = state.clients.get(family.client_id)
+            fam_version = state.family_policy_versions.get(family_id, 1)
+            if (
+                policy is None
+                or policy.policy_version != fam_version
+                or not _scopes_allowed_by_policy(family.scopes, policy)
+            ):
+                raise OAuthError("invalid_token", "client policy changed; re-authenticate")
             if required_scopes is not None:
                 req = set(validate_scopes(required_scopes, allow_admin=True))
                 if not req.issubset(set(family.scopes)):
@@ -893,6 +1070,7 @@ class DurableOAuthStore:
                 "family_id": family.family_id,
                 "client_id": family.client_id,
                 "scopes": family.scopes,
+                "policy_version": fam_version,
             }
 
         return self._transact(_op, persist=False)
@@ -920,6 +1098,8 @@ class DurableOAuthStore:
                 "scopes": family.scopes,
                 "revoked": family.revoked,
                 "reuse_detected": family.reuse_detected,
+                "access_active": bool(state.family_access_active.get(family_id, False)),
+                "policy_version": state.family_policy_versions.get(family_id, 1),
                 "rotated_count": len(family.rotated_refresh_sha256s),
                 "max_rotations": self._max_rotations_per_family,
                 "absolute_expires_at": family.absolute_expires_at,
