@@ -23,7 +23,7 @@ Detailed release logs live in GitBook (`TJYWvAvxCyquoBTc5kVY`, synced via GM Dot
 | `#450` | Durable atomic `oauth_store.py` & HMAC `admission_authority.py` seam (`540/540`) | `0adfb21a` | `success` (5/5) |
 | `#451` | Exact-match `rollout_verifier.py` + 31 unit tests (`571/571`) | `b8ebb89b` | `success` (5/5) |
 | `#452` | Closed both `#450` TR findings in `admission_authority.py` & `oauth_store.py` v2 | `3ec6e192` | `success` (5/5) |
-| `#453` | Wire `rollout_verifier.py` into `docs/plex-pc-rollout.md` + cross-module E2E suite (`test_crewstew_integration_e2e.py`) | current PR | pending CI |
+| `#454` | Wire `rollout_verifier.py` into `docs/plex-pc-rollout.md` + cross-module E2E suite (`test_crewstew_integration_e2e.py`) | `9516817d` | `success` (5/5, `582/582`) |
 
 ## A. Production Cutover & Agent Relay Retirement Gate
 
