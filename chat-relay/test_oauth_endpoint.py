@@ -411,22 +411,26 @@ class OAuthEndpointHTTPTests(unittest.TestCase):
             fam_id = str(ex_payload["family_id"])
             access_token = str(ex_payload["access_token"])
 
-            # Wrong client_id cannot revoke another client's family.
+            # Public /oauth/revoke refuses raw family_id mutation (operator-only).
             bad_rev = urlencode({"family_id": fam_id, "client_id": "attacker"}).encode("utf-8")
-            st, _, hdrs = _http_request(
+            st, err_payload, hdrs = _http_request(
                 h.host, h.port, "POST", "/oauth/revoke", body=bad_rev, headers={"Content-Type": _FORM_CT}
             )
-            self.assertEqual(st, 401)
+            self.assertEqual(st, 400)
+            self.assertEqual(err_payload["error_code"], "FAMILY_REVOKE_REQUIRES_OPERATOR_AUTH")
             _assert_security_headers(self, hdrs)
 
-            # Matching client_id revokes cleanly.
+            # Even with matching client_id, public /oauth/revoke refuses family_id.
             ok_rev = urlencode({"family_id": fam_id, "client_id": _CLIENT_ID}).encode("utf-8")
-            st, rev_payload, hdrs = _http_request(
+            st, err_payload2, hdrs = _http_request(
                 h.host, h.port, "POST", "/oauth/revoke", body=ok_rev, headers={"Content-Type": _FORM_CT}
             )
-            self.assertEqual(st, 200)
+            self.assertEqual(st, 400)
+            self.assertEqual(err_payload2["error_code"], "FAMILY_REVOKE_REQUIRES_OPERATOR_AUTH")
             _assert_security_headers(self, hdrs)
-            self.assertTrue(rev_payload["revoked"])
+
+            # Operator-only store method revokes the family cleanly.
+            self.assertTrue(self.store.revoke_family(fam_id))
             with self.assertRaises(OAuthError):
                 self.store.verify_access_token(access_token)
 
@@ -511,7 +515,7 @@ class OAuthEndpointHTTPTests(unittest.TestCase):
             self.assertEqual(st, 400)
             _assert_security_headers(self, hdrs)
 
-            # Authorized RFC 7009 token revoke -> 200 revoked=True.
+            # Authorized RFC 7009 token revoke -> uniform 200 {"status": "OK"} (no revoked differential).
             st, rev, hdrs = _http_request(
                 h.host,
                 h.port,
@@ -524,11 +528,12 @@ class OAuthEndpointHTTPTests(unittest.TestCase):
             )
             self.assertEqual(st, 200)
             _assert_security_headers(self, hdrs)
-            self.assertTrue(rev["revoked"])
+            self.assertEqual(rev, {"status": "OK"})
+            self.assertNotIn("revoked", rev)
             with self.assertRaises(OAuthError):
                 self.store.verify_access_token(access_tok)
 
-            # Repeated revoke & unknown token -> 200 revoked=False.
+            # Repeated revoke & unknown token -> identical uniform 200 {"status": "OK"}.
             st, rev2, hdrs = _http_request(
                 h.host,
                 h.port,
@@ -539,9 +544,10 @@ class OAuthEndpointHTTPTests(unittest.TestCase):
             )
             self.assertEqual(st, 200)
             _assert_security_headers(self, hdrs)
-            self.assertFalse(rev2["revoked"])
+            self.assertEqual(rev2, {"status": "OK"})
+            self.assertNotIn("revoked", rev2)
 
-            # HEAD and OPTIONS carry full security headers.
+            # HEAD returns empty body with strict security headers; OPTIONS returns 405 with headers.
             conn = http.client.HTTPConnection(h.host, h.port, timeout=5.0)
             try:
                 conn.request("OPTIONS", "/oauth/token")
@@ -549,14 +555,40 @@ class OAuthEndpointHTTPTests(unittest.TestCase):
                 resp.read()
                 self.assertEqual(resp.status, 405)
                 _assert_security_headers(self, {k.lower(): v for k, v in resp.getheaders()})
+                conn.request("HEAD", "/oauth/status")
+                head_resp = conn.getresponse()
+                head_body = head_resp.read()
+                self.assertEqual(head_body, b"")
+                _assert_security_headers(self, {k.lower(): v for k, v in head_resp.getheaders()})
             finally:
                 conn.close()
 
-        # Storage fault during family_status must fail closed (500/503), not 200.
-        orig_family_status = self.store.family_status
-        def _corrupt(_fid: str) -> dict[str, object]:
+            # Duplicate Content-Length headers are rejected with 400 DUPLICATE_CONTENT_LENGTH.
+            import socket
+            raw_req = (
+                f"POST /oauth/revoke HTTP/1.1\r\n"
+                f"Host: {h.host}:{h.port}\r\n"
+                f"Content-Type: {_FORM_CT}\r\n"
+                f"Content-Length: 5\r\n"
+                f"Content-Length: 5\r\n"
+                f"Connection: close\r\n\r\na=b&c"
+            ).encode("ascii")
+            with socket.create_connection((h.host, h.port), timeout=5.0) as sock:
+                sock.sendall(raw_req)
+                raw_resp = b""
+                while True:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        break
+                    raw_resp += chunk
+            self.assertIn(b"400", raw_resp.split(b"\r\n", 1)[0])
+            self.assertIn(b"DUPLICATE_CONTENT_LENGTH", raw_resp)
+
+        # Storage fault during revoke_by_token must fail closed (500/503), not 200.
+        orig_revoke = self.store.revoke_token
+        def _corrupt_revoke(_tok: str, *, client_id: str | None = None, token_type_hint: str | None = None) -> bool:
             raise OAuthError("corrupt_state", "disk corrupt")
-        self.store.family_status = _corrupt  # type: ignore[method-assign]
+        self.store.revoke_token = _corrupt_revoke  # type: ignore[method-assign]
         try:
             fault_srv = create_oauth_server(self._config(), store=self.store, clock=lambda: self.now)
             with _ServerHarness(fault_srv) as hf:
@@ -565,13 +597,13 @@ class OAuthEndpointHTTPTests(unittest.TestCase):
                     hf.port,
                     "POST",
                     "/oauth/revoke",
-                    body=urlencode({"family_id": "fam_x", "client_id": _CLIENT_ID}).encode("utf-8"),
+                    body=urlencode({"token": "tok_x", "client_id": _CLIENT_ID}).encode("utf-8"),
                     headers={"Content-Type": _FORM_CT},
                 )
                 self.assertGreaterEqual(st, 500)
                 _assert_security_headers(self, hdrs)
         finally:
-            self.store.family_status = orig_family_status  # type: ignore[method-assign]
+            self.store.revoke_token = orig_revoke  # type: ignore[method-assign]
 
         # Missing/unpersisted store fails closed with 503 NOT_READY.
         missing_path = self.root / "missing_oauth.json"

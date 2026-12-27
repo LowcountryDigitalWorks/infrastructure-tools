@@ -507,7 +507,7 @@ class ReceiverEndpointHTTPTests(unittest.TestCase):
         st, pl = fail_service.handle_delivery(headers=self._signed_headers(body), raw_body=body)
         self.assertEqual(st, 200)
         self.assertEqual(pl["stage"], "TERMINAL")
-        self.assertEqual(pl["terminalStatus"], "FAILED")
+        self.assertEqual(pl["terminalStatus"], "UNCERTAIN")
 
 
     def test_explicit_reply_delivery_and_uncertain_dispatch_exception(self) -> None:
@@ -543,9 +543,82 @@ class ReceiverEndpointHTTPTests(unittest.TestCase):
             )
             self.assertEqual(status, 200)
             self.assertEqual(payload["stage"], STAGE_TERMINAL)
-            self.assertEqual(payload["terminalStatus"], "FAILED")
+            self.assertEqual(payload["terminalStatus"], "UNCERTAIN")
             self.assertEqual(payload["dispatchOutcome"], "UNCERTAIN")
             self.assertFalse(payload["replyDelivered"])
+
+
+class TestTR460ReceiverRegressions(unittest.TestCase):
+    def setUp(self) -> None:
+        self._td = tempfile.TemporaryDirectory()
+        self.root = Path(self._td.name)
+        self.now_value = 1700000000.0
+        self.secret = "s" * 32
+
+    def tearDown(self) -> None:
+        self._td.cleanup()
+
+    def _cfg(self) -> ReceiverEndpointConfig:
+        return ReceiverEndpointConfig(
+            enabled=True,
+            hmac_secret=self.secret,
+            correlation_path=self.root / "corr.json",
+            admission_path=self.root / "adm.json",
+            admission_master_secret=b"a" * 32,
+            auto_issue_admission=True,
+        )
+
+    def _signed(self, body: bytes) -> dict[str, str]:
+        return {
+            "Content-Type": "application/json",
+            DEFAULT_HMAC_HEADER: compute_stripe_style_signature(body, self.secret, int(self.now_value)),
+        }
+
+    def test_ensure_persisted_refuses_recreate_and_health_fails_closed(self) -> None:
+        cfg = self._cfg()
+        svc = ReceiverEndpointService(cfg, clock=lambda: self.now_value)
+        body = _encode(_make_envelope(seq=1, message_id="m-1"))
+        st, _ = svc.handle_delivery(headers=self._signed(body), raw_body=body)
+        self.assertEqual(st, 200)
+        self.assertTrue(cfg.correlation_path.exists())
+
+        # Delete correlation store after initialization: must NOT recreate, /health must fail closed.
+        cfg.correlation_path.unlink()
+        with self.assertRaises(RelayError) as ctx:
+            svc.correlation_store.ensure_persisted()
+        self.assertEqual(ctx.exception.status, 503)
+        self.assertEqual(ctx.exception.code, "CORRELATION_STORE_MISSING")
+        self.assertFalse(cfg.correlation_path.exists())
+
+        h = svc.health_payload()
+        self.assertFalse(h["ready"])
+        self.assertFalse(h["persisted"])
+        self.assertFalse(h["lineageBound"])
+        self.assertEqual(h["status"], "DEGRADED")
+
+        # Corrupt file must also fail /health closed.
+        cfg.correlation_path.write_text("{not-valid-json", encoding="utf-8")
+        h2 = svc.health_payload()
+        self.assertFalse(h2["ready"])
+        self.assertEqual(h2["status"], "DEGRADED")
+
+    def test_none_callback_and_restart_replay_persist_uncertain(self) -> None:
+        cfg = self._cfg()
+        svc = ReceiverEndpointService(cfg, dispatch_fn=lambda _env: None, clock=lambda: self.now_value)
+        body = _encode(_make_envelope(seq=2, message_id="m-2"))
+        st, pl = svc.handle_delivery(headers=self._signed(body), raw_body=body)
+        self.assertEqual(st, 200)
+        self.assertEqual(pl["terminalStatus"], "UNCERTAIN")
+        self.assertEqual(pl["dispatchOutcome"], "UNCERTAIN")
+        self.assertFalse(pl["replyDelivered"])
+
+        # Restart service on the same persisted files and replay duplicate.
+        svc2 = ReceiverEndpointService(cfg, dispatch_fn=lambda _env: {"status": "COMPLETED", "reply_delivered": True}, clock=lambda: self.now_value)
+        st2, pl2 = svc2.handle_delivery(headers=self._signed(body), raw_body=body)
+        self.assertEqual(st2, 200)
+        self.assertTrue(pl2["duplicate"])
+        self.assertEqual(pl2["terminalStatus"], "UNCERTAIN")
+        self.assertEqual(pl2["dispatchOutcome"], "UNCERTAIN")
 
 
 if __name__ == "__main__":

@@ -366,11 +366,13 @@ class TestCLI(unittest.TestCase):
                         "--format", "json",
                     ]
                 )
-            self.assertEqual(rc, 0, buf.getvalue())
+            self.assertEqual(rc, 2, buf.getvalue())
             out = json.loads(buf.getvalue())
             self.assertTrue(out["ok"])
-            self.assertTrue(out["complete_bundle"])
-            self.assertFalse(out["partial"])
+            self.assertEqual(out["status"], "PASS_PARTIAL")
+            self.assertFalse(out["complete_bundle"])
+            self.assertTrue(out["partial"])
+            self.assertEqual(out["external_proof_required"], ["process_socket_absence"])
             self.assertEqual(len(out["checks"]), 3)
 
             # Corrupt env file -> exit 1
@@ -440,6 +442,51 @@ class TestTR451Regressions(unittest.TestCase):
         health = json.dumps({"ok": True, "status": "READY_READ_ONLY", "wake_authority": "NONE"})
         res = rv.verify_health_json(health, disposition="stopped")
         self.assertFalse(res.ok)
+
+
+class TestTR460Regressions(unittest.TestCase):
+    def test_identity_only_passes_full_regardless_of_active_state(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            unit_p = Path(td) / "unit.txt"
+            exp_p = Path(td) / "expect.json"
+            unit_p.write_text(
+                "\n".join([
+                    "Id=ldw-relay-server.service",
+                    "FragmentPath=/home/ldw/.config/systemd/user/ldw-relay-server.service",
+                    "ActiveState=active",
+                    "SubState=running",
+                    "UnitFileState=enabled",
+                    "WorkingDirectory=/opt/ldw/infrastructure-tools",
+                    "User=ldw",
+                    f"ExecStart={{ path={LINUX_EXEC_ARGV[0]} ; argv[]={' '.join(LINUX_EXEC_ARGV)} ; }}",
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            exp_p.write_text(
+                json.dumps({
+                    "id": "ldw-relay-server.service",
+                    "fragment_path": "/home/ldw/.config/systemd/user/ldw-relay-server.service",
+                    "working_directory": "/opt/ldw/infrastructure-tools",
+                    "user": "ldw",
+                    "exec_argv": LINUX_EXEC_ARGV,
+                    "pinned_checkout": "/opt/ldw/infrastructure-tools",
+                }),
+                encoding="utf-8",
+            )
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = rv.main([
+                    "--platform", "linux",
+                    "--disposition", "identity_only",
+                    "--check-unit", str(unit_p),
+                    "--expect-json", str(exp_p),
+                    "--format", "json",
+                ])
+            self.assertEqual(rc, 0, buf.getvalue())
+            out = json.loads(buf.getvalue())
+            self.assertEqual(out["status"], "PASS_FULL")
+            self.assertTrue(out["complete_bundle"])
+            self.assertFalse(out["partial"])
 
 
 if __name__ == "__main__":

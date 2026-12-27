@@ -151,6 +151,7 @@ class TestControlPanelPage(unittest.TestCase):
                 "indexStats": {
                     "registered_clients": 2,
                     "unrevoked_families": 0,
+                    "retained_unrevoked_families": 1,
                     "revoked_families": 1,
                     "total_families": 1,
                     "reuse_revoked_families": 1,
@@ -160,10 +161,35 @@ class TestControlPanelPage(unittest.TestCase):
         )
         self.assertEqual(page.count(">UNKNOWN</span>"), 2)
         self.assertIn("Registered clients", page)
-        self.assertIn("Active (unrevoked) sessions", page)
+        self.assertIn("Live sessions", page)
+        self.assertIn("Retained unrevoked families", page)
+        self.assertIn("UNKNOWN (contradiction)", page)
+        self.assertNotIn(">Ready</span><span class='crewstew-v'>True", page)
         self.assertIn("Revoked families", page)
         self.assertIn("Retained families", page)
         self.assertIn("Revocations (process)", page)
+
+
+class TestTR460FreshnessFraming(unittest.TestCase):
+    def test_last_accepted_fresh_stale_and_unknown_age(self) -> None:
+        fresh = cpp.render_control_panel_section(
+            receiver={"status": "OK", "ready": True, "enabled": True, "persisted": True, "lastAcceptedAt": 1000.0},
+            observed_at=1060.0,
+            stale_after_s=3600.0,
+        )
+        self.assertIn("fresh, 60s ago", fresh)
+
+        stale = cpp.render_control_panel_section(
+            receiver={"status": "OK", "ready": True, "enabled": True, "persisted": True, "lastAcceptedAt": 1000.0},
+            observed_at=5000.0,
+            stale_after_s=3600.0,
+        )
+        self.assertIn("stale, 4000s ago", stale)
+
+        unknown = cpp.render_control_panel_section(
+            receiver={"status": "OK", "ready": True, "enabled": True, "persisted": True, "lastAcceptedAt": 1000.0},
+        )
+        self.assertIn("age unknown", unknown)
 
 
 if __name__ == "__main__":

@@ -579,5 +579,50 @@ class TestDurableOAuthStore(unittest.TestCase):
                 self.assertEqual(ctx.exception.code, "corrupt_state")
 
 
+class TestTR460LiveSessionStats(unittest.TestCase):
+    def test_live_sessions_excludes_expired_grants_while_retained_counts_them(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            now_box = [1000.0]
+            store_path = Path(td) / "oauth_store.json"
+            store = DurableOAuthStore(
+                store_path,
+                clock=lambda: now_box[0],
+                access_ttl_s=60,
+                refresh_ttl_s=120,
+                max_family_lifetime_s=180,
+            )
+            store.register_client(
+                client_id="client-live",
+                redirect_uris=["https://example.com/cb"],
+                allowed_scopes=["relay:read"],
+            )
+            verifier = oauth_pkce.generate_code_verifier()
+            challenge = oauth_pkce.derive_code_challenge(verifier)
+            code = store.issue_authorization_code(
+                client_id="client-live",
+                redirect_uri="https://example.com/cb",
+                scopes=["relay:read"],
+                code_challenge=challenge,
+                code_challenge_method="S256",
+            )
+            store.exchange_authorization_code(
+                code=code,
+                client_id="client-live",
+                redirect_uri="https://example.com/cb",
+                code_verifier=verifier,
+            )
+            now_box[0] = 1010.0
+            active_stats = store.index_stats()
+            self.assertEqual(active_stats["live_sessions"], 1)
+            self.assertEqual(active_stats["unrevoked_families"], 1)
+            self.assertEqual(active_stats["retained_unrevoked_families"], 1)
+
+            now_box[0] = 2000.0
+            expired_stats = store.index_stats()
+            self.assertEqual(expired_stats["live_sessions"], 0)
+            self.assertEqual(expired_stats["unrevoked_families"], 0)
+            self.assertEqual(expired_stats["retained_unrevoked_families"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()
