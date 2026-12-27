@@ -27,12 +27,13 @@ class TestControlPanelPage(unittest.TestCase):
             cpp.CONTROL_PANEL_PAGE_CSS.count("}"),
         )
 
-    def test_renders_all_seven_exact_recovery_states_with_guidance(self) -> None:
+    def test_renders_all_eight_exact_recovery_states_with_guidance(self) -> None:
         expected_states = (
             rc.RECOVERY_PRE_DISPATCH_ROLLBACK,
             rc.RECOVERY_POST_DISPATCH_PENDING,
             rc.RECOVERY_POST_DISPATCH_IN_FLIGHT,
             rc.RECOVERY_POST_DISPATCH_TERMINAL,
+            rc.RECOVERY_POST_DISPATCH_UNCERTAIN,
             rc.RECOVERY_TOMBSTONED_HOLD,
             rc.RECOVERY_HORIZON_EXPIRED_HOLD,
             rc.RECOVERY_HISTORY_EXHAUSTED_HOLD,
@@ -40,7 +41,7 @@ class TestControlPanelPage(unittest.TestCase):
         self.assertEqual(cpp.RECOVERY_STATES, expected_states)
         page = cpp.render_control_panel_page(
             recovery={
-                "active_state": rc.RECOVERY_POST_DISPATCH_PENDING,
+                "active_state": rc.RECOVERY_POST_DISPATCH_UNCERTAIN,
                 "counts": {st: idx for idx, st in enumerate(expected_states)},
             },
             disclosure_open=True,
@@ -49,9 +50,10 @@ class TestControlPanelPage(unittest.TestCase):
             with self.subTest(state=st):
                 self.assertIn(st, page)
         self.assertIn("not implied as success", page)
+        self.assertIn("authenticated monotonic evidence", page)
         self.assertIn("authenticated durable admission authority", page)
         self.assertIn("Tracked states", page)
-        self.assertIn(">21<", page)
+        self.assertIn(">28<", page)
 
     def test_redacts_secrets_and_supports_receiver_endpoint_camelcase(self) -> None:
         secret_values = (

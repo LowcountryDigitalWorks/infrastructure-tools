@@ -658,14 +658,33 @@ class TestTR460ReceiverRegressions(unittest.TestCase):
         self.assertEqual(ctx.exception.status, 409)
         self.assertEqual(ctx.exception.code, "CORRELATION_UNCERTAIN_REQUIRES_RECONCILIATION")
 
-        # Clock regression during reconciliation must fail closed.
+        # Forged/freeform-only authority label without valid HMAC evidence must fail closed.
+        with self.assertRaises(RelayError) as ctx_auth:
+            svc.reconcile_uncertain_event(
+                event_id,
+                resolved_status="COMPLETED",
+                authority_id="operator:eddie",
+                evidence_mac="0" * 64,
+                reply_delivered=False,
+            )
+        self.assertEqual(ctx_auth.exception.status, 403)
+        self.assertEqual(ctx_auth.exception.code, "CORRELATION_RECONCILIATION_UNAUTHENTICATED")
+
+        # Clock regression during reconciliation must fail closed even with valid MAC.
         earlier = self.now_value - 10.0
         svc_back = ReceiverEndpointService(cfg, clock=lambda: earlier)
+        mac_back = svc_back.compute_reconciliation_evidence_mac(
+            event_id,
+            resolved_status="COMPLETED",
+            authority_id="operator:eddie",
+            reply_delivered=False,
+        )
         with self.assertRaises(RelayError) as ctx2:
             svc_back.reconcile_uncertain_event(
                 event_id,
                 resolved_status="COMPLETED",
                 authority_id="operator:eddie",
+                evidence_mac=mac_back,
                 reply_delivered=False,
             )
         self.assertEqual(ctx2.exception.status, 409)
@@ -674,10 +693,17 @@ class TestTR460ReceiverRegressions(unittest.TestCase):
         # Authenticated monotonic reconciliation WITHOUT reply_delivered leaves stage at TERMINAL.
         later = self.now_value + 5.0
         svc_ok = ReceiverEndpointService(cfg, clock=lambda: later)
+        mac_ok = svc_ok.compute_reconciliation_evidence_mac(
+            event_id,
+            resolved_status="COMPLETED",
+            authority_id="operator:eddie",
+            reply_delivered=False,
+        )
         res = svc_ok.reconcile_uncertain_event(
             event_id,
             resolved_status="COMPLETED",
             authority_id="operator:eddie",
+            evidence_mac=mac_ok,
             reply_delivered=False,
         )
         self.assertEqual(res["status"], "RECONCILED")
@@ -685,15 +711,71 @@ class TestTR460ReceiverRegressions(unittest.TestCase):
         self.assertEqual(res["terminalStatus"], "COMPLETED")
         self.assertFalse(res["replyDelivered"])
 
-        # Second reconciliation must be refused (monotonic, no regression).
+        # MAC bound to reply_delivered=False cannot be replayed with reply_delivered=True.
+        # And second reconciliation must be refused (monotonic, no regression).
+        mac_failed = svc_ok.compute_reconciliation_evidence_mac(
+            event_id,
+            resolved_status="FAILED",
+            authority_id="operator:eddie",
+            reply_delivered=False,
+        )
         with self.assertRaises(RelayError) as ctx3:
             svc_ok.reconcile_uncertain_event(
                 event_id,
                 resolved_status="FAILED",
                 authority_id="operator:eddie",
+                evidence_mac=mac_failed,
             )
         self.assertEqual(ctx3.exception.status, 409)
         self.assertEqual(ctx3.exception.code, "CORRELATION_NOT_UNCERTAIN")
+
+    def test_uncertain_atomic_reply_and_reload_envelope_and_unhashable_callback(self) -> None:
+        from receiver_correlation import STAGE_REPLY
+
+        cfg = self._cfg()
+        # Unhashable status returned from callback must map cleanly to UNCERTAIN (never TypeError).
+        svc = ReceiverEndpointService(
+            cfg,
+            dispatch_fn=lambda _env: {"status": ["unhashable"], "reply_delivered": True},
+            clock=lambda: self.now_value,
+        )
+        env = _make_envelope(seq=5, message_id="m-unhashable")
+        body = _encode(env)
+        _parsed_env, event_id, _seq = parse_and_validate_webhook_json(body)
+        st, pl = svc.handle_delivery(headers=self._signed(body), raw_body=body)
+        self.assertEqual(st, 200)
+        self.assertEqual(pl["terminalStatus"], "UNCERTAIN")
+
+        # Atomic reconciliation + STAGE_REPLY commit with bound evidence MAC.
+        later = self.now_value + 10.0
+        svc2 = ReceiverEndpointService(cfg, clock=lambda: later)
+        mac_reply = svc2.compute_reconciliation_evidence_mac(
+            event_id,
+            resolved_status="COMPLETED",
+            authority_id="operator:eddie",
+            reply_delivered=True,
+        )
+        res = svc2.reconcile_uncertain_event(
+            event_id,
+            resolved_status="COMPLETED",
+            authority_id="operator:eddie",
+            evidence_mac=mac_reply,
+            reply_delivered=True,
+        )
+        self.assertEqual(res["stage"], STAGE_REPLY)
+        self.assertEqual(res["terminalStatus"], "COMPLETED")
+        self.assertTrue(res["replyDelivered"])
+
+        # Corrupt persisted reconciled_at > updated_at -> reload must fail closed.
+        raw_doc = json.loads(cfg.correlation_path.read_text(encoding="utf-8"))
+        for rec in raw_doc["records"].values():
+            rec["reconciled_at"] = rec["updated_at"] + 100.0
+        cfg.correlation_path.write_text(json.dumps(raw_doc), encoding="utf-8")
+        cfg.correlation_path.chmod(0o600)
+        with self.assertRaises(RelayError) as ctx:
+            svc2.correlation_store.verify_integrity()
+        self.assertEqual(ctx.exception.status, 400)
+        self.assertEqual(ctx.exception.code, "CORRELATION_RECONCILIATION_INVALID")
 
 
 if __name__ == "__main__":

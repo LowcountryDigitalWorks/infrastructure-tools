@@ -310,18 +310,25 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 
 run_component_verifier() {
   local allow_partial="$1"
-  local out_file="$2"
-  shift 2
+  local require_external="$2"
+  local out_file="$3"
+  shift 3
   local rc=0
   python3 "$VERIFIER" "$@" > "$out_file" || rc=$?
   if [ "$rc" -eq 0 ]; then
     return 0
   fi
   if [ "$rc" -eq 2 ] && [ "$allow_partial" = "1" ]; then
-    python3 - "$out_file" << 'PY'
+    python3 - "$out_file" "$require_external" << 'PY'
 import json, sys
 data = json.load(open(sys.argv[1], encoding="utf-8"))
-if data.get("verdict") == "PASS_PARTIAL" and data.get("external_proof_required"):
+req_ext = sys.argv[2] == "1"
+ext = data.get("external_proof_required")
+if (
+    data.get("ok") is True
+    and data.get("status") == "PASS_PARTIAL"
+    and (not req_ext or (isinstance(ext, list) and len(ext) > 0))
+):
     sys.exit(0)
 sys.exit(2)
 PY
@@ -368,33 +375,39 @@ EOF
 test -f "$EXPECT_WEBHOOK" && cp -f "$EXPECT_WEBHOOK" "$TMP_DIR/expect_webhook.json"
 test -f "$EXPECT_SERVER" && cp -f "$EXPECT_SERVER" "$TMP_DIR/expect_server.json"
 
-# 1. Read-only pre-mutation identity verification BEFORE editing env or stopping/restarting units.
+# 1. Read-only pre-mutation identity verification for BOTH units BEFORE backup, env edit, or stop.
 systemctl --user show "$WEBHOOK_UNIT" \
   -p Id,FragmentPath,ActiveState,SubState,UnitFileState,WorkingDirectory,User,ExecStart \
   > "$TMP_DIR/webhook_unit_pre.txt"
-python3 "$VERIFIER" --platform linux --disposition identity_only \
-  --expect-json "$TMP_DIR/expect_webhook.json" --check-unit "$TMP_DIR/webhook_unit_pre.txt" --json >/dev/null
+run_component_verifier 0 0 "$TMP_DIR/webhook_identity.json" --platform linux --disposition identity_only \
+  --expect-json "$TMP_DIR/expect_webhook.json" --check-unit "$TMP_DIR/webhook_unit_pre.txt" --json
 
-# 2. Backup env file ONLY after pre-mutation webhook unit identity verification passed.
+systemctl --user show "$SERVER_UNIT" \
+  -p Id,FragmentPath,ActiveState,SubState,UnitFileState,WorkingDirectory,User,ExecStart \
+  > "$TMP_DIR/server_unit_pre.txt"
+run_component_verifier 0 0 "$TMP_DIR/server_identity.json" --platform linux --disposition identity_only \
+  --expect-json "$TMP_DIR/expect_server.json" --check-unit "$TMP_DIR/server_unit_pre.txt" --json
+
+# 2. Backup env file ONLY after BOTH pre-mutation unit identity checks passed.
 cp -p "$ENV_FILE" "${ENV_FILE}.rollback.$(date -u +%Y%m%dT%H%M%SZ)"
 chmod 0600 "${ENV_FILE}".rollback.*
 
-# 3. Validate existing env file is canonical (accepting 1 or 0 with component-level PASS_PARTIAL),
+# 3. Validate existing env file is canonical (accepting 1 or 0 with status == "PASS_PARTIAL"),
 # set GROKBOT_WEBHOOK_ENABLED=0, and capture strict --check-config JSON.
-if ! run_component_verifier 1 "$TMP_DIR/env_check.json" --platform linux --check-env "$ENV_FILE" --expected-env-value 1 --json; then
-  run_component_verifier 1 "$TMP_DIR/env_check.json" --platform linux --check-env "$ENV_FILE" --expected-env-value 0 --json
+if ! run_component_verifier 1 0 "$TMP_DIR/env_check.json" --platform linux --check-env "$ENV_FILE" --expected-env-value 1 --json; then
+  run_component_verifier 1 0 "$TMP_DIR/env_check.json" --platform linux --check-env "$ENV_FILE" --expected-env-value 0 --json
 fi
 sed -i 's/^GROKBOT_WEBHOOK_ENABLED=1$/GROKBOT_WEBHOOK_ENABLED=0/' "$ENV_FILE"
 python3 "$WEBHOOK_SCRIPT" --env-file "$ENV_FILE" --check-config > "$TMP_DIR/check_config.json"
 
 # 4. Stop the static oneshot webhook unit and verify exact identity + inactive/dead + env + config.
-# Partial exit 2 (PASS_PARTIAL) is accepted strictly when external_proof_required is set so rollback
-# proceeds to server identity/stop and external socket/process proof.
+# Partial exit 2 (ok=true, status="PASS_PARTIAL") is accepted strictly when external_proof_required
+# is populated so rollback proceeds to server stop and external socket + process absence proof.
 systemctl --user stop "$WEBHOOK_UNIT"
 systemctl --user show "$WEBHOOK_UNIT" \
   -p Id,FragmentPath,ActiveState,SubState,UnitFileState,WorkingDirectory,User,ExecStart \
   > "$TMP_DIR/webhook_unit.txt"
-run_component_verifier 1 "$TMP_DIR/webhook_verify.json" \
+run_component_verifier 1 1 "$TMP_DIR/webhook_verify.json" \
   --platform linux \
   --disposition stopped \
   --expect-json "$TMP_DIR/expect_webhook.json" \
@@ -405,20 +418,13 @@ run_component_verifier 1 "$TMP_DIR/webhook_verify.json" \
   --json
 cat "$TMP_DIR/webhook_verify.json"
 
-# 5. Read-only pre-mutation server identity verification BEFORE disabling/restarting server unit.
-systemctl --user show "$SERVER_UNIT" \
-  -p Id,FragmentPath,ActiveState,SubState,UnitFileState,WorkingDirectory,User,ExecStart \
-  > "$TMP_DIR/server_unit_pre.txt"
-run_component_verifier 0 "$TMP_DIR/server_identity.json" --platform linux --disposition identity_only \
-  --expect-json "$TMP_DIR/expect_server.json" --check-unit "$TMP_DIR/server_unit_pre.txt" --json
-
-# 6. Mutually exclusive server disposition:
+# 5. Mutually exclusive server disposition:
 if [ "$MODE" = "stopped" ]; then
   systemctl --user disable --now "$SERVER_UNIT"
   systemctl --user show "$SERVER_UNIT" \
     -p Id,FragmentPath,ActiveState,SubState,UnitFileState,WorkingDirectory,User,ExecStart \
     > "$TMP_DIR/server_unit.txt"
-  run_component_verifier 1 "$TMP_DIR/server_verify.json" \
+  run_component_verifier 1 1 "$TMP_DIR/server_verify.json" \
     --platform linux \
     --disposition stopped \
     --expect-json "$TMP_DIR/expect_server.json" \
@@ -428,10 +434,20 @@ if [ "$MODE" = "stopped" ]; then
     --check-config "$TMP_DIR/check_config.json" \
     --json
   cat "$TMP_DIR/server_verify.json"
-  # Distinct stopped socket/process absence proof (verify ss exit status independently).
+  # Distinct stopped socket absence proof (fail closed on query errors).
   SS_OUT="$(ss -tlnH 'sport = :8788')"
   if [ -n "$SS_OUT" ]; then
     echo "Port 8788 is still listening after stop" >&2
+    exit 1
+  fi
+  # Explicit process absence proof alongside socket absence (pgrep: 1=absent, 0=found, >=2=error).
+  PROC_RC=0
+  PROC_OUT="$(pgrep -af "$SERVER_SCRIPT|$WEBHOOK_SCRIPT")" || PROC_RC=$?
+  if [ "$PROC_RC" -eq 0 ] || [ -n "$PROC_OUT" ]; then
+    echo "CrewStew relay/webhook process still running after stop: $PROC_OUT" >&2
+    exit 1
+  elif [ "$PROC_RC" -ne 1 ]; then
+    echo "Process absence query failed (pgrep rc=$PROC_RC)" >&2
     exit 1
   fi
 else
@@ -534,26 +550,27 @@ try {
   Copy-Item -LiteralPath $EnvFile -Destination $Backup -Force
   Assert-OwnerOnlyAcl -TargetPath $Backup -IsDirectory $false
 
-  function Invoke-ComponentVerifier([bool]$AllowPartial, [string[]]$VerifierArgs) {
+  function Invoke-ComponentVerifier([bool]$AllowPartial, [bool]$RequireExternalProof, [string[]]$VerifierArgs) {
     $Out = (& py -3.11 $Verifier @VerifierArgs) | Out-String
     $Rc = $LASTEXITCODE
     if ($Rc -eq 0) { return $Out }
     if ($Rc -eq 2 -and $AllowPartial) {
       $Parsed = $Out | ConvertFrom-Json
-      if ($Parsed.verdict -eq "PASS_PARTIAL" -and $Parsed.external_proof_required) {
+      $HasExternal = ($Parsed.external_proof_required -is [array] -and $Parsed.external_proof_required.Count -gt 0)
+      if ($Parsed.ok -eq $true -and $Parsed.status -eq "PASS_PARTIAL" -and (-not $RequireExternalProof -or $HasExternal)) {
         return $Out
       }
     }
     throw "rollout_verifier.py failed closed (rc=$Rc): $Out"
   }
 
-  # 3. Validate canonical key before editing (accepting 1 or 0 with PASS_PARTIAL exit 2),
+  # 3. Validate canonical key before editing (accepting 1 or 0 with ok=true, status=PASS_PARTIAL exit 2),
   # disable dispatch, and re-verify ACL.
   try {
-    Invoke-ComponentVerifier -AllowPartial $true -VerifierArgs @("--platform", "windows", "--check-env", $EnvFile, "--expected-env-value", "1", "--json") | Out-Null
+    Invoke-ComponentVerifier -AllowPartial $true -RequireExternalProof $false -VerifierArgs @("--platform", "windows", "--check-env", $EnvFile, "--expected-env-value", "1", "--json") | Out-Null
   }
   catch {
-    Invoke-ComponentVerifier -AllowPartial $true -VerifierArgs @("--platform", "windows", "--check-env", $EnvFile, "--expected-env-value", "0", "--json") | Out-Null
+    Invoke-ComponentVerifier -AllowPartial $true -RequireExternalProof $false -VerifierArgs @("--platform", "windows", "--check-env", $EnvFile, "--expected-env-value", "0", "--json") | Out-Null
   }
   $Content = (Get-Content -LiteralPath $EnvFile -Raw) -replace '(?m)^GROKBOT_WEBHOOK_ENABLED=1$', 'GROKBOT_WEBHOOK_ENABLED=0'
   Set-Content -LiteralPath $EnvFile -Value $Content -NoNewline -Encoding UTF8
@@ -568,7 +585,7 @@ try {
     Disable-ScheduledTask -TaskName $TaskName -TaskPath $ExpectedTaskPath -ErrorAction Stop | Out-Null
     Stop-ScheduledTask -TaskName $TaskName -TaskPath $ExpectedTaskPath -ErrorAction Stop
     Export-TaskSnapshot -OutPath $TaskSnap
-    $VerifyOut = Invoke-ComponentVerifier -AllowPartial $true -VerifierArgs @(
+    $VerifyOut = Invoke-ComponentVerifier -AllowPartial $true -RequireExternalProof $true -VerifierArgs @(
       "--platform", "windows",
       "--disposition", "stopped",
       "--expect-json", $ExpectPath,
@@ -586,6 +603,17 @@ try {
     })
     if ($AllListen.Count -gt 0) {
       throw "Port 127.0.0.1:8788 is still listening after stop (PID=$($AllListen[0].OwningProcess))"
+    }
+
+    # Explicit process absence proof alongside socket absence (fail closed on CIM query error).
+    $RunningProcs = @(Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object {
+      $_.CommandLine -and (
+        $_.CommandLine.Contains($ServerScript) -or $_.CommandLine.Contains($WebhookScript)
+      )
+    })
+    if ($RunningProcs.Count -gt 0) {
+      $Pids = ($RunningProcs | ForEach-Object { $_.ProcessId }) -join ","
+      throw "CrewStew relay/webhook process still running after stop (PIDs=$Pids)"
     }
   }
   else {
