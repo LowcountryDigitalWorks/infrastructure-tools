@@ -1,0 +1,879 @@
+"""Executable stdlib-only HTTP receiver endpoint adapter for CrewStew.
+
+Wires ``admission_authority.py`` + ``receiver_correlation.py`` together behind
+``grokbot_webhook.py``-compatible HMAC-SHA256 verification, timestamp skew
+guards, strict body size caps, strict RFC 8259 JSON, and fail-closed defaults.
+
+Zero external dependencies (Python 3.11+ stdlib only):
+
+- Disabled and loopback-only by default: refuses non-loopback bind addresses
+  (only ``127.0.0.1``, ``localhost``, and ``::1``) and never auto-binds to
+  public interfaces. Live CLI serving requires both
+  ``CREWSTEW_RECEIVER_ENABLED=1`` and ``--opt-in LDW_CREWSTEW_RECEIVER_OPT_IN_V1``.
+- Signature verification matches ``grokbot_webhook.py``:
+  ``X-LDW-Relay-Signature: t=<unix_seconds>,v1=<hex HMAC-SHA256>`` signed over
+  exact raw request bytes formatted as ``"{t}.{raw_body}"``, checked with
+  constant-time ``hmac.compare_digest`` and bounded ``+/- tolerance_s`` clock
+  skew (default ``300`` seconds).
+- Strict RFC 8259 JSON: rejects duplicate keys, ``NaN``/``Infinity``, invalid
+  UTF-8, non-object roots, and missing/invalid envelope fields.
+- Bounded body size: enforces ``DEFAULT_MAX_PAYLOAD_BYTES = 4096`` (hard max
+  ``HARD_MAX_PAYLOAD_BYTES = 8192``) matching ``grokbot_webhook.py``, requires
+  a valid ``Content-Length`` header, and refuses ``Transfer-Encoding``.
+- Never trusts unchecked external ``known_new`` / ``knownNew`` flags: rejects
+  them fail-closed (``403 EXTERNAL_KNOWN_NEW_REFUSED``) and derives admission
+  strictly via ``AdmissionAuthority`` (``ISSUED -> PREPARED -> CONSUMED``) bound
+  to exact ``lineage_epoch`` and receiver ``ledger_id``.
+- Advances ``ReceiverCorrelationStore`` strictly forward across
+  ``RECEIVED -> ACK -> START -> TERMINAL -> REPLY`` with duplicate replay
+  protection (``409 DUPLICATE_EVENT`` / tombstoned holds) without re-executing
+  the dispatch handler.
+- Exposes redacted ``GET /health`` and ``GET /status`` endpoints containing
+  only non-secret readiness and aggregate counters (zero tokens, zero raw
+  secrets, zero full plaintext digests or raw ``eventId`` strings).
+"""
+from __future__ import annotations
+
+import argparse
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+import hashlib
+import hmac
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import math
+import os
+from pathlib import Path
+import re
+import sys
+import threading
+import time
+from typing import Any
+from urllib.parse import urlsplit
+
+from admission_authority import (
+    ADMISSION_SCHEMA,
+    AdmissionAuthority,
+    AdmissionProof,
+    _derive_store_ledger_id,
+)
+from grokbot_webhook import (
+    ALLOWED_EVENT_NAMES,
+    DEFAULT_HMAC_HEADER,
+    DEFAULT_MAX_PAYLOAD_BYTES,
+    EVENT_CHANNEL_MESSAGE,
+    HARD_MAX_PAYLOAD_BYTES,
+    _HEADER_NAME_RE,
+    _ISO_UTC_RE,
+    _is_loopback_host,
+    _parse_bool,
+    _parse_bounded_int,
+    parse_env_file,
+)
+from receiver_correlation import (
+    CORRELATION_SCHEMA,
+    RECOVERY_HISTORY_EXHAUSTED_HOLD,
+    RECOVERY_HORIZON_EXPIRED_HOLD,
+    RECOVERY_TOMBSTONED_HOLD,
+    STAGE_ACK,
+    STAGE_REPLY,
+    STAGE_START,
+    STAGE_TERMINAL,
+    TERMINAL_STATUSES,
+    ReceiverCorrelationStore,
+)
+from relay_common import RelayError, non_empty_id
+
+RECEIVER_OPT_IN_TOKEN = "LDW_CREWSTEW_RECEIVER_OPT_IN_V1"
+DEFAULT_BIND_HOST = "127.0.0.1"
+DEFAULT_BIND_PORT = 0
+DEFAULT_WEBHOOK_PATH = "/webhook"
+DEFAULT_HEALTH_PATH = "/health"
+DEFAULT_STATUS_PATH = "/status"
+DEFAULT_ROOM_ID = "default-room"
+DEFAULT_TOLERANCE_S = 300
+MIN_PAYLOAD_BYTES = 256
+MAX_TOLERANCE_S = 3600
+
+_ASCII_NONNEG_INT_RE = re.compile(r"^[0-9]+$")
+_SHA256_HEX_LOWER_RE = re.compile(r"^[0-9a-f]{64}$")
+_FORBIDDEN_KNOWN_NEW_KEYS = frozenset({"known_new", "knownNew"})
+_JSON_CONTENT_TYPE = "application/json; charset=utf-8"
+
+DispatchFn = Callable[[dict[str, Any]], str | None]
+ProofProviderFn = Callable[[str, str, dict[str, Any]], AdmissionProof | None]
+
+
+def _truncate_digest(digest: str | None) -> str | None:
+    if not isinstance(digest, str) or len(digest) < 12:
+        return None
+    return f"{digest[:12]}..."
+
+
+def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise RelayError(400, "DUPLICATE_JSON_KEY")
+        out[key] = value
+    return out
+
+
+def _reject_nonfinite_constant(_token: str) -> Any:
+    raise RelayError(400, "NONFINITE_JSON_NUMBER")
+
+
+def _get_header_ci(headers: Mapping[str, str], name: str) -> str | None:
+    target = name.lower()
+    for key, value in headers.items():
+        if isinstance(key, str) and key.lower() == target and isinstance(value, str):
+            return value.strip()
+    return None
+
+
+def _validate_path(path: str, code: str) -> str:
+    if type(path) is not str or not path.startswith("/") or " " in path or "?" in path or "#" in path:
+        raise RelayError(400, code)
+    if "\r" in path or "\n" in path:
+        raise RelayError(400, code)
+    return path
+
+
+def _parse_stripe_style_signature(header_value: str) -> tuple[int, list[str]]:
+    """Parse ``t=<unix_seconds>,v1=<hex>`` header strictly."""
+    if type(header_value) is not str or not header_value.strip():
+        raise RelayError(401, "HMAC_SIGNATURE_MISSING")
+    timestamps: list[int] = []
+    v1_sigs: list[str] = []
+    for raw_part in header_value.split(","):
+        part = raw_part.strip()
+        if not part:
+            continue
+        if "=" not in part:
+            raise RelayError(401, "HMAC_SIGNATURE_MALFORMED")
+        key, _, value = part.partition("=")
+        key = key.strip()
+        value = value.strip()
+        if key == "t":
+            if not _ASCII_NONNEG_INT_RE.match(value):
+                raise RelayError(401, "HMAC_TIMESTAMP_INVALID")
+            timestamps.append(int(value))
+        elif key == "v1":
+            lowered = value.lower()
+            if not _SHA256_HEX_LOWER_RE.match(lowered):
+                raise RelayError(401, "HMAC_SIGNATURE_MALFORMED")
+            v1_sigs.append(lowered)
+    if len(timestamps) != 1:
+        raise RelayError(401, "HMAC_TIMESTAMP_INVALID")
+    if not v1_sigs:
+        raise RelayError(401, "HMAC_SIGNATURE_MISSING")
+    return timestamps[0], v1_sigs
+
+
+def verify_grokbot_signature(
+    *,
+    headers: Mapping[str, str],
+    raw_body: bytes,
+    secret: str,
+    header_name: str = DEFAULT_HMAC_HEADER,
+    now: float | None = None,
+    tolerance_s: int = DEFAULT_TOLERANCE_S,
+) -> int:
+    """Verify ``grokbot_webhook.py`` Stripe-style HMAC-SHA256 signature.
+
+    Returns the verified integer unix timestamp on success; raises ``RelayError``
+    (HTTP ``401``) on missing, malformed, stale, or mismatched signatures without
+    leaking secrets or raw signature values.
+    """
+    if not isinstance(raw_body, (bytes, bytearray)):
+        raise RelayError(400, "INVALID_WEBHOOK_BODY")
+    if type(secret) is not str or not secret:
+        raise RelayError(500, "MISSING_HMAC_SECRET")
+    if type(tolerance_s) is not int or tolerance_s < 0:
+        raise RelayError(400, "INVALID_TOLERANCE_S")
+
+    sig_header = _get_header_ci(headers, header_name)
+    if not sig_header:
+        raise RelayError(401, "HMAC_SIGNATURE_MISSING")
+
+    ts_int, candidates = _parse_stripe_style_signature(sig_header)
+
+    if now is None:
+        current = time.time()
+    else:
+        if isinstance(now, bool) or not isinstance(now, (int, float)) or not math.isfinite(now):
+            raise RelayError(500, "INVALID_CLOCK")
+        current = float(now)
+
+    if abs(current - ts_int) > tolerance_s:
+        raise RelayError(401, "HMAC_TIMESTAMP_SKEW")
+
+    signed_payload = f"{ts_int}.".encode("utf-8") + bytes(raw_body)
+    expected = hmac.new(secret.encode("utf-8"), signed_payload, hashlib.sha256).hexdigest()
+
+    matched = False
+    for candidate in candidates:
+        if hmac.compare_digest(candidate, expected):
+            matched = True
+    if not matched:
+        raise RelayError(401, "HMAC_SIGNATURE_INVALID")
+    return ts_int
+
+
+def parse_and_validate_webhook_json(raw_body: bytes) -> tuple[dict[str, Any], str, int]:
+    """Parse strict RFC 8259 JSON and validate ``grokbot_webhook.py`` envelope fields.
+
+    Refuses injected external ``known_new`` / ``knownNew`` keys at top level or
+    inside ``data`` with ``403 EXTERNAL_KNOWN_NEW_REFUSED``.
+    """
+    if not raw_body:
+        raise RelayError(400, "EMPTY_BODY")
+    try:
+        text = raw_body.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise RelayError(400, "INVALID_UTF8") from exc
+
+    try:
+        envelope = json.loads(
+            text,
+            object_pairs_hook=_reject_duplicate_keys,
+            parse_constant=_reject_nonfinite_constant,
+        )
+    except RelayError:
+        raise
+    except (ValueError, json.JSONDecodeError) as exc:
+        raise RelayError(400, "INVALID_JSON") from exc
+
+    if not isinstance(envelope, dict):
+        raise RelayError(400, "INVALID_ENVELOPE")
+
+    if any(key in _FORBIDDEN_KNOWN_NEW_KEYS for key in envelope):
+        raise RelayError(403, "EXTERNAL_KNOWN_NEW_REFUSED")
+
+    data = envelope.get("data")
+    if not isinstance(data, dict):
+        raise RelayError(400, "INVALID_ENVELOPE_DATA")
+    if any(key in _FORBIDDEN_KNOWN_NEW_KEYS for key in data):
+        raise RelayError(403, "EXTERNAL_KNOWN_NEW_REFUSED")
+
+    event_id = envelope.get("eventId")
+    name = envelope.get("name")
+    timestamp = envelope.get("timestamp")
+    cursor = envelope.get("cursor")
+
+    if type(event_id) is not str or not event_id.strip():
+        raise RelayError(400, "INVALID_EVENT_ID")
+    if type(name) is not str or name not in ALLOWED_EVENT_NAMES:
+        raise RelayError(400, "INVALID_EVENT_NAME")
+    if type(timestamp) is not str or not _ISO_UTC_RE.match(timestamp.strip()):
+        raise RelayError(400, "INVALID_TIMESTAMP")
+    if type(cursor) is not str or not cursor.isdigit():
+        raise RelayError(400, "INVALID_CURSOR")
+    seq = int(cursor)
+
+    for field in ("messageId", "from", "agent", "summary"):
+        val = data.get(field)
+        if type(val) is not str or not val.strip():
+            raise RelayError(400, f"MISSING_DATA_{field.upper()}")
+    if name == EVENT_CHANNEL_MESSAGE:
+        channel = data.get("channel")
+        if type(channel) is not str or not channel.strip():
+            raise RelayError(400, "MISSING_DATA_CHANNEL")
+
+    return envelope, event_id.strip(), seq
+
+
+@dataclass(frozen=True)
+class ReceiverEndpointConfig:
+    """Validated runtime configuration with secret redaction in ``__repr__``."""
+
+    hmac_secret: str
+    correlation_path: Path
+    admission_path: Path
+    admission_master_secret: bytes
+    host: str = DEFAULT_BIND_HOST
+    port: int = DEFAULT_BIND_PORT
+    enabled: bool = False
+    webhook_path: str = DEFAULT_WEBHOOK_PATH
+    health_path: str = DEFAULT_HEALTH_PATH
+    status_path: str = DEFAULT_STATUS_PATH
+    hmac_header_name: str = DEFAULT_HMAC_HEADER
+    tolerance_s: int = DEFAULT_TOLERANCE_S
+    max_payload_bytes: int = DEFAULT_MAX_PAYLOAD_BYTES
+    room_id: str = DEFAULT_ROOM_ID
+    lineage_epoch: str = "v1"
+    auto_issue_admission: bool = True
+    auto_advance_stages: bool = True
+
+    def __post_init__(self) -> None:
+        if type(self.hmac_secret) is not str or not self.hmac_secret:
+            raise RelayError(400, "MISSING_HMAC_SECRET")
+        if "\r" in self.hmac_secret or "\n" in self.hmac_secret:
+            raise RelayError(400, "INVALID_HMAC_SECRET")
+        if not isinstance(self.admission_master_secret, (bytes, bytearray)) or len(self.admission_master_secret) < 16:
+            raise RelayError(400, "INVALID_ADMISSION_SECRET")
+        if not _is_loopback_host(self.host):
+            raise RelayError(400, "NON_LOOPBACK_BIND_REFUSED")
+        if type(self.port) is not int or isinstance(self.port, bool) or not (0 <= self.port <= 65535):
+            raise RelayError(400, "INVALID_BIND_PORT")
+        if type(self.enabled) is not bool:
+            raise RelayError(400, "INVALID_ENABLED_FLAG")
+        _validate_path(self.webhook_path, "INVALID_WEBHOOK_PATH")
+        _validate_path(self.health_path, "INVALID_HEALTH_PATH")
+        _validate_path(self.status_path, "INVALID_STATUS_PATH")
+        if not _HEADER_NAME_RE.match(self.hmac_header_name):
+            raise RelayError(400, "INVALID_HMAC_HEADER")
+        if type(self.tolerance_s) is not int or not (0 <= self.tolerance_s <= MAX_TOLERANCE_S):
+            raise RelayError(400, "INVALID_TOLERANCE_S")
+        if type(self.max_payload_bytes) is not int or not (
+            MIN_PAYLOAD_BYTES <= self.max_payload_bytes <= HARD_MAX_PAYLOAD_BYTES
+        ):
+            raise RelayError(400, "INVALID_MAX_PAYLOAD_BYTES")
+        non_empty_id(self.room_id, "ADMISSION_ROOM_INVALID")
+        non_empty_id(self.lineage_epoch, "INVALID_LINEAGE_EPOCH")
+
+    def __repr__(self) -> str:
+        return (
+            "ReceiverEndpointConfig("
+            f"enabled={self.enabled!r}, "
+            f"host={self.host!r}, "
+            f"port={self.port!r}, "
+            f"webhook_path={self.webhook_path!r}, "
+            f"hmac_header_name={self.hmac_header_name!r}, "
+            f"tolerance_s={self.tolerance_s!r}, "
+            f"max_payload_bytes={self.max_payload_bytes!r}, "
+            f"room_id={self.room_id!r}, "
+            f"lineage_epoch={self.lineage_epoch!r}, "
+            "hmac_secret='<redacted>', admission_master_secret='<redacted>')"
+        )
+
+    @classmethod
+    def from_mapping(
+        cls,
+        env: Mapping[str, str],
+        *,
+        enabled_override: bool | None = None,
+    ) -> "ReceiverEndpointConfig":
+        """Build validated config from an env mapping (fail-closed defaults)."""
+        hmac_secret = (
+            env.get("CREWSTEW_RECEIVER_HMAC_SECRET", "").strip()
+            or env.get("GROKBOT_WEBHOOK_HMAC_SECRET", "").strip()
+        )
+        if not hmac_secret:
+            raise RelayError(400, "MISSING_HMAC_SECRET")
+
+        raw_master = env.get("CREWSTEW_ADMISSION_MASTER_SECRET", "").strip()
+        if not raw_master:
+            raise RelayError(400, "INVALID_ADMISSION_SECRET")
+        admission_master_secret = raw_master.encode("utf-8")
+
+        corr_raw = env.get("CREWSTEW_CORRELATION_PATH", "").strip()
+        adm_raw = env.get("CREWSTEW_ADMISSION_PATH", "").strip()
+        if not corr_raw:
+            raise RelayError(400, "MISSING_CORRELATION_PATH")
+        if not adm_raw:
+            raise RelayError(400, "MISSING_ADMISSION_PATH")
+
+        host = env.get("CREWSTEW_RECEIVER_HOST", "").strip() or DEFAULT_BIND_HOST
+        port = _parse_bounded_int(
+            env.get("CREWSTEW_RECEIVER_PORT"),
+            default=DEFAULT_BIND_PORT,
+            low=0,
+            high=65535,
+            code="INVALID_BIND_PORT",
+        )
+        enabled = (
+            enabled_override
+            if enabled_override is not None
+            else _parse_bool(env.get("CREWSTEW_RECEIVER_ENABLED"), default=False)
+        )
+        webhook_path = env.get("CREWSTEW_RECEIVER_PATH", "").strip() or DEFAULT_WEBHOOK_PATH
+        hmac_header_name = (
+            env.get("CREWSTEW_RECEIVER_HMAC_HEADER", "").strip()
+            or env.get("GROKBOT_WEBHOOK_HMAC_HEADER", "").strip()
+            or DEFAULT_HMAC_HEADER
+        )
+        tolerance_s = _parse_bounded_int(
+            env.get("CREWSTEW_RECEIVER_TOLERANCE_S"),
+            default=DEFAULT_TOLERANCE_S,
+            low=0,
+            high=MAX_TOLERANCE_S,
+            code="INVALID_TOLERANCE_S",
+        )
+        max_payload_bytes = _parse_bounded_int(
+            env.get("CREWSTEW_RECEIVER_MAX_PAYLOAD_BYTES"),
+            default=DEFAULT_MAX_PAYLOAD_BYTES,
+            low=MIN_PAYLOAD_BYTES,
+            high=HARD_MAX_PAYLOAD_BYTES,
+            code="INVALID_MAX_PAYLOAD_BYTES",
+        )
+        room_id = env.get("CREWSTEW_RECEIVER_ROOM_ID", "").strip() or DEFAULT_ROOM_ID
+        lineage_epoch = env.get("CREWSTEW_LINEAGE_EPOCH", "").strip() or "v1"
+        auto_issue = _parse_bool(env.get("CREWSTEW_AUTO_ISSUE_ADMISSION"), default=True)
+        auto_advance = _parse_bool(env.get("CREWSTEW_AUTO_ADVANCE_STAGES"), default=True)
+
+        return cls(
+            hmac_secret=hmac_secret,
+            correlation_path=Path(corr_raw),
+            admission_path=Path(adm_raw),
+            admission_master_secret=admission_master_secret,
+            host=host,
+            port=port,
+            enabled=enabled,
+            webhook_path=webhook_path,
+            hmac_header_name=hmac_header_name,
+            tolerance_s=tolerance_s,
+            max_payload_bytes=max_payload_bytes,
+            room_id=room_id,
+            lineage_epoch=lineage_epoch,
+            auto_issue_admission=auto_issue,
+            auto_advance_stages=auto_advance,
+        )
+
+    @classmethod
+    def from_env(
+        cls,
+        *,
+        env_file: str | Path | None = None,
+        environ: Mapping[str, str] | None = None,
+        enabled_override: bool | None = None,
+    ) -> "ReceiverEndpointConfig":
+        """Load config from optional 0600 dotenv file overridden by process env."""
+        merged: dict[str, str] = {}
+        if env_file is not None:
+            merged.update(parse_env_file(env_file))
+        source = os.environ if environ is None else environ
+        for key, value in source.items():
+            if key.startswith(("CREWSTEW_", "GROKBOT_WEBHOOK_")):
+                merged[key] = value
+        return cls.from_mapping(merged, enabled_override=enabled_override)
+
+
+class ReceiverEndpointService:
+    """Thread-safe coordinator wiring HMAC verification, admission, and correlation."""
+
+    def __init__(
+        self,
+        config: ReceiverEndpointConfig,
+        *,
+        correlation_store: ReceiverCorrelationStore | None = None,
+        admission_authority: AdmissionAuthority | None = None,
+        dispatch_fn: DispatchFn | None = None,
+        proof_provider: ProofProviderFn | None = None,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        self.config = config
+        self._clock: Callable[[], float] = clock or time.time
+        self._dispatch_fn = dispatch_fn
+        self._proof_provider = proof_provider
+        self._lock = threading.Lock()
+        self._counters: dict[str, int] = {
+            "requestsTotal": 0,
+            "acceptedTotal": 0,
+            "duplicatesTotal": 0,
+            "rejectedTotal": 0,
+            "errorsTotal": 0,
+        }
+        self._last_accepted_at: float | None = None
+
+        self.correlation_store = (
+            correlation_store
+            if correlation_store is not None
+            else ReceiverCorrelationStore(config.correlation_path, clock=self._clock)
+        )
+        expected_ledger_id = _derive_store_ledger_id(self.correlation_store)
+
+        if admission_authority is not None:
+            if (
+                admission_authority.ledger_id is not None
+                and not hmac.compare_digest(admission_authority.ledger_id, expected_ledger_id)
+            ):
+                raise RelayError(409, "ADMISSION_LINEAGE_MISMATCH")
+            if admission_authority.lineage_epoch != config.lineage_epoch:
+                raise RelayError(409, "ADMISSION_LINEAGE_MISMATCH")
+            self.admission_authority = admission_authority
+        else:
+            self.admission_authority = AdmissionAuthority(
+                config.admission_path,
+                master_secret=config.admission_master_secret,
+                lineage_epoch=config.lineage_epoch,
+                ledger_id=expected_ledger_id,
+                clock=self._clock,
+            )
+        self._ledger_id = expected_ledger_id
+
+    def _now(self) -> float:
+        now = self._clock()
+        if isinstance(now, bool) or not isinstance(now, (int, float)) or not math.isfinite(now):
+            raise RelayError(500, "INVALID_CLOCK")
+        return float(now)
+
+    def _inc(self, key: str) -> None:
+        with self._lock:
+            self._counters[key] += 1
+
+    def _record_accepted(self, ts: float) -> None:
+        with self._lock:
+            self._counters["acceptedTotal"] += 1
+            self._last_accepted_at = round(ts, 6)
+
+    def health_payload(self) -> dict[str, Any]:
+        """Return redacted liveness/readiness payload (zero secrets, zero digests)."""
+        ready = True
+        persisted = False
+        try:
+            persisted = self.correlation_store.path is not None and self.admission_authority.path.exists()
+        except OSError:
+            ready = False
+        return {
+            "status": "OK" if ready else "DEGRADED",
+            "service": "crewstew-receiver",
+            "enabled": self.config.enabled,
+            "mode": "loopback_only",
+            "ready": ready and self.config.enabled,
+            "persisted": persisted,
+            "correlationSchema": CORRELATION_SCHEMA,
+            "admissionSchema": ADMISSION_SCHEMA,
+        }
+
+    def status_payload(self) -> dict[str, Any]:
+        """Return redacted operational status & aggregate counters."""
+        with self._lock:
+            counters = dict(self._counters)
+            last_accepted_at = self._last_accepted_at
+        corr = self.correlation_store.summary()
+        adm = self.admission_authority.summary()
+        return {
+            "status": "OK",
+            "service": "crewstew-receiver",
+            "enabled": self.config.enabled,
+            "mode": "loopback_only",
+            "roomId": self.config.room_id,
+            "lineageEpoch": self.config.lineage_epoch,
+            "ledgerIdPrefix": _truncate_digest(adm.get("ledger_id")) or "unbound",
+            "counters": counters,
+            "lastAcceptedAt": last_accepted_at,
+            "correlation": {
+                "schema": corr["schema"],
+                "recordCount": corr["record_count"],
+                "tombstoneCount": corr["tombstone_count"],
+                "totalDuplicates": corr["total_duplicates"],
+                "stageCounts": corr["stage_counts"],
+                "persisted": corr["persisted"],
+            },
+            "admission": {
+                "schema": adm["schema"],
+                "recordCount": adm["record_count"],
+                "preparedCount": adm["prepared_count"],
+                "consumedCount": adm["consumed_count"],
+                "maxRecords": adm["max_records"],
+                "persisted": adm["persisted"],
+            },
+        }
+
+    def handle_delivery(
+        self,
+        *,
+        headers: Mapping[str, str],
+        raw_body: bytes,
+    ) -> tuple[int, dict[str, Any]]:
+        """Authenticate, admit, correlate, and advance one webhook delivery."""
+        self._inc("requestsTotal")
+        if not self.config.enabled:
+            self._inc("rejectedTotal")
+            return 503, {"status": "ERROR", "code": "RECEIVER_DISABLED"}
+
+        if len(raw_body) > self.config.max_payload_bytes:
+            self._inc("rejectedTotal")
+            return 413, {"status": "ERROR", "code": "PAYLOAD_TOO_LARGE"}
+
+        try:
+            now = self._now()
+            verify_grokbot_signature(
+                headers=headers,
+                raw_body=raw_body,
+                secret=self.config.hmac_secret,
+                header_name=self.config.hmac_header_name,
+                now=now,
+                tolerance_s=self.config.tolerance_s,
+            )
+            envelope, event_id, seq = parse_and_validate_webhook_json(raw_body)
+
+            recovery = self.correlation_store.evaluate_recovery_state(
+                event_id,
+                sender_dispatched=True,
+            )
+            classification = recovery["classification"]
+            is_existing = recovery["stage"] is not None or classification in (
+                RECOVERY_TOMBSTONED_HOLD,
+                RECOVERY_HORIZON_EXPIRED_HOLD,
+            )
+
+            proof: AdmissionProof | None = None
+            if not is_existing:
+                if self._proof_provider is not None:
+                    proof = self._proof_provider(self.config.room_id, event_id, envelope)
+                elif self.config.auto_issue_admission and classification != RECOVERY_HISTORY_EXHAUSTED_HOLD:
+                    proof = self.admission_authority.issue_admission(
+                        room_id=self.config.room_id,
+                        event_id=event_id,
+                    )
+
+            receipt = self.admission_authority.admit_receipt(
+                self.correlation_store,
+                room_id=self.config.room_id,
+                event_id=event_id,
+                proof=proof,
+            )
+
+            if receipt.duplicate:
+                self._inc("duplicatesTotal")
+                return 409, {
+                    "status": "DUPLICATE",
+                    "code": "DUPLICATE_EVENT",
+                    "seq": seq,
+                    "eventDigest": _truncate_digest(receipt.event_digest),
+                    "stage": receipt.stage,
+                    "duplicate": True,
+                    "duplicateCount": receipt.duplicate_count,
+                    "terminalStatus": receipt.terminal_status,
+                }
+
+            if self.config.auto_advance_stages:
+                receipt = self.correlation_store.advance_stage(event_id, STAGE_ACK)
+                receipt = self.correlation_store.advance_stage(event_id, STAGE_START)
+                terminal_status = "COMPLETED"
+                if self._dispatch_fn is not None:
+                    try:
+                        candidate = self._dispatch_fn(envelope)
+                    except Exception:
+                        terminal_status = "FAILED"
+                    else:
+                        if candidate is None:
+                            terminal_status = "COMPLETED"
+                        elif candidate in TERMINAL_STATUSES:
+                            terminal_status = candidate
+                        else:
+                            terminal_status = "FAILED"
+                receipt = self.correlation_store.advance_stage(
+                    event_id,
+                    STAGE_TERMINAL,
+                    terminal_status=terminal_status,
+                )
+                receipt = self.correlation_store.advance_stage(event_id, STAGE_REPLY)
+
+            self._record_accepted(self._now())
+            return 200, {
+                "status": "ACCEPTED",
+                "seq": seq,
+                "eventDigest": _truncate_digest(receipt.event_digest),
+                "stage": receipt.stage,
+                "duplicate": False,
+                "duplicateCount": receipt.duplicate_count,
+                "terminalStatus": receipt.terminal_status,
+            }
+        except RelayError as exc:
+            if exc.status in (409,) and exc.code in {
+                "CORRELATION_REPLAY_TOMBSTONED",
+                "CORRELATION_REPLAY_HORIZON_EXPIRED",
+            }:
+                self._inc("duplicatesTotal")
+            elif exc.status >= 500:
+                self._inc("errorsTotal")
+            else:
+                self._inc("rejectedTotal")
+            return exc.status, {"status": "ERROR", "code": exc.code}
+        except Exception:
+            self._inc("errorsTotal")
+            return 500, {"status": "ERROR", "code": "INTERNAL_ERROR"}
+
+
+def make_handler_class(service: ReceiverEndpointService) -> type[BaseHTTPRequestHandler]:
+    """Build a ``BaseHTTPRequestHandler`` subclass bound to ``service``."""
+
+    class ReceiverHTTPRequestHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        server_version = "crewstew-receiver/1.0"
+        sys_version = ""
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            # Suppress default stderr request logging so paths/headers never leak.
+            return
+
+        def _send_json(self, status: int, payload: dict[str, Any]) -> None:
+            body = (
+                json.dumps(payload, separators=(",", ":"), sort_keys=True, allow_nan=False) + "\n"
+            ).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", _JSON_CONTENT_TYPE)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _route_path(self) -> str:
+            return urlsplit(self.path).path
+
+        def do_GET(self) -> None:  # noqa: N802
+            path = self._route_path()
+            if path == service.config.health_path:
+                payload = service.health_payload()
+                self._send_json(200 if payload["status"] == "OK" else 503, payload)
+                return
+            if path == service.config.status_path:
+                self._send_json(200, service.status_payload())
+                return
+            if path == service.config.webhook_path:
+                self._send_json(405, {"status": "ERROR", "code": "METHOD_NOT_ALLOWED"})
+                return
+            self._send_json(404, {"status": "ERROR", "code": "NOT_FOUND"})
+
+        def do_POST(self) -> None:  # noqa: N802
+            path = self._route_path()
+            if path in (service.config.health_path, service.config.status_path):
+                self._send_json(405, {"status": "ERROR", "code": "METHOD_NOT_ALLOWED"})
+                return
+            if path != service.config.webhook_path:
+                self._send_json(404, {"status": "ERROR", "code": "NOT_FOUND"})
+                return
+
+            if self.headers.get("Transfer-Encoding") is not None:
+                self._send_json(400, {"status": "ERROR", "code": "TRANSFER_ENCODING_REFUSED"})
+                return
+
+            raw_cl = self.headers.get("Content-Length")
+            if raw_cl is None:
+                self._send_json(411, {"status": "ERROR", "code": "CONTENT_LENGTH_REQUIRED"})
+                return
+            cleaned_cl = raw_cl.strip()
+            if not _ASCII_NONNEG_INT_RE.match(cleaned_cl):
+                self._send_json(400, {"status": "ERROR", "code": "INVALID_CONTENT_LENGTH"})
+                return
+            content_length = int(cleaned_cl)
+            if content_length > service.config.max_payload_bytes:
+                service._inc("requestsTotal")
+                service._inc("rejectedTotal")
+                self._send_json(413, {"status": "ERROR", "code": "PAYLOAD_TOO_LARGE"})
+                return
+
+            raw_body = self.rfile.read(content_length) if content_length > 0 else b""
+            if len(raw_body) != content_length:
+                self._send_json(400, {"status": "ERROR", "code": "INCOMPLETE_BODY"})
+                return
+
+            header_map = {key: value for key, value in self.headers.items()}
+            status, payload = service.handle_delivery(headers=header_map, raw_body=raw_body)
+            self._send_json(status, payload)
+
+        def do_PUT(self) -> None:  # noqa: N802
+            self._send_json(405, {"status": "ERROR", "code": "METHOD_NOT_ALLOWED"})
+
+        def do_DELETE(self) -> None:  # noqa: N802
+            self._send_json(405, {"status": "ERROR", "code": "METHOD_NOT_ALLOWED"})
+
+        def do_PATCH(self) -> None:  # noqa: N802
+            self._send_json(405, {"status": "ERROR", "code": "METHOD_NOT_ALLOWED"})
+
+    return ReceiverHTTPRequestHandler
+
+
+class LoopbackReceiverHTTPServer(ThreadingHTTPServer):
+    """Loopback-only ``ThreadingHTTPServer`` refusing public interface binds."""
+
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, service: ReceiverEndpointService) -> None:
+        if not _is_loopback_host(service.config.host):
+            raise RelayError(400, "NON_LOOPBACK_BIND_REFUSED")
+        self.service = service
+        handler_cls = make_handler_class(service)
+        super().__init__((service.config.host, service.config.port), handler_cls)
+
+
+def create_receiver_server(
+    config: ReceiverEndpointConfig,
+    *,
+    correlation_store: ReceiverCorrelationStore | None = None,
+    admission_authority: AdmissionAuthority | None = None,
+    dispatch_fn: DispatchFn | None = None,
+    proof_provider: ProofProviderFn | None = None,
+    clock: Callable[[], float] | None = None,
+) -> LoopbackReceiverHTTPServer:
+    """Create a loopback-only HTTP server wired to admission + correlation stores."""
+    service = ReceiverEndpointService(
+        config,
+        correlation_store=correlation_store,
+        admission_authority=admission_authority,
+        dispatch_fn=dispatch_fn,
+        proof_provider=proof_provider,
+        clock=clock,
+    )
+    return LoopbackReceiverHTTPServer(service)
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Disabled-by-default, loopback-only CrewStew HTTP receiver adapter (stdlib only).",
+    )
+    parser.add_argument("--env-file", help="Path to 0600 env file outside git.")
+    parser.add_argument("--opt-in", help=f"Required opt-in token ({RECEIVER_OPT_IN_TOKEN}) to bind.")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--check-config", action="store_true", help="Validate config without binding.")
+    mode.add_argument("--serve", action="store_true", help="Serve on configured loopback host/port.")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+    try:
+        config = ReceiverEndpointConfig.from_env(env_file=args.env_file)
+        if args.check_config:
+            print(
+                json.dumps(
+                    {
+                        "status": "OK",
+                        "enabled": config.enabled,
+                        "host": config.host,
+                        "port": config.port,
+                        "webhookPath": config.webhook_path,
+                        "hmacHeaderName": config.hmac_header_name,
+                        "toleranceS": config.tolerance_s,
+                        "maxPayloadBytes": config.max_payload_bytes,
+                        "roomId": config.room_id,
+                        "lineageEpoch": config.lineage_epoch,
+                        "autoIssueAdmission": config.auto_issue_admission,
+                        "autoAdvanceStages": config.auto_advance_stages,
+                    },
+                    sort_keys=True,
+                    allow_nan=False,
+                )
+            )
+            return 0
+
+        if not config.enabled:
+            raise RelayError(403, "RECEIVER_DISABLED")
+        if args.opt_in != RECEIVER_OPT_IN_TOKEN:
+            raise RelayError(403, "OPT_IN_REQUIRED")
+
+        server = create_receiver_server(config)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            server.server_close()
+        return 0
+    except RelayError as exc:
+        print(
+            json.dumps({"status": "ERROR", "code": exc.code}, sort_keys=True, allow_nan=False),
+            file=sys.stderr,
+        )
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

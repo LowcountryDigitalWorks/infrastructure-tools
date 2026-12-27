@@ -1,0 +1,509 @@
+"""Unit and localhost ephemeral-port HTTP tests for receiver_endpoint.py."""
+from __future__ import annotations
+
+import http.client
+import json
+import os
+from pathlib import Path
+import tempfile
+import threading
+import time
+import unittest
+
+from admission_authority import (
+    ADMISSION_SCHEMA,
+    AdmissionAuthority,
+    _derive_store_ledger_id,
+)
+from grokbot_webhook import (
+    DEFAULT_HMAC_HEADER,
+    GrokbotWebhookConfig,
+    GrokbotWebhookPusher,
+    build_wake_envelope,
+    compute_stripe_style_signature,
+)
+from receiver_correlation import (
+    CORRELATION_SCHEMA,
+    STAGE_REPLY,
+    ReceiverCorrelationStore,
+)
+from receiver_endpoint import (
+    RECEIVER_OPT_IN_TOKEN,
+    LoopbackReceiverHTTPServer,
+    ReceiverEndpointConfig,
+    ReceiverEndpointService,
+    create_receiver_server,
+    main as receiver_main,
+    parse_and_validate_webhook_json,
+    verify_grokbot_signature,
+)
+from relay_common import RelayError
+
+_TEST_HMAC_SECRET = "synthetic-test-hmac-secret-value-001"
+_TEST_MASTER_SECRET = b"synthetic-master-secret-key-32b!"
+
+
+def _make_envelope(seq: int = 1, message_id: str = "msg-1", **extra: object) -> dict[str, object]:
+    env = build_wake_envelope(
+        seq=seq,
+        message_id=message_id,
+        sender="muse",
+        summary=f"Synthetic message {seq}",
+        timestamp="2026-12-26T20:00:00Z",
+        agent="GrokBot",
+    )
+    env.update(extra)
+    return env
+
+
+def _encode(payload: object) -> bytes:
+    return json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+
+
+def _http_request(
+    host: str,
+    port: int,
+    method: str,
+    path: str,
+    *,
+    body: bytes | None = None,
+    headers: dict[str, str] | None = None,
+) -> tuple[int, dict[str, object], dict[str, str]]:
+    conn = http.client.HTTPConnection(host, port, timeout=5.0)
+    try:
+        conn.request(method, path, body=body, headers=headers or {})
+        resp = conn.getresponse()
+        raw = resp.read()
+        resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+        return resp.status, json.loads(raw.decode("utf-8")), resp_headers
+    finally:
+        conn.close()
+
+
+class _ServerHarness:
+    """Context manager managing an ephemeral-port loopback server cleanly."""
+
+    def __init__(self, server: LoopbackReceiverHTTPServer) -> None:
+        self.server = server
+        self.host, self.port = server.server_address[:2]
+        self._thread = threading.Thread(target=server.serve_forever, daemon=True)
+
+    def __enter__(self) -> "_ServerHarness":
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_args: object) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self._thread.join(timeout=5.0)
+
+
+class ReceiverEndpointConfigTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _base_env(self, **overrides: str) -> dict[str, str]:
+        env = {
+            "CREWSTEW_RECEIVER_HMAC_SECRET": _TEST_HMAC_SECRET,
+            "CREWSTEW_ADMISSION_MASTER_SECRET": _TEST_MASTER_SECRET.decode("ascii"),
+            "CREWSTEW_CORRELATION_PATH": str(self.root / "corr.json"),
+            "CREWSTEW_ADMISSION_PATH": str(self.root / "adm.json"),
+        }
+        env.update(overrides)
+        return env
+
+    def test_defaults_disabled_and_loopback_only_and_redacted_repr(self) -> None:
+        cfg = ReceiverEndpointConfig.from_mapping(self._base_env())
+        self.assertFalse(cfg.enabled)
+        self.assertEqual(cfg.host, "127.0.0.1")
+        self.assertEqual(cfg.port, 0)
+        text = repr(cfg)
+        self.assertNotIn(_TEST_HMAC_SECRET, text)
+        self.assertNotIn(_TEST_MASTER_SECRET.decode("ascii"), text)
+        self.assertIn("<redacted>", text)
+
+    def test_refuses_non_loopback_bind(self) -> None:
+        with self.assertRaises(RelayError) as ctx:
+            ReceiverEndpointConfig.from_mapping(
+                self._base_env(CREWSTEW_RECEIVER_HOST="0.0.0.0")
+            )
+        self.assertEqual(ctx.exception.status, 400)
+        self.assertEqual(ctx.exception.code, "NON_LOOPBACK_BIND_REFUSED")
+
+    def test_cli_check_config_and_serve_opt_in_guards(self) -> None:
+        env_file = self.root / "receiver.env"
+        env_file.write_text(
+            "\n".join(f"{k}={v}" for k, v in self._base_env().items()) + "\n",
+            encoding="utf-8",
+        )
+        os.chmod(env_file, 0o600)
+        self.assertEqual(receiver_main(["--env-file", str(env_file), "--check-config"]), 0)
+        # Disabled by default -> exit 2
+        self.assertEqual(
+            receiver_main(["--env-file", str(env_file), "--opt-in", RECEIVER_OPT_IN_TOKEN, "--serve"]),
+            2,
+        )
+        # Enabled without opt-in -> exit 2
+        env_file.write_text(
+            "\n".join(f"{k}={v}" for k, v in self._base_env(CREWSTEW_RECEIVER_ENABLED="1").items()) + "\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(receiver_main(["--env-file", str(env_file), "--serve"]), 2)
+
+
+class ReceiverEndpointUnitTests(unittest.TestCase):
+    def test_verify_signature_valid_and_key_rotation(self) -> None:
+        body = _encode(_make_envelope(seq=1))
+        now = 1_700_000_000
+        sig_good = compute_stripe_style_signature(body, _TEST_HMAC_SECRET, now)
+        # Multi-signature header containing an old digest and the current valid digest.
+        old_v1 = "0" * 64
+        header = f"t={now},v1={old_v1},v1={sig_good.split('v1=')[1]}"
+        ts = verify_grokbot_signature(
+            headers={DEFAULT_HMAC_HEADER.lower(): header},
+            raw_body=body,
+            secret=_TEST_HMAC_SECRET,
+            now=now + 10,
+            tolerance_s=300,
+        )
+        self.assertEqual(ts, now)
+
+    def test_verify_signature_rejects_bad_and_stale(self) -> None:
+        body = _encode(_make_envelope(seq=1))
+        now = 1_700_000_000
+        bad_sig = compute_stripe_style_signature(body, "wrong-secret-value", now)
+        with self.assertRaises(RelayError) as ctx:
+            verify_grokbot_signature(
+                headers={DEFAULT_HMAC_HEADER: bad_sig},
+                raw_body=body,
+                secret=_TEST_HMAC_SECRET,
+                now=now,
+            )
+        self.assertEqual(ctx.exception.status, 401)
+        self.assertEqual(ctx.exception.code, "HMAC_SIGNATURE_INVALID")
+
+        stale_sig = compute_stripe_style_signature(body, _TEST_HMAC_SECRET, now - 301)
+        with self.assertRaises(RelayError) as ctx_stale:
+            verify_grokbot_signature(
+                headers={DEFAULT_HMAC_HEADER: stale_sig},
+                raw_body=body,
+                secret=_TEST_HMAC_SECRET,
+                now=now,
+                tolerance_s=300,
+            )
+        self.assertEqual(ctx_stale.exception.status, 401)
+        self.assertEqual(ctx_stale.exception.code, "HMAC_TIMESTAMP_SKEW")
+
+        with self.assertRaises(RelayError) as ctx_missing:
+            verify_grokbot_signature(
+                headers={},
+                raw_body=body,
+                secret=_TEST_HMAC_SECRET,
+                now=now,
+            )
+        self.assertEqual(ctx_missing.exception.status, 401)
+        self.assertEqual(ctx_missing.exception.code, "HMAC_SIGNATURE_MISSING")
+
+    def test_parse_strict_json_rejects_known_new_and_malformed(self) -> None:
+        with self.assertRaises(RelayError) as ctx_kn:
+            parse_and_validate_webhook_json(_encode(_make_envelope(known_new=True)))
+        self.assertEqual(ctx_kn.exception.status, 403)
+        self.assertEqual(ctx_kn.exception.code, "EXTERNAL_KNOWN_NEW_REFUSED")
+
+        nested = _make_envelope()
+        nested["data"] = {**nested["data"], "knownNew": True}  # type: ignore[dict-item]
+        with self.assertRaises(RelayError) as ctx_kn2:
+            parse_and_validate_webhook_json(_encode(nested))
+        self.assertEqual(ctx_kn2.exception.status, 403)
+        self.assertEqual(ctx_kn2.exception.code, "EXTERNAL_KNOWN_NEW_REFUSED")
+
+        with self.assertRaises(RelayError) as ctx_dup:
+            parse_and_validate_webhook_json(b'{"a":1,"a":2}')
+        self.assertEqual(ctx_dup.exception.status, 400)
+        self.assertEqual(ctx_dup.exception.code, "DUPLICATE_JSON_KEY")
+
+        with self.assertRaises(RelayError) as ctx_nan:
+            parse_and_validate_webhook_json(b'{"eventId":"x","val":NaN}')
+        self.assertEqual(ctx_nan.exception.status, 400)
+        self.assertEqual(ctx_nan.exception.code, "NONFINITE_JSON_NUMBER")
+
+        with self.assertRaises(RelayError) as ctx_root:
+            parse_and_validate_webhook_json(b"[1,2,3]")
+        self.assertEqual(ctx_root.exception.status, 400)
+        self.assertEqual(ctx_root.exception.code, "INVALID_ENVELOPE")
+
+        with self.assertRaises(RelayError) as ctx_empty:
+            parse_and_validate_webhook_json(b"")
+        self.assertEqual(ctx_empty.exception.status, 400)
+        self.assertEqual(ctx_empty.exception.code, "EMPTY_BODY")
+
+
+class ReceiverEndpointHTTPTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.corr_path = self.root / "correlation.json"
+        self.adm_path = self.root / "admission.json"
+        self.now_value = float(int(time.time()))
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _make_config(self, **overrides: object) -> ReceiverEndpointConfig:
+        kwargs: dict[str, object] = {
+            "hmac_secret": _TEST_HMAC_SECRET,
+            "correlation_path": self.corr_path,
+            "admission_path": self.adm_path,
+            "admission_master_secret": _TEST_MASTER_SECRET,
+            "host": "127.0.0.1",
+            "port": 0,
+            "enabled": True,
+            "room_id": "pilot-room",
+            "lineage_epoch": "epoch-1",
+            "max_payload_bytes": 1024,
+        }
+        kwargs.update(overrides)
+        return ReceiverEndpointConfig(**kwargs)  # type: ignore[arg-type]
+
+    def _signed_headers(self, body: bytes, *, ts: int | None = None, secret: str = _TEST_HMAC_SECRET) -> dict[str, str]:
+        sig_ts = int(self.now_value) if ts is None else ts
+        return {
+            "Content-Type": "application/json",
+            DEFAULT_HMAC_HEADER: compute_stripe_style_signature(body, secret, sig_ts),
+        }
+
+    def test_valid_signed_delivery_lifecycle_and_duplicate_replay(self) -> None:
+        dispatched: list[str] = []
+
+        def dispatch(env: dict[str, object]) -> str:
+            dispatched.append(str(env["eventId"]))
+            return "COMPLETED"
+
+        cfg = self._make_config()
+        server = create_receiver_server(cfg, dispatch_fn=dispatch, clock=lambda: self.now_value)
+        with _ServerHarness(server) as h:
+            env = _make_envelope(seq=42, message_id="m-42")
+            body = _encode(env)
+            status, payload, resp_headers = _http_request(
+                h.host, h.port, "POST", "/webhook", body=body, headers=self._signed_headers(body)
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(resp_headers.get("cache-control"), "no-store")
+            self.assertEqual(resp_headers.get("x-content-type-options"), "nosniff")
+            self.assertEqual(payload["status"], "ACCEPTED")
+            self.assertEqual(payload["stage"], STAGE_REPLY)
+            self.assertEqual(payload["terminalStatus"], "COMPLETED")
+            self.assertFalse(payload["duplicate"])
+            self.assertEqual(payload["duplicateCount"], 0)
+            self.assertTrue(str(payload["eventDigest"]).endswith("..."))
+            self.assertNotIn("ldw-relay-seq-42", json.dumps(payload))
+            self.assertEqual(dispatched, ["ldw-relay-seq-42"])
+
+            # Verify authority seam persisted CONSUMED bound to exact ledger_id & lineage_epoch.
+            expected_ledger = _derive_store_ledger_id(server.service.correlation_store)
+            adm_summary = server.service.admission_authority.summary()
+            self.assertEqual(adm_summary["schema"], ADMISSION_SCHEMA)
+            self.assertEqual(adm_summary["lineage_epoch"], "epoch-1")
+            self.assertEqual(adm_summary["ledger_id"], expected_ledger)
+            self.assertEqual(adm_summary["consumed_count"], 1)
+
+            # Duplicate replay -> 409 idempotent, dispatch NOT re-executed.
+            dup_status, dup_payload, _ = _http_request(
+                h.host, h.port, "POST", "/webhook", body=body, headers=self._signed_headers(body)
+            )
+            self.assertEqual(dup_status, 409)
+            self.assertEqual(dup_payload["status"], "DUPLICATE")
+            self.assertEqual(dup_payload["code"], "DUPLICATE_EVENT")
+            self.assertTrue(dup_payload["duplicate"])
+            self.assertEqual(dup_payload["duplicateCount"], 1)
+            self.assertEqual(dup_payload["stage"], STAGE_REPLY)
+            self.assertEqual(dispatched, ["ldw-relay-seq-42"])
+
+            # Verify /health and /status are redacted and non-secret.
+            h_status, h_payload, _ = _http_request(h.host, h.port, "GET", "/health")
+            self.assertEqual(h_status, 200)
+            self.assertTrue(h_payload["ready"])
+            self.assertEqual(h_payload["mode"], "loopback_only")
+
+            s_status, s_payload, _ = _http_request(h.host, h.port, "GET", "/status")
+            self.assertEqual(s_status, 200)
+            s_dump = json.dumps(s_payload)
+            self.assertNotIn(_TEST_HMAC_SECRET, s_dump)
+            self.assertNotIn(_TEST_MASTER_SECRET.decode("ascii"), s_dump)
+            self.assertNotIn("ldw-relay-seq-42", s_dump)
+            self.assertNotIn(expected_ledger, s_dump)
+            self.assertEqual(s_payload["counters"]["acceptedTotal"], 1)
+            self.assertEqual(s_payload["counters"]["duplicatesTotal"], 1)
+            self.assertEqual(s_payload["correlation"]["schema"], CORRELATION_SCHEMA)
+            self.assertEqual(s_payload["correlation"]["stageCounts"]["REPLY"], 1)
+
+    def test_security_rejections_over_http(self) -> None:
+        cfg = self._make_config(max_payload_bytes=512)
+        server = create_receiver_server(cfg, clock=lambda: self.now_value)
+        with _ServerHarness(server) as h:
+            env = _make_envelope(seq=10, message_id="m-10")
+            body = _encode(env)
+
+            # Bad HMAC -> 401
+            st, pl, _ = _http_request(
+                h.host,
+                h.port,
+                "POST",
+                "/webhook",
+                body=body,
+                headers=self._signed_headers(body, secret="wrong-secret"),
+            )
+            self.assertEqual(st, 401)
+            self.assertEqual(pl["code"], "HMAC_SIGNATURE_INVALID")
+
+            # Stale timestamp -> 401
+            st, pl, _ = _http_request(
+                h.host,
+                h.port,
+                "POST",
+                "/webhook",
+                body=body,
+                headers=self._signed_headers(body, ts=int(self.now_value) - 600),
+            )
+            self.assertEqual(st, 401)
+            self.assertEqual(pl["code"], "HMAC_TIMESTAMP_SKEW")
+
+            # Oversized body -> 413
+            big_env = _make_envelope(seq=11, message_id="m-11")
+            big_env["data"]["summary"] = "x" * 700  # type: ignore[index]
+            big_body = _encode(big_env)
+            self.assertGreater(len(big_body), 512)
+            st, pl, _ = _http_request(
+                h.host,
+                h.port,
+                "POST",
+                "/webhook",
+                body=big_body,
+                headers=self._signed_headers(big_body),
+            )
+            self.assertEqual(st, 413)
+            self.assertEqual(pl["code"], "PAYLOAD_TOO_LARGE")
+
+            # Injected known_new: true -> 403
+            kn_body = _encode(_make_envelope(seq=12, message_id="m-12", known_new=True))
+            st, pl, _ = _http_request(
+                h.host,
+                h.port,
+                "POST",
+                "/webhook",
+                body=kn_body,
+                headers=self._signed_headers(kn_body),
+            )
+            self.assertEqual(st, 403)
+            self.assertEqual(pl["code"], "EXTERNAL_KNOWN_NEW_REFUSED")
+
+            # Malformed JSON -> 400
+            bad_json = b"{not valid json"
+            st, pl, _ = _http_request(
+                h.host,
+                h.port,
+                "POST",
+                "/webhook",
+                body=bad_json,
+                headers=self._signed_headers(bad_json),
+            )
+            self.assertEqual(st, 400)
+            self.assertEqual(pl["code"], "INVALID_JSON")
+
+            # Wrong HTTP methods & unknown paths
+            st, pl, _ = _http_request(h.host, h.port, "GET", "/webhook")
+            self.assertEqual(st, 405)
+            st, pl, _ = _http_request(h.host, h.port, "POST", "/health")
+            self.assertEqual(st, 405)
+            st, pl, _ = _http_request(h.host, h.port, "GET", "/nope")
+            self.assertEqual(st, 404)
+
+            # Nothing was admitted or recorded.
+            self.assertEqual(server.service.correlation_store.summary()["record_count"], 0)
+
+    def test_restart_persistence_and_grokbot_pusher_interop(self) -> None:
+        cfg = self._make_config()
+        env = _make_envelope(seq=77, message_id="m-77")
+
+        # Instance 1 receives signed delivery from actual GrokbotWebhookPusher.
+        server1 = create_receiver_server(cfg, clock=lambda: self.now_value)
+        with _ServerHarness(server1) as h1:
+            pusher_cfg = GrokbotWebhookConfig(
+                url=f"http://{h1.host}:{h1.port}/webhook",
+                auth_header_name="Authorization",
+                auth_header_value="Bearer synthetic-unused-token",
+                enabled=True,
+                hmac_secret=_TEST_HMAC_SECRET,
+                max_payload_bytes=1024,
+            )
+            pusher = GrokbotWebhookPusher(pusher_cfg, clock=lambda: self.now_value)
+            res = pusher.push_if_advanced(env)
+            self.assertEqual(res.decision, "SENT")
+            self.assertEqual(res.http_status, 200)
+
+        # Instance 2 restarts from persisted JSON files and blocks replay.
+        server2 = create_receiver_server(cfg, clock=lambda: self.now_value)
+        with _ServerHarness(server2) as h2:
+            body = _encode(env)
+            st, pl, _ = _http_request(
+                h2.host,
+                h2.port,
+                "POST",
+                "/webhook",
+                body=body,
+                headers=self._signed_headers(body),
+            )
+            self.assertEqual(st, 409)
+            self.assertEqual(pl["status"], "DUPLICATE")
+            self.assertEqual(pl["duplicateCount"], 1)
+            self.assertEqual(pl["stage"], STAGE_REPLY)
+
+            st_status, s_payload, _ = _http_request(h2.host, h2.port, "GET", "/status")
+            self.assertEqual(st_status, 200)
+            self.assertEqual(s_payload["correlation"]["recordCount"], 1)
+            self.assertEqual(s_payload["correlation"]["totalDuplicates"], 1)
+            self.assertEqual(s_payload["admission"]["consumedCount"], 1)
+
+    def test_disabled_service_and_external_proof_mode_and_dispatch_failure(self) -> None:
+        # Disabled service returns 503.
+        disabled_cfg = self._make_config(enabled=False)
+        disabled_service = ReceiverEndpointService(disabled_cfg, clock=lambda: self.now_value)
+        body = _encode(_make_envelope(seq=1))
+        st, pl = disabled_service.handle_delivery(headers=self._signed_headers(body), raw_body=body)
+        self.assertEqual(st, 503)
+        self.assertEqual(pl["code"], "RECEIVER_DISABLED")
+
+        # Strict mode without auto-issue refuses unproved new event.
+        strict_cfg = self._make_config(
+            correlation_path=self.root / "strict_corr.json",
+            admission_path=self.root / "strict_adm.json",
+            auto_issue_admission=False,
+        )
+        strict_service = ReceiverEndpointService(strict_cfg, clock=lambda: self.now_value)
+        st, pl = strict_service.handle_delivery(headers=self._signed_headers(body), raw_body=body)
+        self.assertEqual(st, 403)
+        self.assertEqual(pl["code"], "ADMISSION_PROOF_REQUIRED")
+
+        # Dispatch failure records TERMINAL=FAILED and still reaches REPLY.
+        def boom(_env: dict[str, object]) -> str:
+            raise RuntimeError("synthetic boom")
+
+        fail_cfg = self._make_config(
+            correlation_path=self.root / "fail_corr.json",
+            admission_path=self.root / "fail_adm.json",
+        )
+        fail_service = ReceiverEndpointService(
+            fail_cfg, dispatch_fn=boom, clock=lambda: self.now_value
+        )
+        st, pl = fail_service.handle_delivery(headers=self._signed_headers(body), raw_body=body)
+        self.assertEqual(st, 200)
+        self.assertEqual(pl["stage"], STAGE_REPLY)
+        self.assertEqual(pl["terminalStatus"], "FAILED")
+
+
+if __name__ == "__main__":
+    unittest.main()
