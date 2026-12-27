@@ -412,6 +412,10 @@ def verify_linux_unit(
             errors.append(
                 f"Expected ActiveState='inactive' for stopped disposition, got {active!r}"
             )
+        if sub is not None and sub != "dead":
+            errors.append(
+                f"Expected SubState='dead' for stopped disposition, got {sub!r}"
+            )
         if unit_file_state is not None and unit_file_state not in LINUX_STOPPED_UNIT_FILE_STATES:
             errors.append(
                 f"Expected UnitFileState in {sorted(LINUX_STOPPED_UNIT_FILE_STATES)}, got {unit_file_state!r}"
@@ -427,15 +431,16 @@ def verify_linux_unit(
             )
 
     details = {
-        "id": kv.get("Id"),
-        "fragment_path": kv.get("FragmentPath"),
-        "working_directory": kv.get("WorkingDirectory"),
-        "user": kv.get("User"),
+        "id_matched": kv.get("Id") == expected_id,
+        "fragment_path_matched": kv.get("FragmentPath") == expected_fragment_path,
+        "working_directory_matched": kv.get("WorkingDirectory") == expected_working_directory,
+        "user_matched": kv.get("User") == expected_user,
         "active_state": active,
         "sub_state": sub,
         "unit_file_state": unit_file_state,
-        "exec_path": parsed_path,
-        "exec_argv": parsed_argv,
+        "exec_path_matched": parsed_path == expected_exec_argv[0] if parsed_path is not None else False,
+        "exec_argv_matched": parsed_argv == list(expected_exec_argv),
+        "exec_argv_len": len(parsed_argv),
     }
     return CheckResult("linux_unit", len(errors) == 0, disposition, tuple(errors), details)
 
@@ -506,10 +511,18 @@ def verify_windows_task(
             for a_field in ("Execute", "Arguments", "WorkingDirectory"):
                 if a_field not in action:
                     errors.append(f"Missing required field: Actions[0].{a_field}")
+            if not _is_abs_windows_path(expected_execute):
+                errors.append(
+                    f"expected_execute must be a clean absolute Windows path (unresolved executable rejected): {expected_execute!r}"
+                )
             if "Execute" in action:
                 exec_val = action["Execute"]
                 if not isinstance(exec_val, str) or not exec_val:
                     errors.append("Actions[0].Execute must be a non-empty string")
+                elif not _is_abs_windows_path(exec_val):
+                    errors.append(
+                        f"Actions[0].Execute must be a clean absolute Windows path (unresolved executable rejected): {exec_val!r}"
+                    )
                 elif exec_val != expected_execute:
                     errors.append(
                         f"Actions[0].Execute mismatch: got {exec_val!r}, expected {expected_execute!r}"
@@ -555,8 +568,12 @@ def verify_windows_task(
                     trigger_states.append(trig["Enabled"])
 
     state = data.get("State")
-    if disposition == "stopped":
-        if state is not None and state != "Disabled":
+    if not isinstance(state, str) or not state:
+        errors.append(
+            f"State must be a non-empty string for {disposition!r} disposition, got {state!r}"
+        )
+    elif disposition == "stopped":
+        if state != "Disabled":
             errors.append(
                 f"Expected State='Disabled' for stopped disposition, got {state!r}"
             )
@@ -565,7 +582,7 @@ def verify_windows_task(
                 f"Expected all triggers Enabled=False for stopped disposition, got {trigger_states!r}"
             )
     elif disposition == "poll_only":
-        if state is not None and state != "Running":
+        if state != "Running":
             errors.append(
                 f"Expected State='Running' for poll_only disposition, got {state!r}"
             )
@@ -575,13 +592,14 @@ def verify_windows_task(
             )
 
     details = {
-        "task_name": data.get("TaskName"),
-        "task_path": data.get("TaskPath"),
-        "state": state,
-        "principal_user_id": principal_user_id,
-        "execute": exec_val,
-        "arguments_argv": parsed_argv,
-        "working_directory": wd_val,
+        "task_name_matched": data.get("TaskName") == expected_task_name,
+        "task_path_matched": data.get("TaskPath") == expected_task_path,
+        "state": state if isinstance(state, str) else None,
+        "principal_matched": principal_user_id == expected_principal,
+        "execute_matched": exec_val == expected_execute,
+        "arguments_argv_matched": parsed_argv == list(expected_arguments_argv),
+        "arguments_argv_len": len(parsed_argv),
+        "working_directory_matched": wd_val == expected_working_directory,
         "trigger_enabled_states": trigger_states,
     }
     return CheckResult("windows_task", len(errors) == 0, disposition, tuple(errors), details)
@@ -706,6 +724,14 @@ def verify_health_json(raw: str, *, disposition: str = "poll_only") -> CheckResu
     if disposition not in VALID_DISPOSITIONS:
         return CheckResult("health", False, disposition, (f"Invalid disposition: {disposition!r}",))
 
+    if disposition == "stopped":
+        return CheckResult(
+            "health",
+            False,
+            disposition,
+            ("Live /health response is invalid under disposition='stopped'; require stopped process/socket proof instead.",),
+        )
+
     try:
         data = loads_strict_json(raw, label="/health JSON")
     except VerificationError as exc:
@@ -749,8 +775,9 @@ def _read_source(path_str: str) -> str:
 
 
 def _format_table(report: dict[str, Any]) -> str:
+    partial_label = " PARTIAL" if report.get("partial") else ""
     lines = [
-        f"ROLLOUT VERIFIER: {'PASS' if report['ok'] else 'FAIL'} (platform={report['platform']}, disposition={report['disposition']})"
+        f"ROLLOUT VERIFIER: {'PASS' if report['ok'] else 'FAIL'}{partial_label} (platform={report['platform']}, disposition={report['disposition']})"
     ]
     for chk in report["checks"]:
         badge = "PASS" if chk["ok"] else "FAIL"
@@ -900,11 +927,29 @@ def main(argv: list[str] | None = None) -> int:
         except OSError as exc:
             results.append(CheckResult("health", False, args.disposition, (str(exc),)))
 
+    provided_checks = {
+        name
+        for name, present in (
+            ("unit", bool(args.check_unit)),
+            ("env", bool(args.check_env)),
+            ("config", bool(args.check_config)),
+            ("health", bool(args.check_health)),
+        )
+        if present
+    }
+    required_bundle = (
+        {"unit", "env", "config"}
+        if args.disposition == "stopped"
+        else {"unit", "env", "config", "health"}
+    )
+    complete_bundle = required_bundle.issubset(provided_checks)
     all_ok = all(r.ok for r in results) and len(results) > 0
     report = {
         "ok": all_ok,
         "platform": args.platform,
         "disposition": args.disposition,
+        "complete_bundle": complete_bundle,
+        "partial": not complete_bundle,
         "checks": [r.to_dict() for r in results],
     }
 
