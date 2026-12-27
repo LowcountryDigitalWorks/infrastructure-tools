@@ -596,11 +596,24 @@ class TestTR460ReceiverRegressions(unittest.TestCase):
         self.assertFalse(h["lineageBound"])
         self.assertEqual(h["status"], "DEGRADED")
 
-        # Corrupt file must also fail /health closed.
+        # Subsequent delivery while store is missing MUST refuse receipt and NOT recreate file.
+        body2 = _encode(_make_envelope(seq=2, message_id="m-missing"))
+        st_miss, pl_miss = svc.handle_delivery(headers=self._signed(body2), raw_body=body2)
+        self.assertEqual(st_miss, 503)
+        self.assertEqual(pl_miss["code"], "CORRELATION_STORE_MISSING")
+        self.assertFalse(cfg.correlation_path.exists())
+
+        # Corrupt file must fail both /health AND handle_delivery closed.
         cfg.correlation_path.write_text("{not-valid-json", encoding="utf-8")
+        cfg.correlation_path.chmod(0o600)
         h2 = svc.health_payload()
         self.assertFalse(h2["ready"])
         self.assertEqual(h2["status"], "DEGRADED")
+
+        body3 = _encode(_make_envelope(seq=3, message_id="m-corrupt"))
+        st_corr, pl_corr = svc.handle_delivery(headers=self._signed(body3), raw_body=body3)
+        self.assertEqual(st_corr, 400)
+        self.assertEqual(pl_corr["code"], "CORRELATION_CORRUPT")
 
     def test_none_callback_and_restart_replay_persist_uncertain(self) -> None:
         cfg = self._cfg()
@@ -619,6 +632,68 @@ class TestTR460ReceiverRegressions(unittest.TestCase):
         self.assertTrue(pl2["duplicate"])
         self.assertEqual(pl2["terminalStatus"], "UNCERTAIN")
         self.assertEqual(pl2["dispatchOutcome"], "UNCERTAIN")
+
+    def test_uncertain_disposition_and_monotonic_reconciliation(self) -> None:
+        from receiver_correlation import RECOVERY_POST_DISPATCH_UNCERTAIN, STAGE_REPLY, STAGE_TERMINAL
+
+        cfg = self._cfg()
+        svc = ReceiverEndpointService(cfg, dispatch_fn=lambda _env: None, clock=lambda: self.now_value)
+        env = _make_envelope(seq=4, message_id="m-uncertain-reconcile")
+        body = _encode(env)
+        _parsed_env, event_id, _seq = parse_and_validate_webhook_json(body)
+        st, pl = svc.handle_delivery(headers=self._signed(body), raw_body=body)
+        self.assertEqual(st, 200)
+        self.assertEqual(pl["terminalStatus"], "UNCERTAIN")
+        self.assertEqual(pl["stage"], STAGE_TERMINAL)
+
+        # Recovery state must be durably UNCERTAIN (not generic TERMINAL).
+        rec = svc.correlation_store.evaluate_recovery_state(event_id, sender_dispatched=True)
+        self.assertEqual(rec["classification"], RECOVERY_POST_DISPATCH_UNCERTAIN)
+        self.assertTrue(rec.get("requires_reconciliation"))
+        self.assertFalse(rec["safe_to_blind_retry"])
+
+        # Advancing UNCERTAIN straight to STAGE_REPLY must be refused.
+        with self.assertRaises(RelayError) as ctx:
+            svc.correlation_store.advance_stage(event_id, STAGE_REPLY)
+        self.assertEqual(ctx.exception.status, 409)
+        self.assertEqual(ctx.exception.code, "CORRELATION_UNCERTAIN_REQUIRES_RECONCILIATION")
+
+        # Clock regression during reconciliation must fail closed.
+        earlier = self.now_value - 10.0
+        svc_back = ReceiverEndpointService(cfg, clock=lambda: earlier)
+        with self.assertRaises(RelayError) as ctx2:
+            svc_back.reconcile_uncertain_event(
+                event_id,
+                resolved_status="COMPLETED",
+                authority_id="operator:eddie",
+                reply_delivered=False,
+            )
+        self.assertEqual(ctx2.exception.status, 409)
+        self.assertEqual(ctx2.exception.code, "CORRELATION_STAGE_TIMESTAMP_REGRESSION")
+
+        # Authenticated monotonic reconciliation WITHOUT reply_delivered leaves stage at TERMINAL.
+        later = self.now_value + 5.0
+        svc_ok = ReceiverEndpointService(cfg, clock=lambda: later)
+        res = svc_ok.reconcile_uncertain_event(
+            event_id,
+            resolved_status="COMPLETED",
+            authority_id="operator:eddie",
+            reply_delivered=False,
+        )
+        self.assertEqual(res["status"], "RECONCILED")
+        self.assertEqual(res["stage"], STAGE_TERMINAL)
+        self.assertEqual(res["terminalStatus"], "COMPLETED")
+        self.assertFalse(res["replyDelivered"])
+
+        # Second reconciliation must be refused (monotonic, no regression).
+        with self.assertRaises(RelayError) as ctx3:
+            svc_ok.reconcile_uncertain_event(
+                event_id,
+                resolved_status="FAILED",
+                authority_id="operator:eddie",
+            )
+        self.assertEqual(ctx3.exception.status, 409)
+        self.assertEqual(ctx3.exception.code, "CORRELATION_NOT_UNCERTAIN")
 
 
 if __name__ == "__main__":

@@ -308,9 +308,31 @@ esac
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
+run_component_verifier() {
+  local allow_partial="$1"
+  local out_file="$2"
+  shift 2
+  local rc=0
+  python3 "$VERIFIER" "$@" > "$out_file" || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    return 0
+  fi
+  if [ "$rc" -eq 2 ] && [ "$allow_partial" = "1" ]; then
+    python3 - "$out_file" << 'PY'
+import json, sys
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+if data.get("verdict") == "PASS_PARTIAL" and data.get("external_proof_required"):
+    sys.exit(0)
+sys.exit(2)
+PY
+    return $?
+  fi
+  echo "Verifier failed closed (rc=$rc)" >&2
+  cat "$out_file" >&2 || true
+  return "$rc"
+}
+
 test ! -L "$ENV_FILE" && test -f "$ENV_FILE" || { echo "Missing/symlink env file: $ENV_FILE" >&2; exit 1; }
-cp -p "$ENV_FILE" "${ENV_FILE}.rollback.$(date -u +%Y%m%dT%H%M%SZ)"
-chmod 0600 "${ENV_FILE}".rollback.*
 
 # Expected identity manifests matching deploy/ldw-relay-grokbot-webhook.service.template verbatim.
 # Note: ldw-relay-grokbot-webhook.service is Type=oneshot with NO [Install] section
@@ -353,19 +375,26 @@ systemctl --user show "$WEBHOOK_UNIT" \
 python3 "$VERIFIER" --platform linux --disposition identity_only \
   --expect-json "$TMP_DIR/expect_webhook.json" --check-unit "$TMP_DIR/webhook_unit_pre.txt" --json >/dev/null
 
-# 2. Validate existing env file is canonical before editing, set GROKBOT_WEBHOOK_ENABLED=0,
-# and capture strict --check-config JSON.
-python3 "$VERIFIER" --platform linux --check-env "$ENV_FILE" --expected-env-value 1 --json >/dev/null \
-  || python3 "$VERIFIER" --platform linux --check-env "$ENV_FILE" --expected-env-value 0 --json >/dev/null
+# 2. Backup env file ONLY after pre-mutation webhook unit identity verification passed.
+cp -p "$ENV_FILE" "${ENV_FILE}.rollback.$(date -u +%Y%m%dT%H%M%SZ)"
+chmod 0600 "${ENV_FILE}".rollback.*
+
+# 3. Validate existing env file is canonical (accepting 1 or 0 with component-level PASS_PARTIAL),
+# set GROKBOT_WEBHOOK_ENABLED=0, and capture strict --check-config JSON.
+if ! run_component_verifier 1 "$TMP_DIR/env_check.json" --platform linux --check-env "$ENV_FILE" --expected-env-value 1 --json; then
+  run_component_verifier 1 "$TMP_DIR/env_check.json" --platform linux --check-env "$ENV_FILE" --expected-env-value 0 --json
+fi
 sed -i 's/^GROKBOT_WEBHOOK_ENABLED=1$/GROKBOT_WEBHOOK_ENABLED=0/' "$ENV_FILE"
 python3 "$WEBHOOK_SCRIPT" --env-file "$ENV_FILE" --check-config > "$TMP_DIR/check_config.json"
 
-# 3. Stop the static oneshot webhook unit and verify exact identity + inactive/dead + env + config.
+# 4. Stop the static oneshot webhook unit and verify exact identity + inactive/dead + env + config.
+# Partial exit 2 (PASS_PARTIAL) is accepted strictly when external_proof_required is set so rollback
+# proceeds to server identity/stop and external socket/process proof.
 systemctl --user stop "$WEBHOOK_UNIT"
 systemctl --user show "$WEBHOOK_UNIT" \
   -p Id,FragmentPath,ActiveState,SubState,UnitFileState,WorkingDirectory,User,ExecStart \
   > "$TMP_DIR/webhook_unit.txt"
-python3 "$VERIFIER" \
+run_component_verifier 1 "$TMP_DIR/webhook_verify.json" \
   --platform linux \
   --disposition stopped \
   --expect-json "$TMP_DIR/expect_webhook.json" \
@@ -374,21 +403,22 @@ python3 "$VERIFIER" \
   --expected-env-value 0 \
   --check-config "$TMP_DIR/check_config.json" \
   --json
+cat "$TMP_DIR/webhook_verify.json"
 
-# 4. Read-only pre-mutation server identity verification BEFORE disabling/restarting server unit.
+# 5. Read-only pre-mutation server identity verification BEFORE disabling/restarting server unit.
 systemctl --user show "$SERVER_UNIT" \
   -p Id,FragmentPath,ActiveState,SubState,UnitFileState,WorkingDirectory,User,ExecStart \
   > "$TMP_DIR/server_unit_pre.txt"
-python3 "$VERIFIER" --platform linux --disposition identity_only \
-  --expect-json "$TMP_DIR/expect_server.json" --check-unit "$TMP_DIR/server_unit_pre.txt" --json >/dev/null
+run_component_verifier 0 "$TMP_DIR/server_identity.json" --platform linux --disposition identity_only \
+  --expect-json "$TMP_DIR/expect_server.json" --check-unit "$TMP_DIR/server_unit_pre.txt" --json
 
-# 5. Mutually exclusive server disposition:
+# 6. Mutually exclusive server disposition:
 if [ "$MODE" = "stopped" ]; then
   systemctl --user disable --now "$SERVER_UNIT"
   systemctl --user show "$SERVER_UNIT" \
     -p Id,FragmentPath,ActiveState,SubState,UnitFileState,WorkingDirectory,User,ExecStart \
     > "$TMP_DIR/server_unit.txt"
-  python3 "$VERIFIER" \
+  run_component_verifier 1 "$TMP_DIR/server_verify.json" \
     --platform linux \
     --disposition stopped \
     --expect-json "$TMP_DIR/expect_server.json" \
@@ -397,6 +427,7 @@ if [ "$MODE" = "stopped" ]; then
     --expected-env-value 0 \
     --check-config "$TMP_DIR/check_config.json" \
     --json
+  cat "$TMP_DIR/server_verify.json"
   # Distinct stopped socket/process absence proof (verify ss exit status independently).
   SS_OUT="$(ss -tlnH 'sport = :8788')"
   if [ -n "$SS_OUT" ]; then
@@ -503,11 +534,26 @@ try {
   Copy-Item -LiteralPath $EnvFile -Destination $Backup -Force
   Assert-OwnerOnlyAcl -TargetPath $Backup -IsDirectory $false
 
-  # 3. Validate canonical key before editing, disable dispatch, and re-verify ACL.
-  & py -3.11 $Verifier --platform windows --check-env $EnvFile --expected-env-value 1 --json | Out-Null
-  if ($LASTEXITCODE -ne 0) {
-    & py -3.11 $Verifier --platform windows --check-env $EnvFile --expected-env-value 0 --json | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "Non-canonical GROKBOT_WEBHOOK_ENABLED in $EnvFile" }
+  function Invoke-ComponentVerifier([bool]$AllowPartial, [string[]]$VerifierArgs) {
+    $Out = (& py -3.11 $Verifier @VerifierArgs) | Out-String
+    $Rc = $LASTEXITCODE
+    if ($Rc -eq 0) { return $Out }
+    if ($Rc -eq 2 -and $AllowPartial) {
+      $Parsed = $Out | ConvertFrom-Json
+      if ($Parsed.verdict -eq "PASS_PARTIAL" -and $Parsed.external_proof_required) {
+        return $Out
+      }
+    }
+    throw "rollout_verifier.py failed closed (rc=$Rc): $Out"
+  }
+
+  # 3. Validate canonical key before editing (accepting 1 or 0 with PASS_PARTIAL exit 2),
+  # disable dispatch, and re-verify ACL.
+  try {
+    Invoke-ComponentVerifier -AllowPartial $true -VerifierArgs @("--platform", "windows", "--check-env", $EnvFile, "--expected-env-value", "1", "--json") | Out-Null
+  }
+  catch {
+    Invoke-ComponentVerifier -AllowPartial $true -VerifierArgs @("--platform", "windows", "--check-env", $EnvFile, "--expected-env-value", "0", "--json") | Out-Null
   }
   $Content = (Get-Content -LiteralPath $EnvFile -Raw) -replace '(?m)^GROKBOT_WEBHOOK_ENABLED=1$', 'GROKBOT_WEBHOOK_ENABLED=0'
   Set-Content -LiteralPath $EnvFile -Value $Content -NoNewline -Encoding UTF8
@@ -522,16 +568,17 @@ try {
     Disable-ScheduledTask -TaskName $TaskName -TaskPath $ExpectedTaskPath -ErrorAction Stop | Out-Null
     Stop-ScheduledTask -TaskName $TaskName -TaskPath $ExpectedTaskPath -ErrorAction Stop
     Export-TaskSnapshot -OutPath $TaskSnap
-    & py -3.11 $Verifier `
-      --platform windows `
-      --disposition stopped `
-      --expect-json $ExpectPath `
-      --check-unit $TaskSnap `
-      --check-env $EnvFile `
-      --expected-env-value 0 `
-      --check-config $CheckConfigPath `
-      --json
-    if ($LASTEXITCODE -ne 0) { throw "rollout_verifier.py (stopped) failed ($LASTEXITCODE)" }
+    $VerifyOut = Invoke-ComponentVerifier -AllowPartial $true -VerifierArgs @(
+      "--platform", "windows",
+      "--disposition", "stopped",
+      "--expect-json", $ExpectPath,
+      "--check-unit", $TaskSnap,
+      "--check-env", $EnvFile,
+      "--expected-env-value", "0",
+      "--check-config", $CheckConfigPath,
+      "--json"
+    )
+    Write-Output $VerifyOut
 
     # Fail closed on query errors (never treat Get-NetTCPConnection errors as port absence).
     $AllListen = @(Get-NetTCPConnection -State Listen -ErrorAction Stop | Where-Object {

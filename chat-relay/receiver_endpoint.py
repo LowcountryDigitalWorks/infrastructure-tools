@@ -627,6 +627,12 @@ class ReceiverEndpointService:
             )
             envelope, event_id, seq = parse_and_validate_webhook_json(raw_body)
 
+            # Fail closed on missing/corrupt/symlinked correlation stores before any mutation.
+            # On a brand-new uninitialized store, ensure_persisted() atomically creates the
+            # ledger generation once; once initialized, an absent file raises 503
+            # CORRELATION_STORE_MISSING and is never recreated.
+            self.correlation_store.ensure_persisted()
+
             recovery = self.correlation_store.evaluate_recovery_state(
                 event_id,
                 sender_dispatched=True,
@@ -735,6 +741,37 @@ class ReceiverEndpointService:
         except Exception:
             self._inc("errorsTotal")
             return 500, {"status": "ERROR", "code": "INTERNAL_ERROR"}
+
+    def reconcile_uncertain_event(
+        self,
+        event_id: str,
+        *,
+        resolved_status: str,
+        authority_id: str,
+        reply_delivered: bool = False,
+    ) -> dict[str, Any]:
+        """Authenticated monotonic reconciliation for an ``UNCERTAIN`` event.
+
+        Advances to ``STAGE_REPLY`` only when ``resolved_status == "COMPLETED"``
+        and explicit ``reply_delivered=True`` evidence is supplied.
+        """
+        self.correlation_store.verify_integrity()
+        receipt = self.correlation_store.reconcile_uncertain(
+            event_id,
+            resolved_status=resolved_status,
+            authority_id=authority_id,
+        )
+        if resolved_status == "COMPLETED" and reply_delivered is True:
+            receipt = self.correlation_store.advance_stage(event_id, STAGE_REPLY)
+        return {
+            "status": "RECONCILED",
+            "eventDigest": _truncate_digest(receipt.event_digest),
+            "stage": receipt.stage,
+            "terminalStatus": receipt.terminal_status,
+            "replyDelivered": bool(resolved_status == "COMPLETED" and reply_delivered is True),
+            "updatedAt": receipt.updated_at,
+        }
+
 
 
 def make_handler_class(service: ReceiverEndpointService) -> type[BaseHTTPRequestHandler]:
