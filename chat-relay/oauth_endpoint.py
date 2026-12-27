@@ -77,7 +77,7 @@ _AUTH_CODE_ALLOWED_KEYS = frozenset(
     {"grant_type", "code", "client_id", "redirect_uri", "code_verifier"}
 )
 _REFRESH_ALLOWED_KEYS = frozenset({"grant_type", "refresh_token", "client_id"})
-_REVOKE_ALLOWED_KEYS = frozenset({"family_id", "client_id"})
+_REVOKE_ALLOWED_KEYS = frozenset({"family_id", "client_id", "token", "token_type_hint"})
 _FORBIDDEN_POLICY_KEYS = frozenset(
     {"allowed_scopes", "registered_redirect_uris", "allow_admin", "policy_version"}
 )
@@ -328,6 +328,21 @@ class OAuthEndpointService:
         with self._lock:
             self._counters[key] += 1
 
+    def _check_ready_for_mutation(self) -> tuple[int, dict[str, Any]] | None:
+        if not self.config.enabled:
+            self._inc("rejectedTotal")
+            return 503, {"error": "server_error", "error_code": "OAUTH_DISABLED"}
+        try:
+            if not self.store.path.exists():
+                self._inc("errorsTotal")
+                return 503, {"error": "server_error", "error_code": "NOT_READY"}
+            # Verify initialized, readable policy store before mutating.
+            self.store.index_stats()
+        except (OSError, OAuthError):
+            self._inc("errorsTotal")
+            return 503, {"error": "server_error", "error_code": "NOT_READY"}
+        return None
+
     def status_payload(self) -> dict[str, Any]:
         """Return redacted readiness & aggregate index bounds (zero tokens, zero hashes)."""
         persisted = False
@@ -341,13 +356,20 @@ class OAuthEndpointService:
             store_ok = False
         with self._lock:
             counters = dict(self._counters)
+        ready = store_ok and persisted and self.config.enabled
+        if not store_ok:
+            status = "DEGRADED"
+        elif not persisted:
+            status = "NOT_READY"
+        else:
+            status = "OK"
         return {
-            "status": "OK" if store_ok else "DEGRADED",
+            "status": status,
             "service": "crewstew-oauth",
             "schema": OAUTH_STORE_SCHEMA,
             "enabled": self.config.enabled,
             "mode": "loopback_only",
-            "ready": store_ok and persisted and self.config.enabled,
+            "ready": ready,
             "persisted": persisted,
             "pkceMethodRequired": "S256",
             "policySource": "server_derived_registry",
@@ -363,9 +385,9 @@ class OAuthEndpointService:
     ) -> tuple[int, dict[str, Any]]:
         """Handle ``POST /oauth/token`` (authorization_code + refresh_token grants)."""
         self._inc("requestsTotal")
-        if not self.config.enabled:
-            self._inc("rejectedTotal")
-            return 503, {"error": "server_error", "error_code": "OAUTH_DISABLED"}
+        not_ready = self._check_ready_for_mutation()
+        if not_ready is not None:
+            return not_ready
 
         if _extract_media_type(content_type) != _FORM_MEDIA_TYPE:
             self._inc("rejectedTotal")
@@ -440,11 +462,11 @@ class OAuthEndpointService:
         content_type: str | None,
         raw_body: bytes,
     ) -> tuple[int, dict[str, Any]]:
-        """Handle ``POST /oauth/revoke`` (explicit family revocation)."""
+        """Handle ``POST /oauth/revoke`` (RFC 7009 token revocation or explicit family revocation)."""
         self._inc("requestsTotal")
-        if not self.config.enabled:
-            self._inc("rejectedTotal")
-            return 503, {"error": "server_error", "error_code": "OAUTH_DISABLED"}
+        not_ready = self._check_ready_for_mutation()
+        if not_ready is not None:
+            return not_ready
 
         if _extract_media_type(content_type) != _FORM_MEDIA_TYPE:
             self._inc("rejectedTotal")
@@ -459,19 +481,46 @@ class OAuthEndpointService:
             if extra:
                 self._inc("rejectedTotal")
                 return 400, {"error": "invalid_request", "error_code": "UNEXPECTED_FORM_FIELD"}
+
+            token = form.get("token")
             family_id = form.get("family_id", "")
+            claimed_client = form.get("client_id")
+            token_type_hint = form.get("token_type_hint")
+            if token_type_hint is not None and token_type_hint not in ("access_token", "refresh_token"):
+                self._inc("rejectedTotal")
+                return 400, {"error": "unsupported_token_type", "error_code": "UNSUPPORTED_TOKEN_TYPE"}
+
+            if token is not None:
+                if not token:
+                    self._inc("rejectedTotal")
+                    return 400, {"error": "invalid_request", "error_code": "MISSING_TOKEN"}
+                if not claimed_client or not claimed_client.strip():
+                    self._inc("rejectedTotal")
+                    return 401, {"error": "invalid_client", "error_code": "MISSING_CLIENT_ID"}
+                revoked = self.store.revoke_token(
+                    token,
+                    client_id=claimed_client,
+                    token_type_hint=token_type_hint,
+                )
+                if revoked:
+                    self._inc("revocationsTotal")
+                return 200, {"status": "OK", "revoked": bool(revoked)}
+
             if not family_id:
                 self._inc("rejectedTotal")
                 return 400, {"error": "invalid_request", "error_code": "MISSING_FAMILY_ID"}
 
             # If caller supplies client_id, verify binding before revoking so one
             # client cannot revoke another client's family via mismatching claim.
-            claimed_client = form.get("client_id")
+            # Only treat invalid_grant (unknown family_id) as a 200 no-op; fail closed
+            # on storage/corruption faults.
             if claimed_client is not None:
                 try:
                     info = self.store.family_status(family_id)
-                except OAuthError:
-                    return 200, {"status": "OK", "revoked": False}
+                except OAuthError as exc:
+                    if exc.error == "invalid_grant":
+                        return 200, {"status": "OK", "revoked": False}
+                    raise
                 if not hmac.compare_digest(claimed_client.strip(), info["client_id"]):
                     self._inc("rejectedTotal")
                     return 401, {"error": "invalid_client", "error_code": "CLIENT_ID_MISMATCH"}
@@ -502,6 +551,7 @@ def make_handler_class(service: OAuthEndpointService) -> type[BaseHTTPRequestHan
         protocol_version = "HTTP/1.1"
         server_version = "crewstew-oauth/1.0"
         sys_version = ""
+        timeout = 10.0
 
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             # Suppress default stderr logging so tokens/paths/headers never leak.
@@ -605,6 +655,12 @@ def make_handler_class(service: OAuthEndpointService) -> type[BaseHTTPRequestHan
             self._send_json(405, {"error": "invalid_request", "error_code": "METHOD_NOT_ALLOWED"})
 
         def do_PATCH(self) -> None:  # noqa: N802
+            self._send_json(405, {"error": "invalid_request", "error_code": "METHOD_NOT_ALLOWED"})
+
+        def do_HEAD(self) -> None:  # noqa: N802
+            self._send_json(405, {"error": "invalid_request", "error_code": "METHOD_NOT_ALLOWED"})
+
+        def do_OPTIONS(self) -> None:  # noqa: N802
             self._send_json(405, {"error": "invalid_request", "error_code": "METHOD_NOT_ALLOWED"})
 
     return OAuthHTTPRequestHandler

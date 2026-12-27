@@ -34,7 +34,11 @@ from urllib.parse import urlencode
 from admission_authority import ADMISSION_SCHEMA
 import control_panel_page as cpp
 from grokbot_webhook import (
+    DECISION_SENT,
     DEFAULT_HMAC_HEADER,
+    CursorStateStore,
+    GrokbotWebhookConfig,
+    GrokbotWebhookPusher,
     build_wake_envelope,
     compute_stripe_style_signature,
 )
@@ -49,7 +53,7 @@ from oauth_pkce import (
     hash_token_sha256,
 )
 from oauth_store import OAUTH_STORE_SCHEMA, DurableOAuthStore
-from receiver_correlation import CORRELATION_SCHEMA, STAGE_REPLY, STAGE_RECEIVED
+from receiver_correlation import CORRELATION_SCHEMA, STAGE_RECEIVED, STAGE_TERMINAL
 from receiver_endpoint import ReceiverEndpointConfig, create_receiver_server
 
 _TEST_HMAC_SECRET = "synthetic-e2e-hmac-secret-999"
@@ -300,6 +304,10 @@ class CrewStewFullStackHttpE2ETests(unittest.TestCase):
             assert isinstance(o_idx, dict)
             self.assertEqual(o_idx["registered_clients"], 1)
             self.assertEqual(o_idx["active_families"], 1)
+            self.assertEqual(o_idx["total_families"], 1)
+            self.assertEqual(o_idx["unrevoked_families"], 0)
+            self.assertEqual(o_idx["revoked_families"], 1)
+            self.assertEqual(o_idx["reuse_revoked_families"], 1)
             self.assertEqual(o_idx["access_index_size"], 0)
             o_cnt = oauth_status["counters"]
             assert isinstance(o_cnt, dict)
@@ -335,8 +343,10 @@ class CrewStewFullStackHttpE2ETests(unittest.TestCase):
             self.assertEqual(r_hdrs.get("cache-control"), "no-store")
             self.assertEqual(r_hdrs.get("x-content-type-options"), "nosniff")
             self.assertEqual(r1["status"], "ACCEPTED")
-            self.assertEqual(r1["stage"], STAGE_REPLY)
+            self.assertEqual(r1["stage"], STAGE_TERMINAL)
             self.assertEqual(r1["terminalStatus"], "COMPLETED")
+            self.assertEqual(r1["dispatchOutcome"], "COMPLETED")
+            self.assertFalse(r1["replyDelivered"])
             self.assertFalse(r1["duplicate"])
             self.assertEqual(r1["duplicateCount"], 0)
             self.assertEqual(dispatched_ids, ["msg-e2e-1"])
@@ -420,8 +430,11 @@ class CrewStewFullStackHttpE2ETests(unittest.TestCase):
                 ">Admissions</span><span class='crewstew-v'>1",
                 ">Consumed</span><span class='crewstew-v'>1",
                 ">PKCE S256 required</span><span class='crewstew-v'>True",
-                ">Active clients</span><span class='crewstew-v'>1",
-                ">Active sessions</span><span class='crewstew-v'>1",
+                ">Registered clients</span><span class='crewstew-v'>1",
+                ">Active (unrevoked) sessions</span><span class='crewstew-v'>0",
+                ">Revoked families</span><span class='crewstew-v'>1",
+                ">Retained families</span><span class='crewstew-v'>1",
+                ">Reuse alerts</span><span class='crewstew-v'>1",
                 ">Tokens issued</span><span class='crewstew-v'>1",
                 ">Tokens rotated</span><span class='crewstew-v'>1",
                 ">Rejected</span><span class='crewstew-v'>2",
@@ -566,6 +579,114 @@ class CrewStewFullStackHttpE2ETests(unittest.TestCase):
 
             page = cpp.render_control_panel_page(receiver=health)
             self.assertIn(">Readiness mode</span><span class='crewstew-v'>receipt_only", page)
+
+
+    def test_lost_response_pusher_recovery_across_restart(self) -> None:
+        now_ts = int(time.time())
+        dispatched: list[str] = []
+
+        def dispatch(env: dict[str, object]) -> str:
+            data = env.get("data")
+            if isinstance(data, dict):
+                dispatched.append(str(data.get("messageId", "")))
+            return "COMPLETED"
+
+        env = build_wake_envelope(
+            seq=7,
+            message_id="msg-lost-resp-7",
+            sender="muse",
+            summary="Lost response pusher recovery proof",
+            timestamp="2026-12-26T20:05:00Z",
+            agent="GrokBot",
+        )
+        cursor_path = self.root / "pusher_cursor.json"
+        state_store = CursorStateStore(cursor_path)
+
+        # Phase 1: receiver accepts and persists seq=7, transport drops response after server commit.
+        recv_1 = create_receiver_server(
+            self._make_receiver_config(),
+            dispatch_fn=dispatch,
+            clock=lambda: float(now_ts),
+        )
+        with _ServerHarness(recv_1) as h1:
+            def _drop_after_commit(url: str, body: bytes, headers: dict[str, str], timeout_s: float) -> tuple[int, str]:
+                conn = http.client.HTTPConnection(h1.host, h1.port, timeout=timeout_s)
+                try:
+                    conn.request("POST", "/webhook", body=body, headers=headers)
+                    resp = conn.getresponse()
+                    resp.read()
+                    assert resp.status == 200
+                finally:
+                    conn.close()
+                raise TimeoutError("simulated lost HTTP response after commit")
+
+            cfg_1 = GrokbotWebhookConfig(
+                url=f"http://{h1.host}:{h1.port}/webhook",
+                auth_header_name="X-Test-Auth",
+                auth_header_value="synthetic-e2e-auth",
+                hmac_secret=_TEST_HMAC_SECRET,
+                enabled=True,
+                max_retries=0,
+            )
+            pusher_1 = GrokbotWebhookPusher(
+                cfg_1,
+                state_store=state_store,
+                transport=_drop_after_commit,
+                clock=lambda: float(now_ts),
+                sleep_fn=lambda _s: None,
+            )
+            res_1 = pusher_1.push_if_advanced(env)
+            self.assertNotEqual(res_1.decision, DECISION_SENT)
+            # Cursor must NOT advance after lost response.
+            self.assertEqual(state_store.read_last_seq(), -1)
+            self.assertEqual(dispatched, ["msg-lost-resp-7"])
+
+        # Phase 2: restart receiver from disk, retry via GrokbotWebhookPusher -> 200 DUPLICATE,
+        # zero second dispatch, cursor advances cleanly to 7.
+        os.chmod(self.corr_path, 0o600)
+        os.chmod(self.adm_path, 0o600)
+        recv_2 = create_receiver_server(
+            self._make_receiver_config(),
+            dispatch_fn=dispatch,
+            clock=lambda: float(now_ts + 5),
+        )
+        with _ServerHarness(recv_2) as h2:
+            captured_bodies: list[dict[str, object]] = []
+
+            def _real_post(url: str, body: bytes, headers: dict[str, str], timeout_s: float) -> tuple[int, str]:
+                conn = http.client.HTTPConnection(h2.host, h2.port, timeout=timeout_s)
+                try:
+                    conn.request("POST", "/webhook", body=body, headers=headers)
+                    resp = conn.getresponse()
+                    text = resp.read().decode("utf-8")
+                    captured_bodies.append(json.loads(text))
+                    return resp.status
+                finally:
+                    conn.close()
+
+            cfg_2 = GrokbotWebhookConfig(
+                url=f"http://{h2.host}:{h2.port}/webhook",
+                auth_header_name="X-Test-Auth",
+                auth_header_value="synthetic-e2e-auth",
+                hmac_secret=_TEST_HMAC_SECRET,
+                enabled=True,
+                max_retries=0,
+            )
+            pusher_2 = GrokbotWebhookPusher(
+                cfg_2,
+                state_store=state_store,
+                transport=_real_post,
+                clock=lambda: float(now_ts + 5),
+                sleep_fn=lambda _s: None,
+            )
+            result = pusher_2.push_if_advanced(env)
+            self.assertEqual(result.decision, DECISION_SENT)
+            self.assertEqual(result.http_status, 200)
+            self.assertEqual(state_store.read_last_seq(), 7)
+            self.assertEqual(dispatched, ["msg-lost-resp-7"])
+            self.assertEqual(len(captured_bodies), 1)
+            self.assertEqual(captured_bodies[0]["status"], "DUPLICATE")
+            self.assertTrue(captured_bodies[0]["idempotentReplay"])
 
 
 if __name__ == "__main__":

@@ -25,6 +25,7 @@ from grokbot_webhook import (
 from receiver_correlation import (
     CORRELATION_SCHEMA,
     STAGE_REPLY,
+    STAGE_TERMINAL,
     ReceiverCorrelationStore,
 )
 from receiver_endpoint import (
@@ -295,8 +296,10 @@ class ReceiverEndpointHTTPTests(unittest.TestCase):
             self.assertEqual(resp_headers.get("cache-control"), "no-store")
             self.assertEqual(resp_headers.get("x-content-type-options"), "nosniff")
             self.assertEqual(payload["status"], "ACCEPTED")
-            self.assertEqual(payload["stage"], STAGE_REPLY)
+            self.assertEqual(payload["stage"], STAGE_TERMINAL)
             self.assertEqual(payload["terminalStatus"], "COMPLETED")
+            self.assertEqual(payload["dispatchOutcome"], "COMPLETED")
+            self.assertFalse(payload["replyDelivered"])
             self.assertFalse(payload["duplicate"])
             self.assertEqual(payload["duplicateCount"], 0)
             self.assertTrue(str(payload["eventDigest"]).endswith("..."))
@@ -321,7 +324,7 @@ class ReceiverEndpointHTTPTests(unittest.TestCase):
             self.assertTrue(dup_payload["idempotentReplay"])
             self.assertTrue(dup_payload["duplicate"])
             self.assertEqual(dup_payload["duplicateCount"], 1)
-            self.assertEqual(dup_payload["stage"], STAGE_REPLY)
+            self.assertEqual(dup_payload["stage"], STAGE_TERMINAL)
             self.assertEqual(dispatched, ["ldw-relay-seq-42"])
 
             # Verify /health and /status are redacted and non-secret.
@@ -340,7 +343,8 @@ class ReceiverEndpointHTTPTests(unittest.TestCase):
             self.assertEqual(s_payload["counters"]["acceptedTotal"], 1)
             self.assertEqual(s_payload["counters"]["duplicatesTotal"], 1)
             self.assertEqual(s_payload["correlation"]["schema"], CORRELATION_SCHEMA)
-            self.assertEqual(s_payload["correlation"]["stageCounts"]["REPLY"], 1)
+            self.assertEqual(s_payload["correlation"]["stageCounts"]["TERMINAL"], 1)
+            self.assertEqual(s_payload["correlation"]["stageCounts"]["REPLY"], 0)
 
     def test_security_rejections_over_http(self) -> None:
         cfg = self._make_config(max_payload_bytes=512)
@@ -504,6 +508,44 @@ class ReceiverEndpointHTTPTests(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertEqual(pl["stage"], "TERMINAL")
         self.assertEqual(pl["terminalStatus"], "FAILED")
+
+
+    def test_explicit_reply_delivery_and_uncertain_dispatch_exception(self) -> None:
+        cfg_ok = self._make_config()
+        srv_ok = create_receiver_server(
+            cfg_ok,
+            dispatch_fn=lambda _env: {"status": "COMPLETED", "reply_delivered": True},
+            clock=lambda: self.now_value,
+        )
+        with _ServerHarness(srv_ok) as h:
+            env = _make_envelope(seq=90, message_id="m-90")
+            body = _encode(env)
+            status, payload, _ = _http_request(
+                h.host, h.port, "POST", "/webhook", body=body, headers=self._signed_headers(body)
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(payload["stage"], STAGE_REPLY)
+            self.assertTrue(payload["replyDelivered"])
+
+        def _boom(_env: dict[str, object]) -> str:
+            raise RuntimeError("boom")
+
+        env2 = _make_envelope(seq=91, message_id="m-91")
+        body2 = _encode(env2)
+        srv_err = create_receiver_server(
+            self._make_config(),
+            dispatch_fn=_boom,
+            clock=lambda: self.now_value,
+        )
+        with _ServerHarness(srv_err) as h2:
+            status, payload, _ = _http_request(
+                h2.host, h2.port, "POST", "/webhook", body=body2, headers=self._signed_headers(body2)
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(payload["stage"], STAGE_TERMINAL)
+            self.assertEqual(payload["terminalStatus"], "FAILED")
+            self.assertEqual(payload["dispatchOutcome"], "UNCERTAIN")
+            self.assertFalse(payload["replyDelivered"])
 
 
 if __name__ == "__main__":

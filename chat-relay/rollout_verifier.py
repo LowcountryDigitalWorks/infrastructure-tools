@@ -391,7 +391,7 @@ def verify_linux_unit(
                 )
             if parsed_argv != list(expected_exec_argv):
                 errors.append(
-                    f"ExecStart argv mismatch: got {parsed_argv!r}, expected {list(expected_exec_argv)!r}"
+                    f"ExecStart argv mismatch (got_len={len(parsed_argv)}, expected_len={len(expected_exec_argv)}, values redacted)"
                 )
             if expected_checkout is not None:
                 if not any(
@@ -536,7 +536,7 @@ def verify_windows_task(
                         parsed_argv = parse_windows_args(arg_raw)
                         if parsed_argv != list(expected_arguments_argv):
                             errors.append(
-                                f"Actions[0].Arguments argv mismatch: got {parsed_argv!r}, expected {list(expected_arguments_argv)!r}"
+                                f"Actions[0].Arguments argv mismatch (got_len={len(parsed_argv)}, expected_len={len(expected_arguments_argv)}, values redacted)"
                             )
                     except VerificationError as exc:
                         errors.append(str(exc))
@@ -944,12 +944,18 @@ def main(argv: list[str] | None = None) -> int:
     )
     complete_bundle = required_bundle.issubset(provided_checks)
     all_ok = all(r.ok for r in results) and len(results) > 0
+    external_proof_required = ["process_socket_absence"] if args.disposition == "stopped" else []
+    report_status = (
+        "PASS_FULL" if (all_ok and complete_bundle) else ("PASS_PARTIAL" if all_ok else "FAIL")
+    )
     report = {
         "ok": all_ok,
+        "status": report_status,
         "platform": args.platform,
         "disposition": args.disposition,
         "complete_bundle": complete_bundle,
         "partial": not complete_bundle,
+        "external_proof_required": external_proof_required,
         "checks": [r.to_dict() for r in results],
     }
 

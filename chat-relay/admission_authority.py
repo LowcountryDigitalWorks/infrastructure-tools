@@ -439,6 +439,8 @@ class AdmissionAuthority:
 
     def bind_ledger(self, store: ReceiverCorrelationStore) -> str:
         """Explicitly bind and persist this authority to a receiver ledger identity."""
+        if hasattr(store, "ensure_persisted"):
+            store.ensure_persisted()
         store_ledger_id = _get_store_ledger_id(store)
         with self._thread_lock:
             with self._lock_context():

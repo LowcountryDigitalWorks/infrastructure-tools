@@ -811,10 +811,17 @@ class DurableOAuthStore:
     def index_stats(self) -> dict[str, int]:
         """Return redacted counts and configured bounds (zero tokens, zero hashes)."""
         def _op(state: _StoreState, _now: float) -> dict[str, int]:
+            revoked_families = sum(1 for f in state.families.values() if f.revoked)
+            unrevoked_families = len(state.families) - revoked_families
+            reuse_revoked_families = sum(1 for f in state.families.values() if f.reuse_detected)
             return {
                 "registered_clients": len(state.clients),
                 "active_codes": len(state.codes),
                 "active_families": len(state.families),
+                "unrevoked_families": unrevoked_families,
+                "revoked_families": revoked_families,
+                "total_families": len(state.families),
+                "reuse_revoked_families": reuse_revoked_families,
                 "access_index_size": len(state.access_index),
                 "refresh_index_size": len(state.refresh_index),
                 "max_clients": self._max_clients,
@@ -1080,6 +1087,44 @@ class DurableOAuthStore:
         def _op(state: _StoreState, _now: float) -> bool:
             family = state.families.get(family_id)
             if family is None:
+                return False
+            self._revoke_family(state, family)
+            return True
+
+        return self._transact(_op)
+
+    def revoke_token(
+        self,
+        token: str,
+        *,
+        client_id: str,
+        token_type_hint: str | None = None,
+    ) -> bool:
+        """RFC 7009 client-bound token revocation inside one durable transaction.
+
+        Returns False for unknown or already-revoked tokens (200 no-op).
+        Raises OAuthError("invalid_client", ...) when the token belongs to a different client.
+        """
+        if not isinstance(token, str) or not token:
+            return False
+        if not isinstance(client_id, str) or not client_id.strip():
+            raise OAuthError("invalid_client", "client_id is required for token revocation")
+        cleaned_client = client_id.strip()
+        digest = hash_token_sha256(token)
+
+        def _op(state: _StoreState, _now: float) -> bool:
+            if token_type_hint == "access_token":
+                family_id = state.access_index.get(digest) or state.refresh_index.get(digest)
+            else:
+                family_id = state.refresh_index.get(digest) or state.access_index.get(digest)
+            if family_id is None:
+                return False
+            family = state.families.get(family_id)
+            if family is None:
+                return False
+            if not hmac.compare_digest(cleaned_client, family.client_id):
+                raise OAuthError("invalid_client", "token does not belong to client")
+            if family.revoked:
                 return False
             self._revoke_family(state, family)
             return True

@@ -461,5 +461,28 @@ class TestAdmissionAuthority(unittest.TestCase):
             self.assertEqual(ctx2.exception.code, "ADMISSION_LINEAGE_MISMATCH")
 
 
+    def test_bind_ledger_persists_initialized_generation_before_first_receipt(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            corr_path = root / "corr.json"
+            adm_path = root / "adm.json"
+            secret = b"test-master-secret-32-bytes-long!"
+
+            store_1 = ReceiverCorrelationStore(corr_path)
+            auth_1 = AdmissionAuthority(adm_path, master_secret=secret, lineage_epoch="v1")
+            bound_id = auth_1.bind_ledger(store_1)
+            self.assertTrue(corr_path.exists())
+            proof = auth_1.issue_admission(room_id="room-1", event_id="evt-pre-crash")
+
+            # Restart both stores before any receipt was written.
+            store_2 = ReceiverCorrelationStore(corr_path)
+            auth_2 = AdmissionAuthority(adm_path, master_secret=secret, lineage_epoch="v1")
+            self.assertEqual(store_2.ledger_id, bound_id)
+            self.assertEqual(auth_2.ledger_id, bound_id)
+
+            receipt = auth_2.admit_receipt(store_2, room_id="room-1", event_id="evt-pre-crash", proof=proof)
+            self.assertEqual(receipt.stage, "RECEIVED")
+
+
 if __name__ == "__main__":
     unittest.main()
