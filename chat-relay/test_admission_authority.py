@@ -58,7 +58,8 @@ class TestAdmissionAuthority(unittest.TestCase):
         now = [1_798_400_000.0]
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "admission.json"
-            auth = AdmissionAuthority(path, master_secret=self._SECRET, clock=lambda: now[0])
+            corr_tmp = ReceiverCorrelationStore(Path(tmp) / "corr.json", clock=lambda: now[0])
+            auth = AdmissionAuthority(path, master_secret=self._SECRET, ledger_id=corr_tmp.ledger_id, clock=lambda: now[0])
             proof = auth.issue_admission(room_id="pilot-room", event_id="evt-secret-id-1")
             self.assertNotIn(proof.mac, repr(proof))
 
@@ -157,8 +158,8 @@ class TestAdmissionAuthority(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             adm_path = Path(tmp) / "admission.json"
             corr_path = Path(tmp) / "correlation.json"
-            auth = AdmissionAuthority(adm_path, master_secret=self._SECRET, lineage_epoch="lin-rec", clock=clock)
             store = ReceiverCorrelationStore(corr_path, clock=clock)
+            auth = AdmissionAuthority(adm_path, master_secret=self._SECRET, lineage_epoch="lin-rec", ledger_id=store.ledger_id, clock=clock)
 
             # Case A: crash BEFORE record_receipt commits -> stays PREPARED, recovers cleanly after restart.
             proof_a = auth.issue_admission(room_id="pilot-room", event_id="evt-crash-before")
@@ -202,7 +203,8 @@ class TestAdmissionAuthority(unittest.TestCase):
     def test_missing_previously_initialized_authority_store_fails_closed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             adm_path = Path(tmp) / "admission.json"
-            auth = AdmissionAuthority(adm_path, master_secret=self._SECRET, clock=lambda: 1000.0)
+            corr_m = ReceiverCorrelationStore(Path(tmp) / "corr.json", clock=lambda: 1000.0)
+            auth = AdmissionAuthority(adm_path, master_secret=self._SECRET, ledger_id=corr_m.ledger_id, clock=lambda: 1000.0)
             auth.issue_admission(room_id="pilot-room", event_id="evt-1")
             adm_path.unlink()
             with self.assertRaises(RelayError) as ctx:
@@ -245,6 +247,7 @@ class TestAdmissionAuthority(unittest.TestCase):
             corr_path.write_text(json.dumps(legacy_doc), encoding="utf-8")
             os.chmod(corr_path, 0o600)
             legacy_store = ReceiverCorrelationStore(corr_path, clock=clock)
+            auth.bind_ledger(legacy_store)
 
             proof = auth.issue_admission(room_id="pilot-room", event_id="evt-post-legacy")
             with self.assertRaises(RelayError) as ctx:
@@ -277,6 +280,7 @@ class TestAdmissionAuthority(unittest.TestCase):
                 tombstone_ttl_s=10.0,
                 clock=clock,
             )
+            auth.bind_ledger(corr)
 
             sent_count = [0]
 
@@ -424,6 +428,37 @@ class TestAdmissionAuthority(unittest.TestCase):
             corr_r.advance_stage("eid-fresh-6", STAGE_REPLY)
             final_state = corr_r.evaluate_recovery_state("eid-fresh-6", sender_dispatched=True)
             self.assertEqual(final_state["classification"], RECOVERY_POST_DISPATCH_TERMINAL)
+
+
+
+    def test_refuses_unbound_issuance_and_same_path_ledger_reset(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            adm_path = Path(tmp) / "admission.json"
+            adm_unbound_path = Path(tmp) / "admission_unbound.json"
+            corr_path = Path(tmp) / "correlation.json"
+            unbound = AdmissionAuthority(adm_unbound_path, master_secret=self._SECRET, clock=lambda: 1000.0)
+            with self.assertRaises(RelayError) as ctx:
+                unbound.issue_admission(room_id="pilot-room", event_id="evt-unbound")
+            self.assertEqual(ctx.exception.code, "ADMISSION_LEDGER_UNBOUND")
+
+            store1 = ReceiverCorrelationStore(corr_path, clock=lambda: 1000.0)
+            auth = AdmissionAuthority(
+                adm_path,
+                master_secret=self._SECRET,
+                ledger_id=store1.ledger_id,
+                clock=lambda: 1000.0,
+            )
+            p1 = auth.issue_admission(room_id="pilot-room", event_id="evt-orig")
+            r1 = auth.admit_receipt(store1, room_id="pilot-room", event_id="evt-orig", proof=p1)
+            self.assertFalse(r1.duplicate)
+
+            # Simulate deleting & recreating the ledger file at the SAME path.
+            corr_path.unlink()
+            store2 = ReceiverCorrelationStore(corr_path, clock=lambda: 1001.0)
+            self.assertNotEqual(store1.ledger_id, store2.ledger_id)
+            with self.assertRaises(RelayError) as ctx2:
+                auth.admit_receipt(store2, room_id="pilot-room", event_id="evt-new")
+            self.assertEqual(ctx2.exception.code, "ADMISSION_LINEAGE_MISMATCH")
 
 
 if __name__ == "__main__":
