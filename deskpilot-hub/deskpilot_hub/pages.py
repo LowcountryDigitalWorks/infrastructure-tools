@@ -17,7 +17,7 @@ HTML_HEADERS = {
         f"{_OAUTH_AUTHORIZE_CSP}; form-action 'self'"
     ),
     "X-Frame-Options": "DENY",
-    "Referrer-Policy": "no-referrer",
+    "Referrer-Policy": "same-origin",
     "Cache-Control": "no-store",
     "X-Content-Type-Options": "nosniff",
 }

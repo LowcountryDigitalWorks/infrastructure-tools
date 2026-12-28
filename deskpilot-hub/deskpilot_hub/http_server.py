@@ -139,6 +139,13 @@ class HubHandler(BaseHTTPRequestHandler):
         if origin is None:
             return
         candidate = origin.strip().rstrip("/").lower()
+        # Browsers serialize Origin as "null" on same-origin form POSTs when the
+        # document's referrer policy hid the origin (for example a cached
+        # no-referrer page). Sec-Fetch-Site is a forbidden header name, so a
+        # cross-site page cannot set it to same-origin. Accept that pair only.
+        # Origin: null without Sec-Fetch-Site: same-origin stays rejected.
+        if candidate == "null" and fetch_site == "same-origin":
+            return
         issuer = urlsplit(self._app().config.issuer)
         accepted = {f"{issuer.scheme}://{issuer.netloc}".lower()}
         host = (self.headers.get("Host") or "").strip().lower()

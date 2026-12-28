@@ -270,7 +270,7 @@ def test_account_panel_client_revoke_audit_and_latency(hub, mock_target):
     status, headers, page = hub["client"].request("GET", "/account", headers={"Cookie": cookie})
     assert status == 200
     assert headers["x-frame-options"] == "DENY"
-    assert headers["referrer-policy"] == "no-referrer"
+    assert headers["referrer-policy"] == "same-origin"
     assert headers["cache-control"] == "no-store"
     assert b"Connected OAuth clients" in page
     assert b"Active browser sessions" in page
