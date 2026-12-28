@@ -67,12 +67,30 @@
       },
     });
     var nextField = document.querySelector('input[name="next"]');
-    var nextPath = nextField && nextField.value ? nextField.value : "";
-    if (nextPath === "/console" || nextPath.indexOf("/console/") === 0) {
+    var nextPath = safeConsoleNext(nextField && nextField.value ? nextField.value : "");
+    if (nextPath) {
       window.location.assign(nextPath);
       return;
     }
     window.location.reload();
+  }
+
+  function safeConsoleNext(raw) {
+    if (raw === "/console" || raw === "/console/") {
+      return "/console/fleet";
+    }
+    if (typeof raw !== "string" || !/^\/console(?:\/[A-Za-z0-9._~-]+)+$/.test(raw)) {
+      return "";
+    }
+    var parts = raw.split("/");
+    var safe = "/console";
+    for (var i = 2; i < parts.length; i += 1) {
+      if (!/^[A-Za-z0-9._~-]+$/.test(parts[i])) {
+        return "";
+      }
+      safe += "/" + parts[i];
+    }
+    return safe;
   }
 
   async function register() {

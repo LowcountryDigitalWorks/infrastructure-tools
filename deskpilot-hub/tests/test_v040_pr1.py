@@ -94,6 +94,14 @@ def test_console_index_served_for_owner_and_spa_fallback(hub):
         assert headers.get("cache-control") == "no-store"
 
 
+def test_passkey_console_return_uses_allowlisted_next():
+    source = Path(__file__).resolve().parents[1] / "deskpilot_hub" / "static" / "webauthn.js"
+    text = source.read_text(encoding="utf-8")
+    assert "safeConsoleNext" in text
+    assert "window.location.assign(nextPath)" in text
+    assert 'nextPath.indexOf("/console/")' not in text
+
+
 def test_console_assets_are_served(hub):
     status, headers, body = hub["client"].request("GET", "/console/theme-boot.js")
     assert status == 200
