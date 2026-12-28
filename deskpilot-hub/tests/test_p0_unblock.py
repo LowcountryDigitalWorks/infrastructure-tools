@@ -13,7 +13,7 @@ import pytest
 from deskpilot_hub import __version__
 from deskpilot_hub.cli import build_parser, init_owner
 from deskpilot_hub.config import load_config
-from deskpilot_hub.crypto_util import write_private_file
+from deskpilot_hub.crypto_util import chmod_private_dir, write_private_file
 from deskpilot_hub.elevated import ElevatedStore
 from deskpilot_hub.errors import HubError
 from deskpilot_hub.target_agent import TargetHttpServer, TargetRuntime, _redact_text
@@ -259,7 +259,9 @@ def test_per_target_capability_advertisement_and_probe_health(tmp_path):
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        tok_file = tmp_path / "tok.txt"
+        priv_dir = tmp_path / "priv"
+        chmod_private_dir(priv_dir)
+        tok_file = priv_dir / "tok.txt"
         write_private_file(tok_file, "secret-target-token\n")
         target = Target(
             name="synthetic-host",
