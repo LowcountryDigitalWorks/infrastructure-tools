@@ -80,6 +80,22 @@ python3 chat-relay/receiver_endpoint.py --env-file /var/lib/crewstew/receiver.en
   --check-config
 ```
 
+Write the newly provisioned HMAC secret file path into `receiver.env` (mode `0600`, never inline the secret value):
+
+```ini
+CREWSTEW_RECEIVER_ENABLED=1
+CREWSTEW_RECEIVER_HMAC_SECRET_FILE=/var/lib/crewstew/hmac.secret
+CREWSTEW_ADMISSION_MASTER_SECRET_FILE=/var/lib/crewstew/admission.secret
+CREWSTEW_RECONCILIATION_SECRET_FILE=/var/lib/crewstew/reconciliation.secret
+CREWSTEW_CORRELATION_PATH=/var/lib/crewstew/correlation.json
+CREWSTEW_ADMISSION_PATH=/var/lib/crewstew/admission.json
+CREWSTEW_DISPATCHER_MODE=poll_only
+```
+
 - All three secrets (`hmac_secret`, `admission_master_secret`, `reconciliation_secret`) must be strictly distinct; collisions fail closed (`SECRET_COLLISION_REFUSED` / `RECONCILIATION_SECRET_REUSE_REFUSED`).
-- `correlation_path` and `admission_path` must be explicit, non-overlapping, non-symlink, regular files (existing files must be POSIX `0600`).
-- Stock CLI `--serve` fails closed with `403 DISPATCHER_REQUIRED` unless `--poll-only` (or `CREWSTEW_DISPATCHER_MODE=poll_only`) is explicitly passed; in `poll_only` mode without a pinned dispatcher, `handle_delivery()` records `ACK` at most and reports `POLL_ONLY` / `NO_DISPATCHER` / `UNCONFIGURED` rather than claiming execution.
+- On POSIX, every secret file and existing store file must have **exact** mode `0600` (not `0400` or `0700`), match the expected owner UID, sit inside an owner-private (`mode & 0o077 == 0`) immediate parent directory with a symlink-free absolute ancestor chain, and have distinct `(st_dev, st_ino)` file identities (hard links/inode aliases are rejected fail-closed with `SECRET_FILE_ALIAS_REFUSED`, `STORE_PATH_OVERLAP_REFUSED`, or `FILE_IDENTITY_COLLISION_REFUSED`).
+- Native Windows NTFS ACL qualification remains a separate route; do not rely on POSIX mode bits on NTFS.
+- Dispatcher modes are strictly enforced before store mutation or socket bind:
+  - `none` and `poll_only` never invoke callbacks and never report `PINNED` (passing a `dispatch_fn` or `dispatch_adapter_id` fails closed with `DISPATCHER_MODE_CONFLICT`).
+  - `pinned` requires an immutable `dispatcher_allowlist` tuple, a matching `dispatcher_adapter_id`, and a callable `dispatch_fn` (`DISPATCHER_ALLOWLIST_REQUIRED`, `DISPATCHER_ADAPTER_REQUIRED`, `DISPATCHER_ADAPTER_NOT_ALLOWLISTED`, `DISPATCHER_ADAPTER_MISMATCH`, `DISPATCHER_REQUIRED`).
+  - Stock CLI `--serve` stays strictly on `poll_only` until a reviewed external adapter is wired (`403 DISPATCHER_REQUIRED` otherwise).

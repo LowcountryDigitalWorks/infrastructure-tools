@@ -268,6 +268,9 @@ class ReceiverEndpointHTTPTests(unittest.TestCase):
             "room_id": "pilot-room",
             "lineage_epoch": "epoch-1",
             "max_payload_bytes": 1024,
+            "dispatcher_mode": "pinned",
+            "dispatcher_allowlist": ("test-pinned-adapter",),
+            "dispatcher_adapter_id": "test-pinned-adapter",
         }
         kwargs.update(overrides)
         return ReceiverEndpointConfig(**kwargs)  # type: ignore[arg-type]
@@ -349,7 +352,7 @@ class ReceiverEndpointHTTPTests(unittest.TestCase):
             self.assertEqual(s_payload["correlation"]["stageCounts"]["REPLY"], 0)
 
     def test_security_rejections_over_http(self) -> None:
-        cfg = self._make_config(max_payload_bytes=512)
+        cfg = self._make_config(max_payload_bytes=512, dispatcher_mode="none", dispatcher_allowlist=(), dispatcher_adapter_id=None)
         server = create_receiver_server(cfg, clock=lambda: self.now_value)
         with _ServerHarness(server) as h:
             env = _make_envelope(seq=10, message_id="m-10")
@@ -433,7 +436,7 @@ class ReceiverEndpointHTTPTests(unittest.TestCase):
             self.assertEqual(server.service.correlation_store.summary()["record_count"], 0)
 
     def test_restart_persistence_and_grokbot_pusher_interop(self) -> None:
-        cfg = self._make_config()
+        cfg = self._make_config(dispatcher_mode="none", dispatcher_allowlist=(), dispatcher_adapter_id=None)
         env = _make_envelope(seq=77, message_id="m-77")
 
         # Instance 1 receives signed delivery from actual GrokbotWebhookPusher.
@@ -477,7 +480,7 @@ class ReceiverEndpointHTTPTests(unittest.TestCase):
 
     def test_disabled_service_and_external_proof_mode_and_dispatch_failure(self) -> None:
         # Disabled service returns 503.
-        disabled_cfg = self._make_config(enabled=False)
+        disabled_cfg = self._make_config(enabled=False, dispatcher_mode="none", dispatcher_allowlist=(), dispatcher_adapter_id=None)
         disabled_service = ReceiverEndpointService(disabled_cfg, clock=lambda: self.now_value)
         body = _encode(_make_envelope(seq=1))
         st, pl = disabled_service.handle_delivery(headers=self._signed_headers(body), raw_body=body)
@@ -489,6 +492,9 @@ class ReceiverEndpointHTTPTests(unittest.TestCase):
             correlation_path=self.root / "strict_corr.json",
             admission_path=self.root / "strict_adm.json",
             auto_issue_admission=False,
+            dispatcher_mode="none",
+            dispatcher_allowlist=(),
+            dispatcher_adapter_id=None,
         )
         strict_service = ReceiverEndpointService(strict_cfg, clock=lambda: self.now_value)
         st, pl = strict_service.handle_delivery(headers=self._signed_headers(body), raw_body=body)
@@ -560,7 +566,7 @@ class TestTR460ReceiverRegressions(unittest.TestCase):
     def tearDown(self) -> None:
         self._td.cleanup()
 
-    def _cfg(self) -> ReceiverEndpointConfig:
+    def _cfg(self, *, pinned: bool = True) -> ReceiverEndpointConfig:
         return ReceiverEndpointConfig(
             enabled=True,
             hmac_secret=self.secret,
@@ -568,6 +574,9 @@ class TestTR460ReceiverRegressions(unittest.TestCase):
             admission_path=self.root / "adm.json",
             admission_master_secret=b"a" * 32,
             auto_issue_admission=True,
+            dispatcher_mode="pinned" if pinned else "none",
+            dispatcher_allowlist=("test-tr460-adapter",) if pinned else (),
+            dispatcher_adapter_id="test-tr460-adapter" if pinned else None,
         )
 
     def _signed(self, body: bytes) -> dict[str, str]:
@@ -578,7 +587,7 @@ class TestTR460ReceiverRegressions(unittest.TestCase):
 
     def test_ensure_persisted_refuses_recreate_and_health_fails_closed(self) -> None:
         cfg = self._cfg()
-        svc = ReceiverEndpointService(cfg, clock=lambda: self.now_value)
+        svc = ReceiverEndpointService(self._cfg(pinned=False), clock=lambda: self.now_value)
         body = _encode(_make_envelope(seq=1, message_id="m-1"))
         st, _ = svc.handle_delivery(headers=self._signed(body), raw_body=body)
         self.assertEqual(st, 200)
@@ -680,7 +689,7 @@ class TestTR460ReceiverRegressions(unittest.TestCase):
         # Clock regression during reconciliation must fail closed even with valid MAC.
         earlier = self.now_value - 10.0
         svc_back = ReceiverEndpointService(
-            cfg,
+            self._cfg(pinned=False),
             reconciliation_secret="test-reconciliation-secret-tr460",
             clock=lambda: earlier,
         )
@@ -704,7 +713,7 @@ class TestTR460ReceiverRegressions(unittest.TestCase):
         # Authenticated monotonic reconciliation WITHOUT reply_delivered leaves stage at TERMINAL.
         later = self.now_value + 5.0
         svc_ok = ReceiverEndpointService(
-            cfg,
+            self._cfg(pinned=False),
             reconciliation_secret="test-reconciliation-secret-tr460",
             clock=lambda: later,
         )
@@ -764,7 +773,7 @@ class TestTR460ReceiverRegressions(unittest.TestCase):
         # Atomic reconciliation + STAGE_REPLY commit with bound evidence MAC.
         later = self.now_value + 10.0
         svc2 = ReceiverEndpointService(
-            cfg,
+            self._cfg(pinned=False),
             reconciliation_secret="test-reconciliation-secret-tr460",
             clock=lambda: later,
         )
@@ -812,7 +821,7 @@ class TestTR460ReceiverRegressions(unittest.TestCase):
         self.assertFalse(pl["replyDelivered"])
 
         # Duplicate replay and restart readback must also report replyDelivered=False.
-        svc_restart = ReceiverEndpointService(cfg, clock=lambda: self.now_value + 1.0)
+        svc_restart = ReceiverEndpointService(self._cfg(pinned=False), clock=lambda: self.now_value + 1.0)
         st_dup, pl_dup = svc_restart.handle_delivery(headers=self._signed(body), raw_body=body)
         self.assertEqual(st_dup, 200)
         self.assertTrue(pl_dup["duplicate"])
@@ -855,7 +864,7 @@ class TestTR460ReceiverRegressions(unittest.TestCase):
         # Reconcile at t + 20 without committing STAGE_REPLY yet.
         reconcile_time = self.now_value + 20.0
         svc_rec = ReceiverEndpointService(
-            cfg,
+            self._cfg(pinned=False),
             reconciliation_secret="test-reconciliation-secret-tr463",
             clock=lambda: reconcile_time,
         )
@@ -875,14 +884,14 @@ class TestTR460ReceiverRegressions(unittest.TestCase):
 
         # Clock sample between TERMINAL (t) and reconciled_at (t+20) must be refused.
         mid_time = self.now_value + 10.0
-        svc_mid = ReceiverEndpointService(cfg, clock=lambda: mid_time)
+        svc_mid = ReceiverEndpointService(self._cfg(pinned=False), clock=lambda: mid_time)
         with self.assertRaises(RelayError) as ctx:
             svc_mid.correlation_store.advance_stage(event_id, STAGE_REPLY)
         self.assertEqual(ctx.exception.status, 409)
         self.assertEqual(ctx.exception.code, "CORRELATION_STAGE_TIMESTAMP_REGRESSION")
 
         # Clock sample >= reconciled_at succeeds.
-        svc_ok = ReceiverEndpointService(cfg, clock=lambda: reconcile_time + 1.0)
+        svc_ok = ReceiverEndpointService(self._cfg(pinned=False), clock=lambda: reconcile_time + 1.0)
         rec = svc_ok.correlation_store.advance_stage(event_id, STAGE_REPLY)
         self.assertEqual(rec.stage, STAGE_REPLY)
 
@@ -890,14 +899,14 @@ class TestTR460ReceiverRegressions(unittest.TestCase):
         cfg = self._cfg()
         # Reusing delivery HMAC secret must be refused.
         with self.assertRaises(RelayError) as ctx_reuse:
-            ReceiverEndpointService(cfg, reconciliation_secret=cfg.hmac_secret)
+            ReceiverEndpointService(self._cfg(pinned=False), reconciliation_secret=cfg.hmac_secret)
         self.assertEqual(ctx_reuse.exception.status, 400)
         self.assertEqual(ctx_reuse.exception.code, "RECONCILIATION_SECRET_REUSE_REFUSED")
 
         # Empty or CR/LF secret must be refused.
         for bad_secret in ("", "bad\nsecret", "bad\rsecret"):
             with self.assertRaises(RelayError) as ctx_bad:
-                ReceiverEndpointService(cfg, reconciliation_secret=bad_secret)
+                ReceiverEndpointService(self._cfg(pinned=False), reconciliation_secret=bad_secret)
             self.assertEqual(ctx_bad.exception.status, 400)
             self.assertEqual(ctx_bad.exception.code, "INVALID_RECONCILIATION_SECRET")
 
@@ -918,7 +927,7 @@ class TestTR460ReceiverRegressions(unittest.TestCase):
         # MAC computed with delivery secret must be rejected when separate secret is configured.
         sep_secret = "independent-operator-reconciliation-key-2026"
         svc_sep = ReceiverEndpointService(
-            cfg,
+            self._cfg(pinned=False),
             reconciliation_secret=sep_secret,
             clock=lambda: self.now_value + 5.0,
         )
@@ -1006,7 +1015,7 @@ class TestTR460ReceiverRegressions(unittest.TestCase):
         cfg.correlation_path.write_text(json.dumps(raw_doc), encoding="utf-8")
         cfg.correlation_path.chmod(0o600)
 
-        svc_reload = ReceiverEndpointService(cfg, clock=lambda: self.now_value + 5.0)
+        svc_reload = ReceiverEndpointService(self._cfg(pinned=False), clock=lambda: self.now_value + 5.0)
         svc_reload.correlation_store.verify_integrity()
         loaded = list(svc_reload.correlation_store._records.values())[0]
         self.assertFalse(loaded["reconciliation_verified"])
@@ -1101,7 +1110,7 @@ class TestTR460ReceiverRegressions(unittest.TestCase):
         cfg.correlation_path.write_text(json.dumps(raw_doc), encoding="utf-8")
         cfg.correlation_path.chmod(0o600)
 
-        svc_reload = ReceiverEndpointService(cfg, clock=lambda: self.now_value + 5.0)
+        svc_reload = ReceiverEndpointService(self._cfg(pinned=False), clock=lambda: self.now_value + 5.0)
         legacy_state = svc_reload.correlation_store.evaluate_recovery_state(event_id, sender_dispatched=True)
         self.assertFalse(legacy_state["reconciliation_verified"])
         self.assertEqual(legacy_state["reconciliation_key_scope"], "LEGACY_UNKNOWN")
@@ -1180,7 +1189,7 @@ class TestTR460ReceiverRegressions(unittest.TestCase):
         cfg.correlation_path.write_text(json.dumps(raw_doc), encoding="utf-8")
         cfg.correlation_path.chmod(0o600)
 
-        svc_reload = ReceiverEndpointService(cfg, clock=lambda: self.now_value + 5.0)
+        svc_reload = ReceiverEndpointService(self._cfg(pinned=False), clock=lambda: self.now_value + 5.0)
         svc_reload.correlation_store.verify_integrity()
         loaded = list(svc_reload.correlation_store._records.values())[0]
         self.assertEqual(loaded["reconciliation_key_scope"], "LEGACY_UNKNOWN")
@@ -1316,19 +1325,29 @@ class TestPR469LauncherWiring(unittest.TestCase):
         self.assertEqual(cfg.reconciliation_secret, rec_s)
         self.assertNotIn(rec_s, repr(cfg))
 
-        # Collision: reconciliation secret == delivery secret
+        # Alias: same secret file inode reused across two keys -> SECRET_FILE_ALIAS_REFUSED
         with self.assertRaises(RelayError) as ctx:
             ReceiverEndpointConfig.from_mapping({**env, "CREWSTEW_RECONCILIATION_SECRET_FILE": str(hmac_p)})
+        self.assertEqual(ctx.exception.code, "SECRET_FILE_ALIAS_REFUSED")
+
+        # Distinct files with equal secret content -> content collision refused
+        hmac_dup_p = self.root / "hmac_dup.secret"
+        hmac_dup_p.write_text(hmac_s + "\n", encoding="utf-8")
+        os.chmod(hmac_dup_p, 0o600)
+        adm_dup_p = self.root / "adm_dup.secret"
+        adm_dup_p.write_text(adm_s + "\n", encoding="utf-8")
+        os.chmod(adm_dup_p, 0o600)
+
+        with self.assertRaises(RelayError) as ctx:
+            ReceiverEndpointConfig.from_mapping({**env, "CREWSTEW_RECONCILIATION_SECRET_FILE": str(hmac_dup_p)})
         self.assertEqual(ctx.exception.code, "RECONCILIATION_SECRET_REUSE_REFUSED")
 
-        # Collision: reconciliation secret == admission master secret
         with self.assertRaises(RelayError) as ctx:
-            ReceiverEndpointConfig.from_mapping({**env, "CREWSTEW_RECONCILIATION_SECRET_FILE": str(adm_p)})
+            ReceiverEndpointConfig.from_mapping({**env, "CREWSTEW_RECONCILIATION_SECRET_FILE": str(adm_dup_p)})
         self.assertEqual(ctx.exception.code, "RECONCILIATION_SECRET_REUSE_REFUSED")
 
-        # Collision: hmac secret == admission master secret
         with self.assertRaises(RelayError) as ctx:
-            ReceiverEndpointConfig.from_mapping({**env, "CREWSTEW_ADMISSION_MASTER_SECRET_FILE": str(hmac_p)})
+            ReceiverEndpointConfig.from_mapping({**env, "CREWSTEW_ADMISSION_MASTER_SECRET_FILE": str(hmac_dup_p)})
         self.assertEqual(ctx.exception.code, "SECRET_COLLISION_REFUSED")
 
         # Missing admission master secret fails closed
@@ -1381,6 +1400,9 @@ class TestPR469LauncherWiring(unittest.TestCase):
             enabled=True,
             room_id="pilot-room",
             lineage_epoch="epoch-469",
+            dispatcher_mode="pinned",
+            dispatcher_allowlist=("synthetic-pinned-adapter",),
+            dispatcher_adapter_id="synthetic-pinned-adapter",
         )
         # Separate reconciliation_secret wired explicitly through create_receiver_server()
         seen: list[str] = []
@@ -1504,3 +1526,199 @@ class TestPR469LauncherWiring(unittest.TestCase):
             ]
         )
         self.assertEqual(rc_serve, 2)
+
+
+class TestPR470Residuals(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _provision(self, name: str) -> tuple[Path, str]:
+        path = self.root / name
+        provision_secret_file(path)
+        return path, read_secret_file(path)
+
+    def test_dispatcher_mode_x_binding_negative_matrix(self) -> None:
+        _, hmac_s = self._provision("hmac.secret")
+        _, adm_s = self._provision("adm.secret")
+        corr_p = self.root / "corr.json"
+        adm_store_p = self.root / "adm.json"
+        dummy_fn = lambda _env: "COMPLETED"
+
+        # 1. none + callback -> DISPATCHER_MODE_CONFLICT (before store creation)
+        cfg_none = ReceiverEndpointConfig(
+            hmac_secret=hmac_s,
+            correlation_path=corr_p,
+            admission_path=adm_store_p,
+            admission_master_secret=adm_s.encode("utf-8"),
+            enabled=True,
+            dispatcher_mode="none",
+        )
+        with self.assertRaises(RelayError) as ctx:
+            create_receiver_server(cfg_none, dispatch_fn=dummy_fn)
+        self.assertEqual(ctx.exception.code, "DISPATCHER_MODE_CONFLICT")
+        self.assertFalse(corr_p.exists())
+        self.assertFalse(adm_store_p.exists())
+
+        # 2. poll_only + callback -> DISPATCHER_MODE_CONFLICT (before store creation)
+        cfg_poll = ReceiverEndpointConfig(
+            hmac_secret=hmac_s,
+            correlation_path=corr_p,
+            admission_path=adm_store_p,
+            admission_master_secret=adm_s.encode("utf-8"),
+            enabled=True,
+            dispatcher_mode="poll_only",
+        )
+        with self.assertRaises(RelayError) as ctx:
+            create_receiver_server(cfg_poll, dispatch_fn=dummy_fn)
+        self.assertEqual(ctx.exception.code, "DISPATCHER_MODE_CONFLICT")
+        self.assertFalse(corr_p.exists())
+        self.assertFalse(adm_store_p.exists())
+
+        # 3. none + adapter_id -> DISPATCHER_MODE_CONFLICT
+        with self.assertRaises(RelayError) as ctx:
+            ReceiverEndpointConfig(
+                hmac_secret=hmac_s,
+                correlation_path=corr_p,
+                admission_path=adm_store_p,
+                admission_master_secret=adm_s.encode("utf-8"),
+                dispatcher_mode="none",
+                dispatcher_adapter_id="some-adapter",
+            )
+        self.assertEqual(ctx.exception.code, "DISPATCHER_MODE_CONFLICT")
+
+        # 4. pinned without allowlist -> DISPATCHER_ALLOWLIST_REQUIRED
+        with self.assertRaises(RelayError) as ctx:
+            ReceiverEndpointConfig(
+                hmac_secret=hmac_s,
+                correlation_path=corr_p,
+                admission_path=adm_store_p,
+                admission_master_secret=adm_s.encode("utf-8"),
+                dispatcher_mode="pinned",
+            )
+        self.assertEqual(ctx.exception.code, "DISPATCHER_ALLOWLIST_REQUIRED")
+
+        # 5. pinned with allowlist but no adapter_id -> DISPATCHER_ADAPTER_REQUIRED
+        with self.assertRaises(RelayError) as ctx:
+            ReceiverEndpointConfig(
+                hmac_secret=hmac_s,
+                correlation_path=corr_p,
+                admission_path=adm_store_p,
+                admission_master_secret=adm_s.encode("utf-8"),
+                dispatcher_mode="pinned",
+                dispatcher_allowlist=("adapter-a",),
+            )
+        self.assertEqual(ctx.exception.code, "DISPATCHER_ADAPTER_REQUIRED")
+
+        # 6. pinned with non-allowlisted adapter_id -> DISPATCHER_ADAPTER_NOT_ALLOWLISTED
+        with self.assertRaises(RelayError) as ctx:
+            ReceiverEndpointConfig(
+                hmac_secret=hmac_s,
+                correlation_path=corr_p,
+                admission_path=adm_store_p,
+                admission_master_secret=adm_s.encode("utf-8"),
+                dispatcher_mode="pinned",
+                dispatcher_allowlist=("adapter-a",),
+                dispatcher_adapter_id="adapter-evil",
+            )
+        self.assertEqual(ctx.exception.code, "DISPATCHER_ADAPTER_NOT_ALLOWLISTED")
+
+        # 7. pinned with valid config but missing callable -> DISPATCHER_REQUIRED
+        cfg_pinned = ReceiverEndpointConfig(
+            hmac_secret=hmac_s,
+            correlation_path=corr_p,
+            admission_path=adm_store_p,
+            admission_master_secret=adm_s.encode("utf-8"),
+            enabled=True,
+            dispatcher_mode="pinned",
+            dispatcher_allowlist=("adapter-a",),
+            dispatcher_adapter_id="adapter-a",
+        )
+        with self.assertRaises(RelayError) as ctx:
+            create_receiver_server(cfg_pinned, dispatch_fn=None)
+        self.assertEqual(ctx.exception.code, "DISPATCHER_REQUIRED")
+        self.assertFalse(corr_p.exists())
+
+        # 8. pinned with mismatched runtime adapter id -> DISPATCHER_ADAPTER_MISMATCH
+        with self.assertRaises(RelayError) as ctx:
+            create_receiver_server(
+                cfg_pinned,
+                dispatch_fn=dummy_fn,
+                dispatch_adapter_id="adapter-b",
+            )
+        self.assertEqual(ctx.exception.code, "DISPATCHER_ADAPTER_MISMATCH")
+        self.assertFalse(corr_p.exists())
+
+        # 9. poll_only status is strictly POLL_ONLY, never PINNED
+        srv_poll = create_receiver_server(cfg_poll)
+        try:
+            self.assertEqual(srv_poll.service.status_payload()["dispatcherStatus"], "POLL_ONLY")
+        finally:
+            srv_poll.server_close()
+
+    def test_exact_0600_mode_parent_chain_and_hardlink_inode_alias_checks(self) -> None:
+        if os.name != "posix":
+            self.skipTest("POSIX mode/inode checks only")
+        hmac_p, _ = self._provision("hmac.secret")
+        adm_p, _ = self._provision("adm.secret")
+        rec_p, _ = self._provision("rec.secret")
+        corr_p = self.root / "corr.json"
+        adm_store_p = self.root / "adm.json"
+        base_env = {
+            "CREWSTEW_RECEIVER_HMAC_SECRET_FILE": str(hmac_p),
+            "CREWSTEW_ADMISSION_MASTER_SECRET_FILE": str(adm_p),
+            "CREWSTEW_RECONCILIATION_SECRET_FILE": str(rec_p),
+            "CREWSTEW_CORRELATION_PATH": str(corr_p),
+            "CREWSTEW_ADMISSION_PATH": str(adm_store_p),
+        }
+
+        # Exact 0600 rejects 0400 and 0700 (not just mode & 0o077)
+        for bad_mode in (0o400, 0o700, 0o640, 0o644):
+            os.chmod(rec_p, bad_mode)
+            with self.assertRaises(RelayError) as ctx:
+                ReceiverEndpointConfig.from_mapping(base_env)
+            self.assertEqual(ctx.exception.code, "INVALID_RECONCILIATION_SECRET_FILE")
+        os.chmod(rec_p, 0o600)
+
+        # Hard link inode alias across two secret files rejected
+        rec_hardlink = self.root / "rec_hardlink.secret"
+        os.link(hmac_p, rec_hardlink)
+        with self.assertRaises(RelayError) as ctx:
+            ReceiverEndpointConfig.from_mapping(
+                {**base_env, "CREWSTEW_RECONCILIATION_SECRET_FILE": str(rec_hardlink)}
+            )
+        self.assertEqual(ctx.exception.code, "SECRET_FILE_ALIAS_REFUSED")
+
+        # Hard link inode alias across store files rejected
+        corr_p.write_text("{}", encoding="utf-8")
+        os.chmod(corr_p, 0o600)
+        os.link(corr_p, adm_store_p)
+        with self.assertRaises(RelayError) as ctx:
+            ReceiverEndpointConfig.from_mapping(base_env)
+        self.assertEqual(ctx.exception.code, "STORE_PATH_OVERLAP_REFUSED")
+        adm_store_p.unlink()
+
+        # Non-private parent directory (0755) rejected
+        open_dir = self.root / "open_dir"
+        open_dir.mkdir(mode=0o755)
+        os.chmod(open_dir, 0o755)
+        with self.assertRaises(RelayError) as ctx:
+            provision_secret_file(open_dir / "s.secret")
+        self.assertEqual(ctx.exception.code, "INVALID_SECRET_FILE")
+
+        # Symlink in ancestor directory chain rejected
+        real_sub = self.root / "real_sub"
+        real_sub.mkdir(mode=0o700)
+        sym_sub = self.root / "sym_sub"
+        os.symlink(real_sub, sym_sub)
+        with self.assertRaises(RelayError) as ctx:
+            provision_secret_file(sym_sub / "s.secret")
+        self.assertEqual(ctx.exception.code, "INVALID_SECRET_FILE")
+
+        # Wrong expected_uid owner rejected
+        with self.assertRaises(RelayError) as ctx:
+            read_secret_file(hmac_p, expected_uid=os.geteuid() + 1)
+        self.assertEqual(ctx.exception.code, "INVALID_SECRET_FILE")

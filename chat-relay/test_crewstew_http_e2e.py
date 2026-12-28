@@ -163,7 +163,12 @@ class CrewStewFullStackHttpE2ETests(unittest.TestCase):
             bootstrap_store=False,
         )
 
-    def _make_receiver_config(self, *, auto_advance: bool = False) -> ReceiverEndpointConfig:
+    def _make_receiver_config(
+        self,
+        *,
+        auto_advance: bool = False,
+        pinned: bool = True,
+    ) -> ReceiverEndpointConfig:
         return ReceiverEndpointConfig(
             hmac_secret=_TEST_HMAC_SECRET,
             correlation_path=self.corr_path,
@@ -176,6 +181,9 @@ class CrewStewFullStackHttpE2ETests(unittest.TestCase):
             lineage_epoch="v1",
             auto_issue_admission=True,
             auto_advance_stages=auto_advance,
+            dispatcher_mode="pinned" if pinned else "none",
+            dispatcher_allowlist=("test-pinned-adapter",) if pinned else (),
+            dispatcher_adapter_id="test-pinned-adapter" if pinned else None,
         )
 
     def test_full_stack_oauth_receiver_control_panel_and_restart_persistence(self) -> None:
@@ -553,7 +561,7 @@ class CrewStewFullStackHttpE2ETests(unittest.TestCase):
     def test_receipt_only_mode_does_not_auto_advance_without_dispatcher(self) -> None:
         now_ts = int(time.time())
         recv_srv = create_receiver_server(
-            self._make_receiver_config(auto_advance=False),
+            self._make_receiver_config(auto_advance=False, pinned=False),
             dispatch_fn=None,
             clock=lambda: float(now_ts),
         )
