@@ -60,3 +60,26 @@ env -u PYTHONPATH python3 -W error::ResourceWarning -m unittest discover -s chat
 2. End-to-end real durable `ACK -> START -> TERMINAL -> REPLY` plus replay suppression evidence.
 3. Native complete process/socket absence and rollback evidence via `rollout_verifier.py`.
 4. Fresh author-/influence-excluded Independent Review (IR) at the exact release candidate SHA.
+
+## 6. Exclusive-Create `0600` Secret Provisioning & Launcher Wiring
+
+Provision each secret file directly on disk using exclusive create (`O_CREAT | O_EXCL`, mode `0600`) with **zero** stdout, argv, or log output (never use `print(secrets.token_hex(...))`):
+
+```bash
+# Provision three distinct 0600 secret files outside git (fails closed if any already exist)
+python3 chat-relay/receiver_endpoint.py --provision-secret-file /var/lib/crewstew/hmac.secret
+python3 chat-relay/receiver_endpoint.py --provision-secret-file /var/lib/crewstew/admission.secret
+python3 chat-relay/receiver_endpoint.py --provision-secret-file /var/lib/crewstew/reconciliation.secret
+
+# Validate wiring without binding
+python3 chat-relay/receiver_endpoint.py --env-file /var/lib/crewstew/receiver.env \
+  --admission-master-secret-file /var/lib/crewstew/admission.secret \
+  --reconciliation-secret-file /var/lib/crewstew/reconciliation.secret \
+  --correlation-path /var/lib/crewstew/correlation.json \
+  --admission-path /var/lib/crewstew/admission.json \
+  --check-config
+```
+
+- All three secrets (`hmac_secret`, `admission_master_secret`, `reconciliation_secret`) must be strictly distinct; collisions fail closed (`SECRET_COLLISION_REFUSED` / `RECONCILIATION_SECRET_REUSE_REFUSED`).
+- `correlation_path` and `admission_path` must be explicit, non-overlapping, non-symlink, regular files (existing files must be POSIX `0600`).
+- Stock CLI `--serve` fails closed with `403 DISPATCHER_REQUIRED` unless `--poll-only` (or `CREWSTEW_DISPATCHER_MODE=poll_only`) is explicitly passed; in `poll_only` mode without a pinned dispatcher, `handle_delivery()` records `ACK` at most and reports `POLL_ONLY` / `NO_DISPATCHER` / `UNCONFIGURED` rather than claiming execution.

@@ -45,6 +45,8 @@ import math
 import os
 from pathlib import Path
 import re
+import secrets
+import stat
 import sys
 import threading
 import time
@@ -101,9 +103,132 @@ _ASCII_NONNEG_INT_RE = re.compile(r"^[0-9]+$")
 _SHA256_HEX_LOWER_RE = re.compile(r"^[0-9a-f]{64}$")
 _FORBIDDEN_KNOWN_NEW_KEYS = frozenset({"known_new", "knownNew"})
 _JSON_CONTENT_TYPE = "application/json; charset=utf-8"
+_MAX_SECRET_FILE_BYTES = 4096
+ALLOWED_DISPATCHER_MODES = frozenset({"none", "poll_only", "pinned"})
 
 DispatchFn = Callable[[dict[str, Any]], str | None]
 ProofProviderFn = Callable[[str, str, dict[str, Any]], AdmissionProof | None]
+
+
+def _check_safe_existing_file(target: Path, *, error_code: str) -> os.stat_result | None:
+    """Fail closed on symlinks, non-regular files, or loose POSIX permissions."""
+    try:
+        st = os.lstat(target)
+    except FileNotFoundError:
+        return None
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise RelayError(400, error_code)
+    if os.name == "posix" and (stat.S_IMODE(st.st_mode) & 0o077):
+        raise RelayError(400, error_code)
+    return st
+
+
+def validate_store_path(path: Path, *, code: str) -> Path:
+    """Validate an explicit correlation or admission store path fail-closed."""
+    if not str(path).strip():
+        raise RelayError(400, code)
+    _check_safe_existing_file(path, error_code=code)
+    return path
+
+
+def read_secret_file(path: str | Path, *, error_code: str = "INVALID_SECRET_FILE") -> str:
+    """Read a single secret from a regular, non-symlink, POSIX 0600 file."""
+    target = Path(path)
+    if not str(target).strip():
+        raise RelayError(400, error_code)
+    _check_safe_existing_file(target, error_code=error_code)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(target), flags)
+    except OSError as exc:
+        raise RelayError(400, error_code) from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise RelayError(400, error_code)
+        if os.name == "posix" and (stat.S_IMODE(st.st_mode) & 0o077):
+            raise RelayError(400, error_code)
+        chunks: list[bytes] = []
+        remaining = _MAX_SECRET_FILE_BYTES + 1
+        while remaining > 0:
+            chunk = os.read(fd, remaining)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw = b"".join(chunks)
+    finally:
+        os.close(fd)
+    if len(raw) > _MAX_SECRET_FILE_BYTES:
+        raise RelayError(400, error_code)
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise RelayError(400, error_code) from exc
+    if text.endswith("\r\n"):
+        text = text[:-2]
+    elif text.endswith(("\n", "\r")):
+        text = text[:-1]
+    if not text or "\r" in text or "\n" in text:
+        raise RelayError(400, error_code)
+    return text
+
+
+def provision_secret_file(path: str | Path, *, nbytes: int = 32) -> Path:
+    """Atomically create a new 0600 secret file using O_CREAT|O_EXCL (zero stdout)."""
+    if type(nbytes) is not int or isinstance(nbytes, bool) or not (16 <= nbytes <= 128):
+        raise RelayError(400, "INVALID_SECRET_LENGTH")
+    target = Path(path)
+    if not str(target).strip():
+        raise RelayError(400, "INVALID_SECRET_FILE")
+    if target.parent and not target.parent.exists():
+        raise RelayError(400, "INVALID_SECRET_FILE")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(target), flags, 0o600)
+    except FileExistsError as exc:
+        raise RelayError(409, "SECRET_FILE_EXISTS") from exc
+    except OSError as exc:
+        raise RelayError(400, "INVALID_SECRET_FILE") from exc
+    try:
+        if os.name == "posix":
+            os.fchmod(fd, 0o600)
+        payload = (secrets.token_urlsafe(nbytes) + "\n").encode("ascii")
+        view = memoryview(payload)
+        written = 0
+        while written < len(view):
+            written += os.write(fd, view[written:])
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    return target
+
+
+def _load_distinct_secret(
+    env: Mapping[str, str],
+    *,
+    file_key: str,
+    value_keys: tuple[str, ...],
+    missing_code: str,
+    file_error_code: str = "INVALID_SECRET_FILE",
+    required: bool = True,
+) -> str | None:
+    file_raw = env.get(file_key, "").strip()
+    inline_raw = ""
+    for vk in value_keys:
+        cand = env.get(vk, "").strip()
+        if cand:
+            inline_raw = cand
+            break
+    if file_raw and inline_raw:
+        raise RelayError(400, "AMBIGUOUS_SECRET_SOURCE")
+    if file_raw:
+        return read_secret_file(file_raw, error_code=file_error_code)
+    if inline_raw:
+        return inline_raw
+    if required:
+        raise RelayError(400, missing_code)
+    return None
 
 
 def _truncate_digest(digest: str | None) -> str | None:
@@ -306,6 +431,9 @@ class ReceiverEndpointConfig:
     lineage_epoch: str = "v1"
     auto_issue_admission: bool = True
     auto_advance_stages: bool = False
+    reconciliation_secret: str | None = None
+    dispatcher_mode: str = "none"
+    dispatcher_allowlist: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if type(self.hmac_secret) is not str or not self.hmac_secret:
@@ -333,6 +461,29 @@ class ReceiverEndpointConfig:
             raise RelayError(400, "INVALID_MAX_PAYLOAD_BYTES")
         non_empty_id(self.room_id, "ADMISSION_ROOM_INVALID")
         non_empty_id(self.lineage_epoch, "INVALID_LINEAGE_EPOCH")
+        validate_store_path(self.correlation_path, code="INVALID_CORRELATION_PATH")
+        validate_store_path(self.admission_path, code="INVALID_ADMISSION_PATH")
+        if self.correlation_path.resolve(strict=False) == self.admission_path.resolve(strict=False):
+            raise RelayError(400, "STORE_PATH_OVERLAP_REFUSED")
+        master_bytes = bytes(self.admission_master_secret)
+        hmac_bytes = self.hmac_secret.encode("utf-8")
+        if hmac.compare_digest(hmac_bytes, master_bytes):
+            raise RelayError(400, "SECRET_COLLISION_REFUSED")
+        if self.reconciliation_secret is not None:
+            if (
+                type(self.reconciliation_secret) is not str
+                or not self.reconciliation_secret
+                or "\r" in self.reconciliation_secret
+                or "\n" in self.reconciliation_secret
+            ):
+                raise RelayError(400, "INVALID_RECONCILIATION_SECRET")
+            rec_bytes = self.reconciliation_secret.encode("utf-8")
+            if hmac.compare_digest(rec_bytes, hmac_bytes) or hmac.compare_digest(
+                rec_bytes, master_bytes
+            ):
+                raise RelayError(400, "RECONCILIATION_SECRET_REUSE_REFUSED")
+        if type(self.dispatcher_mode) is not str or self.dispatcher_mode not in ALLOWED_DISPATCHER_MODES:
+            raise RelayError(400, "INVALID_DISPATCHER_MODE")
 
     def __repr__(self) -> str:
         return (
@@ -346,7 +497,9 @@ class ReceiverEndpointConfig:
             f"max_payload_bytes={self.max_payload_bytes!r}, "
             f"room_id={self.room_id!r}, "
             f"lineage_epoch={self.lineage_epoch!r}, "
-            "hmac_secret='<redacted>', admission_master_secret='<redacted>')"
+            "hmac_secret='<redacted>', admission_master_secret='<redacted>', "
+            f"reconciliation_secret={'<redacted>' if self.reconciliation_secret is not None else None!r}, "
+            f"dispatcher_mode={self.dispatcher_mode!r})"
         )
 
     @classmethod
@@ -357,17 +510,35 @@ class ReceiverEndpointConfig:
         enabled_override: bool | None = None,
     ) -> "ReceiverEndpointConfig":
         """Build validated config from an env mapping (fail-closed defaults)."""
-        hmac_secret = (
-            env.get("CREWSTEW_RECEIVER_HMAC_SECRET", "").strip()
-            or env.get("GROKBOT_WEBHOOK_HMAC_SECRET", "").strip()
+        hmac_secret = _load_distinct_secret(
+            env,
+            file_key="CREWSTEW_RECEIVER_HMAC_SECRET_FILE",
+            value_keys=("CREWSTEW_RECEIVER_HMAC_SECRET", "GROKBOT_WEBHOOK_HMAC_SECRET"),
+            missing_code="MISSING_HMAC_SECRET",
+            file_error_code="INVALID_HMAC_SECRET_FILE",
+            required=True,
         )
-        if not hmac_secret:
-            raise RelayError(400, "MISSING_HMAC_SECRET")
+        assert hmac_secret is not None
 
-        raw_master = env.get("CREWSTEW_ADMISSION_MASTER_SECRET", "").strip()
-        if not raw_master:
-            raise RelayError(400, "INVALID_ADMISSION_SECRET")
+        raw_master = _load_distinct_secret(
+            env,
+            file_key="CREWSTEW_ADMISSION_MASTER_SECRET_FILE",
+            value_keys=("CREWSTEW_ADMISSION_MASTER_SECRET",),
+            missing_code="INVALID_ADMISSION_SECRET",
+            file_error_code="INVALID_ADMISSION_SECRET_FILE",
+            required=True,
+        )
+        assert raw_master is not None
         admission_master_secret = raw_master.encode("utf-8")
+
+        reconciliation_secret = _load_distinct_secret(
+            env,
+            file_key="CREWSTEW_RECONCILIATION_SECRET_FILE",
+            value_keys=("CREWSTEW_RECONCILIATION_SECRET",),
+            missing_code="INVALID_RECONCILIATION_SECRET",
+            file_error_code="INVALID_RECONCILIATION_SECRET_FILE",
+            required=False,
+        )
 
         corr_raw = env.get("CREWSTEW_CORRELATION_PATH", "").strip()
         adm_raw = env.get("CREWSTEW_ADMISSION_PATH", "").strip()
@@ -413,6 +584,11 @@ class ReceiverEndpointConfig:
         lineage_epoch = env.get("CREWSTEW_LINEAGE_EPOCH", "").strip() or "v1"
         auto_issue = _parse_bool(env.get("CREWSTEW_AUTO_ISSUE_ADMISSION"), default=True)
         auto_advance = _parse_bool(env.get("CREWSTEW_AUTO_ADVANCE_STAGES"), default=False)
+        dispatcher_mode = (env.get("CREWSTEW_DISPATCHER_MODE", "").strip().lower()) or "none"
+        raw_allowlist = env.get("CREWSTEW_DISPATCHER_ALLOWLIST", "").strip()
+        dispatcher_allowlist = tuple(
+            item.strip() for item in raw_allowlist.split(",") if item.strip()
+        )
 
         return cls(
             hmac_secret=hmac_secret,
@@ -430,6 +606,9 @@ class ReceiverEndpointConfig:
             lineage_epoch=lineage_epoch,
             auto_issue_admission=auto_issue,
             auto_advance_stages=auto_advance,
+            reconciliation_secret=reconciliation_secret,
+            dispatcher_mode=dispatcher_mode,
+            dispatcher_allowlist=dispatcher_allowlist,
         )
 
     @classmethod
@@ -472,17 +651,25 @@ class ReceiverEndpointService:
         self._proof_provider = proof_provider
         if type(allow_delivery_secret_fallback) is not bool:
             raise RelayError(400, "INVALID_RECONCILIATION_SECRET")
-        if reconciliation_secret is not None:
+        effective_reconciliation_secret = (
+            reconciliation_secret
+            if reconciliation_secret is not None
+            else config.reconciliation_secret
+        )
+        if effective_reconciliation_secret is not None:
             if (
-                type(reconciliation_secret) is not str
-                or not reconciliation_secret
-                or "\r" in reconciliation_secret
-                or "\n" in reconciliation_secret
+                type(effective_reconciliation_secret) is not str
+                or not effective_reconciliation_secret
+                or "\r" in effective_reconciliation_secret
+                or "\n" in effective_reconciliation_secret
             ):
                 raise RelayError(400, "INVALID_RECONCILIATION_SECRET")
-            if hmac.compare_digest(reconciliation_secret, config.hmac_secret):
+            rec_bytes = effective_reconciliation_secret.encode("utf-8")
+            if hmac.compare_digest(rec_bytes, config.hmac_secret.encode("utf-8")) or hmac.compare_digest(
+                rec_bytes, bytes(config.admission_master_secret)
+            ):
                 raise RelayError(400, "RECONCILIATION_SECRET_REUSE_REFUSED")
-            self._reconciliation_secret: bytes | None = reconciliation_secret.encode("utf-8")
+            self._reconciliation_secret: bytes | None = rec_bytes
             self._reconciliation_secret_separated = True
             self._reconciliation_key_scope: str | None = "SEPARATE_SECRET"
         elif allow_delivery_secret_fallback:
@@ -613,6 +800,11 @@ class ReceiverEndpointService:
             "ledgerIdPrefix": _truncate_digest(adm.get("ledger_id")) or "unbound",
             "configuredReconciliationKeyScope": self._reconciliation_key_scope or "UNCONFIGURED",
             "reconciliationKeyScope": self._reconciliation_key_scope or "UNCONFIGURED",
+            "dispatcherStatus": (
+                "PINNED"
+                if self._dispatch_fn is not None
+                else ("POLL_ONLY" if self.config.dispatcher_mode == "poll_only" else "NO_DISPATCHER")
+            ),
             "counters": counters,
             "lastAcceptedAt": last_accepted_at,
             "correlation": {
@@ -754,6 +946,13 @@ class ReceiverEndpointService:
             elif self.config.auto_advance_stages:
                 # Without a real dispatcher, only record ACK; never fabricate START/COMPLETED/REPLY.
                 receipt = self.correlation_store.advance_stage(event_id, STAGE_ACK)
+                dispatch_outcome = (
+                    "POLL_ONLY" if self.config.dispatcher_mode == "poll_only" else "NO_DISPATCHER"
+                )
+            else:
+                dispatch_outcome = (
+                    "POLL_ONLY" if self.config.dispatcher_mode == "poll_only" else "UNCONFIGURED"
+                )
 
             self._record_accepted(self._now())
             resp_payload: dict[str, Any] = {
@@ -963,6 +1162,8 @@ def create_receiver_server(
     admission_authority: AdmissionAuthority | None = None,
     dispatch_fn: DispatchFn | None = None,
     proof_provider: ProofProviderFn | None = None,
+    reconciliation_secret: str | None = None,
+    allow_delivery_secret_fallback: bool = False,
     clock: Callable[[], float] | None = None,
 ) -> LoopbackReceiverHTTPServer:
     """Create a loopback-only HTTP server wired to admission + correlation stores."""
@@ -972,6 +1173,8 @@ def create_receiver_server(
         admission_authority=admission_authority,
         dispatch_fn=dispatch_fn,
         proof_provider=proof_provider,
+        reconciliation_secret=reconciliation_secret,
+        allow_delivery_secret_fallback=allow_delivery_secret_fallback,
         clock=clock,
     )
     return LoopbackReceiverHTTPServer(service)
@@ -983,9 +1186,34 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--env-file", help="Path to 0600 env file outside git.")
     parser.add_argument("--opt-in", help=f"Required opt-in token ({RECEIVER_OPT_IN_TOKEN}) to bind.")
+    parser.add_argument(
+        "--reconciliation-secret-file",
+        help="Path to dedicated 0600 reconciliation secret file (distinct from delivery & admission secrets).",
+    )
+    parser.add_argument(
+        "--admission-master-secret-file",
+        help="Path to dedicated 0600 admission master secret file.",
+    )
+    parser.add_argument(
+        "--correlation-path",
+        help="Explicit path to correlation store JSON file.",
+    )
+    parser.add_argument(
+        "--admission-path",
+        help="Explicit path to admission authority store JSON file.",
+    )
+    parser.add_argument(
+        "--poll-only",
+        action="store_true",
+        help="Explicitly allow serving without a pinned dispatcher (records ACK at most).",
+    )
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--check-config", action="store_true", help="Validate config without binding.")
     mode.add_argument("--serve", action="store_true", help="Serve on configured loopback host/port.")
+    mode.add_argument(
+        "--provision-secret-file",
+        help="Exclusively create (O_CREAT|O_EXCL, 0600) a new secret file with zero stdout secret output.",
+    )
     return parser
 
 
@@ -993,7 +1221,37 @@ def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
     try:
-        config = ReceiverEndpointConfig.from_env(env_file=args.env_file)
+        if args.provision_secret_file:
+            provision_secret_file(args.provision_secret_file)
+            print(
+                json.dumps(
+                    {"status": "OK", "provisioned": True, "mode": "0600"},
+                    sort_keys=True,
+                    allow_nan=False,
+                )
+            )
+            return 0
+
+        merged_env: dict[str, str] = {}
+        if args.env_file is not None:
+            merged_env.update(parse_env_file(args.env_file))
+        for key, value in os.environ.items():
+            if key.startswith(("CREWSTEW_", "GROKBOT_WEBHOOK_")):
+                merged_env[key] = value
+        if args.reconciliation_secret_file:
+            merged_env.pop("CREWSTEW_RECONCILIATION_SECRET", None)
+            merged_env["CREWSTEW_RECONCILIATION_SECRET_FILE"] = args.reconciliation_secret_file
+        if args.admission_master_secret_file:
+            merged_env.pop("CREWSTEW_ADMISSION_MASTER_SECRET", None)
+            merged_env["CREWSTEW_ADMISSION_MASTER_SECRET_FILE"] = args.admission_master_secret_file
+        if args.correlation_path:
+            merged_env["CREWSTEW_CORRELATION_PATH"] = args.correlation_path
+        if args.admission_path:
+            merged_env["CREWSTEW_ADMISSION_PATH"] = args.admission_path
+        if args.poll_only:
+            merged_env["CREWSTEW_DISPATCHER_MODE"] = "poll_only"
+
+        config = ReceiverEndpointConfig.from_mapping(merged_env)
         if args.check_config:
             print(
                 json.dumps(
@@ -1010,6 +1268,12 @@ def main(argv: list[str] | None = None) -> int:
                         "lineageEpoch": config.lineage_epoch,
                         "autoIssueAdmission": config.auto_issue_admission,
                         "autoAdvanceStages": config.auto_advance_stages,
+                        "configuredReconciliationKeyScope": (
+                            "SEPARATE_SECRET"
+                            if config.reconciliation_secret is not None
+                            else "UNCONFIGURED"
+                        ),
+                        "dispatcherMode": config.dispatcher_mode,
                     },
                     sort_keys=True,
                     allow_nan=False,
@@ -1021,8 +1285,13 @@ def main(argv: list[str] | None = None) -> int:
             raise RelayError(403, "RECEIVER_DISABLED")
         if args.opt_in != RECEIVER_OPT_IN_TOKEN:
             raise RelayError(403, "OPT_IN_REQUIRED")
+        if config.dispatcher_mode != "poll_only":
+            raise RelayError(403, "DISPATCHER_REQUIRED")
 
-        server = create_receiver_server(config)
+        server = create_receiver_server(
+            config,
+            reconciliation_secret=config.reconciliation_secret,
+        )
         try:
             server.serve_forever()
         except KeyboardInterrupt:
