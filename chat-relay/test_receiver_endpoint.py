@@ -778,5 +778,223 @@ class TestTR460ReceiverRegressions(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "CORRELATION_RECONCILIATION_INVALID")
 
 
+    def test_tr463_reply_delivered_derived_from_stage_including_duplicate_readback(self) -> None:
+        cfg = self._cfg()
+        svc = ReceiverEndpointService(
+            cfg,
+            dispatch_fn=lambda _env: {"status": "FAILED", "reply_delivered": True},
+            clock=lambda: self.now_value,
+        )
+        env = _make_envelope(seq=6, message_id="m-failed-raw-reply")
+        body = _encode(env)
+        st, pl = svc.handle_delivery(headers=self._signed(body), raw_body=body)
+        self.assertEqual(st, 200)
+        self.assertEqual(pl["terminalStatus"], "FAILED")
+        self.assertFalse(pl["replyDelivered"])
+
+        # Duplicate replay and restart readback must also report replyDelivered=False.
+        svc_restart = ReceiverEndpointService(cfg, clock=lambda: self.now_value + 1.0)
+        st_dup, pl_dup = svc_restart.handle_delivery(headers=self._signed(body), raw_body=body)
+        self.assertEqual(st_dup, 200)
+        self.assertTrue(pl_dup["duplicate"])
+        self.assertEqual(pl_dup["terminalStatus"], "FAILED")
+        self.assertFalse(pl_dup["replyDelivered"])
+
+        # UNCERTAIN callback with raw reply_delivered=True must also return replyDelivered=False.
+        env_u = _make_envelope(seq=7, message_id="m-uncertain-raw-reply")
+        body_u = _encode(env_u)
+        svc_u = ReceiverEndpointService(
+            cfg,
+            dispatch_fn=lambda _env: {"status": "UNCERTAIN", "reply_delivered": True},
+            clock=lambda: self.now_value + 2.0,
+        )
+        st_u, pl_u = svc_u.handle_delivery(headers=self._signed(body_u), raw_body=body_u)
+        self.assertEqual(st_u, 200)
+        self.assertEqual(pl_u["terminalStatus"], "UNCERTAIN")
+        self.assertFalse(pl_u["replyDelivered"])
+        st_u_dup, pl_u_dup = svc_restart.handle_delivery(headers=self._signed(body_u), raw_body=body_u)
+        self.assertEqual(st_u_dup, 200)
+        self.assertTrue(pl_u_dup["duplicate"])
+        self.assertFalse(pl_u_dup["replyDelivered"])
+
+    def test_tr463_reply_stage_timestamp_before_reconciled_at_refused(self) -> None:
+        from receiver_correlation import STAGE_REPLY
+
+        cfg = self._cfg()
+        svc = ReceiverEndpointService(
+            cfg,
+            dispatch_fn=lambda _env: {"status": "UNCERTAIN", "reply_delivered": False},
+            clock=lambda: self.now_value,
+        )
+        env = _make_envelope(seq=8, message_id="m-ts-reconcile")
+        body = _encode(env)
+        _parsed_env, event_id, _seq = parse_and_validate_webhook_json(body)
+        st, pl = svc.handle_delivery(headers=self._signed(body), raw_body=body)
+        self.assertEqual(st, 200)
+        self.assertEqual(pl["terminalStatus"], "UNCERTAIN")
+
+        # Reconcile at t + 20 without committing STAGE_REPLY yet.
+        reconcile_time = self.now_value + 20.0
+        svc_rec = ReceiverEndpointService(cfg, clock=lambda: reconcile_time)
+        mac = svc_rec.compute_reconciliation_evidence_mac(
+            event_id,
+            resolved_status="COMPLETED",
+            authority_id="operator:eddie",
+            reply_delivered=False,
+        )
+        svc_rec.reconcile_uncertain_event(
+            event_id,
+            resolved_status="COMPLETED",
+            authority_id="operator:eddie",
+            evidence_mac=mac,
+            reply_delivered=False,
+        )
+
+        # Clock sample between TERMINAL (t) and reconciled_at (t+20) must be refused.
+        mid_time = self.now_value + 10.0
+        svc_mid = ReceiverEndpointService(cfg, clock=lambda: mid_time)
+        with self.assertRaises(RelayError) as ctx:
+            svc_mid.correlation_store.advance_stage(event_id, STAGE_REPLY)
+        self.assertEqual(ctx.exception.status, 409)
+        self.assertEqual(ctx.exception.code, "CORRELATION_STAGE_TIMESTAMP_REGRESSION")
+
+        # Clock sample >= reconciled_at succeeds.
+        svc_ok = ReceiverEndpointService(cfg, clock=lambda: reconcile_time + 1.0)
+        rec = svc_ok.correlation_store.advance_stage(event_id, STAGE_REPLY)
+        self.assertEqual(rec.stage, STAGE_REPLY)
+
+    def test_tr463_separate_reconciliation_secret_and_authority_allowlist(self) -> None:
+        cfg = self._cfg()
+        # Reusing delivery HMAC secret must be refused.
+        with self.assertRaises(RelayError) as ctx_reuse:
+            ReceiverEndpointService(cfg, reconciliation_secret=cfg.hmac_secret)
+        self.assertEqual(ctx_reuse.exception.status, 400)
+        self.assertEqual(ctx_reuse.exception.code, "RECONCILIATION_SECRET_REUSE_REFUSED")
+
+        # Empty or CR/LF secret must be refused.
+        for bad_secret in ("", "bad\nsecret", "bad\rsecret"):
+            with self.assertRaises(RelayError) as ctx_bad:
+                ReceiverEndpointService(cfg, reconciliation_secret=bad_secret)
+            self.assertEqual(ctx_bad.exception.status, 400)
+            self.assertEqual(ctx_bad.exception.code, "INVALID_RECONCILIATION_SECRET")
+
+        # Deliver an UNCERTAIN event.
+        env = _make_envelope(seq=9, message_id="m-sep-secret")
+        body = _encode(env)
+        _parsed_env, event_id, _seq = parse_and_validate_webhook_json(body)
+        svc_delivery = ReceiverEndpointService(
+            cfg,
+            dispatch_fn=lambda _env: {"status": "UNCERTAIN", "reply_delivered": False},
+            clock=lambda: self.now_value,
+        )
+        st, pl = svc_delivery.handle_delivery(headers=self._signed(body), raw_body=body)
+        self.assertEqual(st, 200)
+        self.assertEqual(pl["terminalStatus"], "UNCERTAIN")
+
+        # MAC computed with delivery secret must be rejected when separate secret is configured.
+        sep_secret = "independent-operator-reconciliation-key-2026"
+        svc_sep = ReceiverEndpointService(
+            cfg,
+            reconciliation_secret=sep_secret,
+            clock=lambda: self.now_value + 5.0,
+        )
+        delivery_mac = svc_delivery.compute_reconciliation_evidence_mac(
+            event_id,
+            resolved_status="COMPLETED",
+            authority_id="operator:eddie",
+            reply_delivered=False,
+        )
+        with self.assertRaises(RelayError) as ctx_unauth:
+            svc_sep.reconcile_uncertain_event(
+                event_id,
+                resolved_status="COMPLETED",
+                authority_id="operator:eddie",
+                evidence_mac=delivery_mac,
+                reply_delivered=False,
+            )
+        self.assertEqual(ctx_unauth.exception.status, 403)
+        self.assertEqual(ctx_unauth.exception.code, "CORRELATION_RECONCILIATION_UNAUTHENTICATED")
+
+        # Freeform authority_id with spaces must be refused.
+        sep_mac = svc_sep.compute_reconciliation_evidence_mac(
+            event_id,
+            resolved_status="COMPLETED",
+            authority_id="operator:eddie",
+            reply_delivered=False,
+        )
+        with self.assertRaises(RelayError) as ctx_auth:
+            svc_sep.reconcile_uncertain_event(
+                event_id,
+                resolved_status="COMPLETED",
+                authority_id="Eddie approved manually",
+                evidence_mac=sep_mac,
+                reply_delivered=False,
+            )
+        self.assertEqual(ctx_auth.exception.status, 400)
+        self.assertEqual(ctx_auth.exception.code, "CORRELATION_RECONCILIATION_AUTHORITY_INVALID")
+
+        # Valid separate-secret MAC succeeds and persists reconciliation_verified=True.
+        res = svc_sep.reconcile_uncertain_event(
+            event_id,
+            resolved_status="COMPLETED",
+            authority_id="operator:eddie",
+            evidence_mac=sep_mac,
+            reply_delivered=False,
+        )
+        self.assertEqual(res["status"], "RECONCILED")
+        raw_doc = json.loads(cfg.correlation_path.read_text(encoding="utf-8"))
+        for rec in raw_doc["records"].values():
+            self.assertTrue(rec["reconciliation_verified"])
+
+    def test_tr463_legacy_record_missing_digest_marks_unverified_and_rejects_spaces(self) -> None:
+        cfg = self._cfg()
+        svc = ReceiverEndpointService(
+            cfg,
+            dispatch_fn=lambda _env: {"status": "UNCERTAIN", "reply_delivered": False},
+            clock=lambda: self.now_value,
+        )
+        env = _make_envelope(seq=10, message_id="m-legacy-digest")
+        body = _encode(env)
+        _parsed_env, event_id, _seq = parse_and_validate_webhook_json(body)
+        st, _pl = svc.handle_delivery(headers=self._signed(body), raw_body=body)
+        self.assertEqual(st, 200)
+
+        mac = svc.compute_reconciliation_evidence_mac(
+            event_id,
+            resolved_status="COMPLETED",
+            authority_id="operator:eddie",
+            reply_delivered=False,
+        )
+        svc.reconcile_uncertain_event(
+            event_id,
+            resolved_status="COMPLETED",
+            authority_id="operator:eddie",
+            evidence_mac=mac,
+            reply_delivered=False,
+        )
+
+        # Strip reconciliation_digest and reconciliation_verified to simulate a legacy record.
+        raw_doc = json.loads(cfg.correlation_path.read_text(encoding="utf-8"))
+        for rec in raw_doc["records"].values():
+            rec.pop("reconciliation_digest", None)
+            rec.pop("reconciliation_verified", None)
+        cfg.correlation_path.write_text(json.dumps(raw_doc), encoding="utf-8")
+        cfg.correlation_path.chmod(0o600)
+
+        svc_reload = ReceiverEndpointService(cfg, clock=lambda: self.now_value + 5.0)
+        svc_reload.correlation_store.verify_integrity()
+        loaded = list(svc_reload.correlation_store._records.values())[0]
+        self.assertFalse(loaded["reconciliation_verified"])
+
+        # Corrupt reconciled_by with spaces -> reload must fail closed.
+        for rec in raw_doc["records"].values():
+            rec["reconciled_by"] = "operator eddie freeform"
+        cfg.correlation_path.write_text(json.dumps(raw_doc), encoding="utf-8")
+        cfg.correlation_path.chmod(0o600)
+        with self.assertRaises(RelayError) as ctx:
+            svc_reload.correlation_store.verify_integrity()
+        self.assertEqual(ctx.exception.status, 400)
+        self.assertEqual(ctx.exception.code, "CORRELATION_RECONCILIATION_INVALID")
+
 if __name__ == "__main__":
     unittest.main()

@@ -462,12 +462,30 @@ class ReceiverEndpointService:
         admission_authority: AdmissionAuthority | None = None,
         dispatch_fn: DispatchFn | None = None,
         proof_provider: ProofProviderFn | None = None,
+        reconciliation_secret: str | None = None,
         clock: Callable[[], float] | None = None,
     ) -> None:
         self.config = config
         self._clock: Callable[[], float] = clock or time.time
         self._dispatch_fn = dispatch_fn
         self._proof_provider = proof_provider
+        if reconciliation_secret is not None:
+            if (
+                type(reconciliation_secret) is not str
+                or not reconciliation_secret
+                or "\r" in reconciliation_secret
+                or "\n" in reconciliation_secret
+            ):
+                raise RelayError(400, "INVALID_RECONCILIATION_SECRET")
+            if hmac.compare_digest(reconciliation_secret, config.hmac_secret):
+                raise RelayError(400, "RECONCILIATION_SECRET_REUSE_REFUSED")
+            self._reconciliation_secret = reconciliation_secret.encode("utf-8")
+            self._reconciliation_secret_separated = True
+        else:
+            # Internal trusted-seam fallback only when no separate reconciliation
+            # secret is configured; does not prove independent operator origin.
+            self._reconciliation_secret = config.hmac_secret.encode("utf-8")
+            self._reconciliation_secret_separated = False
         self._lock = threading.Lock()
         self._counters: dict[str, int] = {
             "requestsTotal": 0,
@@ -674,6 +692,7 @@ class ReceiverEndpointService:
                     "duplicate": True,
                     "duplicateCount": receipt.duplicate_count,
                     "terminalStatus": receipt.terminal_status,
+                    "replyDelivered": bool(receipt.stage == STAGE_REPLY),
                 }
                 if receipt.terminal_status == "UNCERTAIN":
                     dup_payload["dispatchOutcome"] = "UNCERTAIN"
@@ -726,7 +745,7 @@ class ReceiverEndpointService:
                 "duplicate": False,
                 "duplicateCount": receipt.duplicate_count,
                 "terminalStatus": receipt.terminal_status,
-                "replyDelivered": reply_delivered,
+                "replyDelivered": bool(receipt.stage == STAGE_REPLY),
             }
             if dispatch_outcome is not None:
                 resp_payload["dispatchOutcome"] = dispatch_outcome
@@ -754,10 +773,15 @@ class ReceiverEndpointService:
         authority_id: str,
         reply_delivered: bool = False,
     ) -> str:
-        """Compute HMAC-SHA256 evidence MAC bound to this receiver's ledger and secret."""
+        """Compute HMAC-SHA256 evidence MAC bound to this receiver's ledger and key.
+
+        Uses the separate ``reconciliation_secret`` when configured. Without a
+        separate secret, falls back to the delivery HMAC key as an internal
+        trusted seam only (not independent operator/receiver origin proof).
+        """
         ledger_id = self.correlation_store.verify_integrity()
         return compute_reconciliation_mac(
-            self.config.hmac_secret.encode("utf-8"),
+            self._reconciliation_secret,
             ledger_id=ledger_id,
             event_digest=hash_event_id(event_id),
             resolved_status=resolved_status,
@@ -786,7 +810,7 @@ class ReceiverEndpointService:
             event_id,
             resolved_status=resolved_status,
             authority_id=authority_id,
-            reconciliation_secret=self.config.hmac_secret.encode("utf-8"),
+            reconciliation_secret=self._reconciliation_secret,
             evidence_mac=evidence_mac,
             reply_delivered=reply_delivered,
         )
