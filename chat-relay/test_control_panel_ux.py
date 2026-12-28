@@ -130,5 +130,33 @@ class TestControlPanelUx(unittest.TestCase):
                 self.assertIn("href='/'", sanitized)
 
 
+    def test_provenance_badges_fail_closed_and_escape_xss(self) -> None:
+        verified = ux.render_provenance_badge("SEPARATE_SECRET", verified=True)
+        self.assertIn("badge-prov-verified", verified)
+        self.assertIn("status-dot-ok", verified)
+        self.assertIn("SEPARATE_SECRET", verified)
+
+        # Downgrade when verified is explicitly False or unverified_legacy is True
+        downgraded = ux.render_provenance_badge("SEPARATE_SECRET", verified=False)
+        self.assertIn("badge-prov-legacy", downgraded)
+        self.assertNotIn("badge-prov-verified", downgraded)
+
+        legacy_override = ux.render_provenance_badge("SEPARATE_SECRET", unverified_legacy=True)
+        self.assertIn("badge-prov-legacy", legacy_override)
+        self.assertIn("LEGACY_UNKNOWN", legacy_override)
+
+        fallback = ux.render_provenance_badge("DELIVERY_SECRET_FALLBACK", verified=False)
+        self.assertIn("badge-prov-fallback", fallback)
+        self.assertIn("DELIVERY_SECRET_FALLBACK", fallback)
+
+        unconf = ux.render_provenance_badge("UNCONFIGURED")
+        self.assertIn("badge-prov-unknown", unconf)
+        self.assertIn("UNCONFIGURED", unconf)
+
+        xss = ux.render_provenance_badge("<script>alert(1)</script>")
+        self.assertNotIn("<script", xss.lower())
+        self.assertIn("badge-prov-unknown", xss)
+
+
 if __name__ == "__main__":
     unittest.main()

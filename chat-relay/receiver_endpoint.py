@@ -611,6 +611,7 @@ class ReceiverEndpointService:
             "roomId": self.config.room_id,
             "lineageEpoch": self.config.lineage_epoch,
             "ledgerIdPrefix": _truncate_digest(adm.get("ledger_id")) or "unbound",
+            "reconciliationKeyScope": self._reconciliation_key_scope or "UNCONFIGURED",
             "counters": counters,
             "lastAcceptedAt": last_accepted_at,
             "correlation": {

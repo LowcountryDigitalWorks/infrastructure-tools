@@ -226,5 +226,39 @@ class TestUxA11yAudit(unittest.TestCase):
         self.assertIsNone(_INLINE_HANDLER_RE.search(q_doc))
 
 
+    def test_keyboard_shortcuts_and_provenance_badges_in_inbox(self) -> None:
+        doc = web_inbox_v0.render_inbox_html(
+            role="gm-dot",
+            rooms=_sample_rooms(),
+            selected_room="pilot-room",
+            room_rows=[
+                {
+                    "message_id": "m-p1",
+                    "sender": "muse",
+                    "preview": "Verified message",
+                    "created_at": 1766400000,
+                    "reconciliation_key_scope": "SEPARATE_SECRET",
+                },
+                {
+                    "message_id": "m-p2",
+                    "sender": "gm-dot",
+                    "preview": "Legacy message",
+                    "created_at": 1766400010,
+                    "reconciliation_key_scope": "LEGACY_UNKNOWN",
+                },
+            ],
+            can_compose=True,
+            csrf_token="123:" + "d" * 64,
+        )
+        self.assertIn("aria-keyshortcuts='Alt+Shift+I'", doc)
+        self.assertIn("aria-keyshortcuts='Alt+Shift+S'", doc)
+        self.assertIn("aria-keyshortcuts='Alt+Shift+C'", doc)
+        self.assertIn("badge-prov-verified", doc)
+        self.assertIn("badge-prov-legacy", doc)
+        self.assertIn("SEPARATE_SECRET", doc)
+        self.assertIn("LEGACY_UNKNOWN", doc)
+        self.assertNotIn("<script", doc.lower())
+
+
 if __name__ == "__main__":
     unittest.main()

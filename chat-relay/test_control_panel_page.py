@@ -230,5 +230,53 @@ class TestTR460FreshnessFraming(unittest.TestCase):
         self.assertIn("Last accepted", snap)
 
 
+    def test_recovery_guide_count_origin_provenance_and_replay_panel(self) -> None:
+        page = cpp.render_control_panel_page(
+            receiver={
+                "status": "OK",
+                "ready": True,
+                "enabled": True,
+                "persisted": True,
+                "reconciliationKeyScope": "SEPARATE_SECRET",
+                "reconciliationVerified": True,
+                "roomId": "pilot-room",
+                "lineageEpoch": "epoch-1",
+                "ledgerIdPrefix": "abc123def456",
+            },
+            recent_events=[
+                {
+                    "stage": "REPLY",
+                    "reconciliationKeyScope": "SEPARATE_SECRET",
+                    "reconciliationVerified": True,
+                    "duplicateCount": 1,
+                    "idempotentReplay": True,
+                    "reconciledBy": "gm-dot",
+                },
+                {
+                    "stage": "TERMINAL",
+                    "reconciliationKeyScope": "LEGACY_UNKNOWN",
+                    "reconciliationVerified": False,
+                    "reconciliationUnverifiedLegacy": True,
+                    "duplicateCount": 0,
+                    "reconciledBy": "<script>alert(1)</script>",
+                },
+            ],
+            disclosure_open=True,
+        )
+        self.assertIn("Recovery State Guidance (8 states)", page)
+        self.assertNotIn("Recovery State Guidance (7 states)", page)
+        self.assertIn("Reconciliation key scope", page)
+        self.assertIn("badge-prov-verified", page)
+        self.assertIn("badge-prov-legacy", page)
+        self.assertIn("pilot-room", page)
+        self.assertIn("epoch-1", page)
+        self.assertIn("abc123def456", page)
+        self.assertIn("Replay &amp; Provenance Inspection (2 events)", page)
+        self.assertIn("1 (replay)", page)
+        self.assertIn("gm-dot", page)
+        self.assertNotIn("<script", page.lower())
+        self.assertIn("role='region' aria-label='Recent correlation and replay provenance'", page)
+
+
 if __name__ == "__main__":
     unittest.main()

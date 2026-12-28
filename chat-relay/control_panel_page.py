@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import html
 import math
+import re
 from typing import Any
 
 from control_panel_ux import (
@@ -31,6 +32,7 @@ from control_panel_ux import (
     CREWSTEW_STATUS_HEADING,
     CREWSTEW_STATUS_TITLE,
     format_error_guidance,
+    render_provenance_badge,
     render_status_pill,
 )
 
@@ -59,6 +61,11 @@ _ALLOWED_READINESS_MODES = frozenset({"executable", "receipt_only"})
 _ALLOWED_WAKE_AUTHORITIES = frozenset({"NONE", "MANUAL", "WEBHOOK"})
 _ALLOWED_STORAGE_MODES = frozenset({"hash_only", "sqlite_durable", "json_atomic", "memory_only"})
 _ALLOWED_STAGES = frozenset({"RECEIVED", "ACK", "START", "TERMINAL", "REPLY"})
+_ALLOWED_PROVENANCE_SCOPES = frozenset(
+    {"SEPARATE_SECRET", "DELIVERY_SECRET_FALLBACK", "LEGACY_UNKNOWN", "UNCONFIGURED"}
+)
+_SAFE_ORIGIN_RE = re.compile(r"^[A-Za-z0-9._:@/-]{1,64}$")
+_SAFE_PREFIX_RE = re.compile(r"^[A-Za-z0-9._-]{1,24}$")
 
 
 def control_panel_headers() -> dict[str, str]:
@@ -79,6 +86,14 @@ def _safe_enum(raw: Any, allowed: frozenset[str]) -> str | None:
     if isinstance(raw, str):
         val = raw.strip()
         if val in allowed:
+            return val
+    return None
+
+
+def _safe_pattern(raw: Any, pattern: re.Pattern[str]) -> str | None:
+    if isinstance(raw, str):
+        val = raw.strip()
+        if pattern.fullmatch(val):
             return val
     return None
 
@@ -128,6 +143,13 @@ CONTROL_PANEL_PAGE_CSS = (
     "border-bottom:1px solid var(--line);overflow-wrap:anywhere}"
     ".recovery-row:last-child{padding-bottom:0;border-bottom:none}"
     ".recovery-head{display:flex;flex-wrap:wrap;align-items:center;gap:6px}"
+    ".table-wrap{overflow-x:auto;border:1px solid var(--line);border-radius:var(--radius-sm)}"
+    ".replay-table{border-collapse:collapse;width:100%;font-size:12px}"
+    ".replay-table th,.replay-table td{padding:6px 8px;text-align:left;"
+    "border-bottom:1px solid var(--line);overflow-wrap:anywhere;font-variant-numeric:tabular-nums}"
+    ".replay-table th{background:var(--badge);color:var(--muted);font-weight:600}"
+    ".replay-table tr:last-child td{border-bottom:none}"
+    ".sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap}"
     "@media (max-width:520px){body{padding:10px 10px 28px}"
     ".crewstew-card-grid{grid-template-columns:1fr}}"
     "@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation-duration:0.01ms!important;"
@@ -192,6 +214,7 @@ def render_control_panel_section(
     disclosure_open: bool = False,
     observed_at: float | None = None,
     stale_after_s: float = 3600.0,
+    recent_events: list[dict[str, Any]] | None = None,
 ) -> str:
     """Render redacted CrewStew receiver/OAuth/recovery HTML section (zero JS)."""
     recv_rows: list[str] = []
@@ -226,6 +249,40 @@ def render_control_panel_section(
         wake_val = _safe_enum(receiver.get("wake_authority"), _ALLOWED_WAKE_AUTHORITIES)
         if wake_val is not None:
             recv_rows.append(_kv_row("wake_authority", html.escape(wake_val, quote=True)))
+        rec_scope = _safe_enum(
+            receiver.get("reconciliationKeyScope") or receiver.get("reconciliation_key_scope"),
+            _ALLOWED_PROVENANCE_SCOPES,
+        )
+        rec_verified = _safe_strict_bool(
+            receiver.get("reconciliationVerified")
+            if "reconciliationVerified" in receiver
+            else receiver.get("reconciliation_verified")
+        )
+        rec_legacy = _safe_strict_bool(
+            receiver.get("reconciliationUnverifiedLegacy")
+            if "reconciliationUnverifiedLegacy" in receiver
+            else receiver.get("reconciliation_unverified_legacy")
+        )
+        if rec_scope is not None:
+            recv_rows.append(
+                _kv_row(
+                    "Reconciliation key scope",
+                    render_provenance_badge(
+                        rec_scope,
+                        verified=rec_verified,
+                        unverified_legacy=bool(rec_legacy),
+                    ),
+                )
+            )
+        room_id_val = _safe_pattern(receiver.get("roomId"), _SAFE_ORIGIN_RE)
+        if room_id_val is not None:
+            recv_rows.append(_kv_row("Room", html.escape(room_id_val, quote=True)))
+        lineage_epoch_val = _safe_pattern(receiver.get("lineageEpoch"), _SAFE_ORIGIN_RE)
+        if lineage_epoch_val is not None:
+            recv_rows.append(_kv_row("Lineage epoch", html.escape(lineage_epoch_val, quote=True)))
+        ledger_prefix_val = _safe_pattern(receiver.get("ledgerIdPrefix"), _SAFE_PREFIX_RE)
+        if ledger_prefix_val is not None:
+            recv_rows.append(_kv_row("Ledger ID prefix", html.escape(ledger_prefix_val, quote=True)))
 
         # Read actual nested /status dicts emitted by receiver_endpoint.py
         counters = receiver.get("counters") if isinstance(receiver.get("counters"), dict) else {}
@@ -385,11 +442,70 @@ def render_control_panel_section(
     open_attr = " open" if disclosure_open else ""
     guidance_html = (
         f"<details class='diag'{open_attr}>"
-        f"<summary id='crewstew-recovery-guide'>{html.escape(CREWSTEW_APP_NAME, quote=True)} Recovery State Guidance (7 states)</summary>"
+        f"<summary id='crewstew-recovery-guide'>{html.escape(CREWSTEW_APP_NAME, quote=True)} Recovery State Guidance ({len(RECOVERY_STATES)} states)</summary>"
         "<div class='diag-body'>"
         f"<ul class='recovery-list'>{''.join(guide_items)}</ul>"
         "</div></details>"
     )
+
+    replay_html = ""
+    if isinstance(recent_events, list) and recent_events:
+        ev_rows: list[str] = []
+        for item in recent_events[:25]:
+            if not isinstance(item, dict):
+                continue
+            stage_val = _safe_enum(item.get("stage"), _ALLOWED_STAGES)
+            stage_cell = render_status_pill(stage_val) if stage_val is not None else render_status_pill("UNKNOWN")
+            ev_scope = _safe_enum(
+                item.get("reconciliationKeyScope") or item.get("reconciliation_key_scope"),
+                _ALLOWED_PROVENANCE_SCOPES,
+            )
+            ev_verified = _safe_strict_bool(
+                item.get("reconciliationVerified")
+                if "reconciliationVerified" in item
+                else item.get("reconciliation_verified")
+            )
+            ev_legacy = _safe_strict_bool(
+                item.get("reconciliationUnverifiedLegacy")
+                if "reconciliationUnverifiedLegacy" in item
+                else item.get("reconciliation_unverified_legacy")
+            )
+            prov_cell = (
+                render_provenance_badge(ev_scope, verified=ev_verified, unverified_legacy=bool(ev_legacy))
+                if ev_scope is not None
+                else "<span class='muted'>—</span>"
+            )
+            dup_val = _pick_nonneg_int(item, "duplicateCount", "duplicate_count")
+            dup_str = str(dup_val) if dup_val is not None else "—"
+            replay_flag = _safe_strict_bool(
+                item.get("idempotentReplay") if "idempotentReplay" in item else item.get("idempotent_replay")
+            )
+            if replay_flag is True:
+                dup_str = f"{dup_str} (replay)"
+            origin_val = _safe_pattern(
+                item.get("reconciledBy") or item.get("reconciled_by") or item.get("origin"),
+                _SAFE_ORIGIN_RE,
+            )
+            origin_cell = html.escape(origin_val, quote=True) if origin_val is not None else "—"
+            ev_rows.append(
+                f"<tr><td>{stage_cell}</td>"
+                f"<td>{prov_cell}</td>"
+                f"<td>{html.escape(dup_str, quote=True)}</td>"
+                f"<td>{origin_cell}</td></tr>"
+            )
+        if ev_rows:
+            replay_html = (
+                f"<details class='diag'{open_attr}>"
+                f"<summary id='crewstew-replay-panel'>Replay &amp; Provenance Inspection ({len(ev_rows)} events)</summary>"
+                "<div class='diag-body'>"
+                "<div class='table-wrap' role='region' aria-label='Recent correlation and replay provenance' tabindex='0'>"
+                "<table class='replay-table'>"
+                "<caption class='sr-only'>Recent correlation lifecycle and reconciliation provenance</caption>"
+                "<thead><tr><th scope='col'>Stage</th><th scope='col'>Provenance</th>"
+                "<th scope='col'>Duplicates</th><th scope='col'>Origin</th></tr></thead>"
+                f"<tbody>{''.join(ev_rows)}</tbody>"
+                "</table></div></div></details>"
+            )
 
     return (
         "<section aria-labelledby='crewstew-panel-heading'>"
@@ -399,6 +515,7 @@ def render_control_panel_section(
         f"<div class='card'><h3>OAuth 2.1 / PKCE</h3>{oauth_html}</div>"
         f"<div class='card'><h3>Recovery</h3>{rec_html}</div>"
         "</div>"
+        f"{replay_html}"
         f"{guidance_html}"
         "</section>"
     )
@@ -412,6 +529,7 @@ def render_control_panel_page(
     title: str = CREWSTEW_STATUS_TITLE,
     heading: str = CREWSTEW_STATUS_HEADING,
     disclosure_open: bool = False,
+    recent_events: list[dict[str, Any]] | None = None,
 ) -> str:
     """Render a standalone zero-JS, strict-CSP CrewStew operator control panel HTML page."""
     esc_title = html.escape(str(title), quote=True)
@@ -421,6 +539,7 @@ def render_control_panel_page(
         oauth=oauth,
         recovery=recovery,
         disclosure_open=disclosure_open,
+        recent_events=recent_events,
     )
     return (
         "<!doctype html><html lang='en'><head>"
