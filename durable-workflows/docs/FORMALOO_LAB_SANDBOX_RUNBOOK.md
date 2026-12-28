@@ -1,6 +1,6 @@
 # Formaloo LAB sandbox cutover and verification
 
-This runbook is for Eddie after Draft PR `#422` and Draft PR `#427` merge. It stays on the **`$0`** path: Workers Free, local SQLite, and in-memory Formaloo. Do not deploy from an agent. Do not change Formaloo or Rerun permissions. Do not commit secrets.
+`#422` and `#427` are merged to `main`. This runbook is the `$0` Formaloo LAB sandbox proof and later operator cutover. Stay on Workers Free, local SQLite, and in-memory Formaloo. Do not deploy from an agent. Do not change Formaloo or Rerun permissions. Do not commit secrets.
 
 Canonical wait-event: **`eddie-approval`**.
 
@@ -99,7 +99,7 @@ Do **not** run `wrangler deploy` from this draft.
 
 ## 5. After merge: optional Workers Free sandbox (operator only)
 
-Run these only after `#422` and `#427` are merged, the offline proof is green, and you intend to operate a sandbox Worker. This draft does not perform them.
+Run these only after the offline proof is green and you intend to operate a sandbox Worker. This draft does not perform them.
 
 ```bash
 cd durable-workflows

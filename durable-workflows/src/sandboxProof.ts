@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MemoryFormalooClient } from "./adapters/memoryFormaloo.js";
@@ -153,6 +153,9 @@ export async function runSandboxProof(
   const intakeReceiptPath = join(workDir, "intake-receipt.json");
   const auditExportPath = join(workDir, "audit-export.json");
   const proofReceiptPath = join(workDir, "sandbox-proof-receipt.json");
+  for (const path of [sqlitePath, `${sqlitePath}-wal`, `${sqlitePath}-shm`]) {
+    rmSync(path, { force: true });
+  }
 
   const store = openSqliteStore(sqlitePath);
   const formaloo = new MemoryFormalooClient();
@@ -235,7 +238,7 @@ export async function runSandboxProof(
       awaiting.status === "AWAITING_APPROVAL" &&
         approval?.status === "pending" &&
         APPROVAL_EVENT_TYPE === "eddie-approval",
-      `receipt=${awaiting.status}; wait_event=${APPROVAL_EVENT_TYPE}`,
+      `receipt=${awaiting.status}; approval=${approval?.status ?? "missing"}; wait_event=${APPROVAL_EVENT_TYPE}`,
     );
 
     await approveIntake(server, workflowId);

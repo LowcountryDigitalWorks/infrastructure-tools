@@ -71,6 +71,9 @@ describe("Formaloo LAB sandbox proof", () => {
     expect(audit.dead_letters.some((letter) => letter.status === "replayed")).toBe(
       true,
     );
+
+    const rerun = await runSandboxProof({ workDir: dir });
+    expect(rerun.ok).toBe(true);
   });
 
   it("fails closed when live Formaloo credentials are present", async () => {
