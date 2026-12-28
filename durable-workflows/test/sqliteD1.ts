@@ -44,6 +44,7 @@ export function createSqliteD1(): D1DatabaseLike {
   const migrationsDir = join(dirname(fileURLToPath(import.meta.url)), "../migrations");
   db.exec(readFileSync(join(migrationsDir, "0001_init.sql"), "utf8"));
   db.exec(readFileSync(join(migrationsDir, "0002_commercial.sql"), "utf8"));
+  db.exec(readFileSync(join(migrationsDir, "0003_milestone3.sql"), "utf8"));
   return {
     prepare(query: string) {
       return new SqliteStatement(db, query);

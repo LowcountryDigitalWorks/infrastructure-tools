@@ -40,12 +40,16 @@ export interface Env {
   FORMALOO_FORM_ID: string;
   SIGNATURE_MAX_SKEW_SECONDS?: string;
   ADMIN_BEARER_TOKEN?: string;
+  CF_ACCESS_ALLOWED_EMAILS?: string;
+  PROPOSAL_WORKFLOW?: WorkflowBindingLike;
+  ONBOARDING_WORKFLOW?: WorkflowBindingLike;
+  CARE_WORKFLOW?: WorkflowBindingLike;
 }
 
 export interface WorkflowBindingLike {
   create(options: {
     id: string;
-    params: IntakeWorkflowParams;
+    params: IntakeWorkflowParams | Record<string, unknown>;
   }): Promise<{ id: string }>;
   get(id: string): Promise<{
     sendEvent(event: { type: string; payload: ApprovalEventPayload }): Promise<void>;
@@ -362,7 +366,19 @@ async function deliverAcceptedApproval(
   }
 
   try {
-    const instance = await env.INTAKE_WORKFLOW.get(input.workflowId);
+    const run = await store.getWorkflowRun(input.workflowId);
+    const binding =
+      run?.workflow_kind === "proposal"
+        ? env.PROPOSAL_WORKFLOW
+        : run?.workflow_kind === "onboarding"
+          ? env.ONBOARDING_WORKFLOW
+          : run?.workflow_kind === "care"
+            ? env.CARE_WORKFLOW
+            : env.INTAKE_WORKFLOW;
+    if (!binding) {
+      throw new Error("workflow_binding_missing");
+    }
+    const instance = await binding.get(input.workflowId);
     await instance.sendEvent({
       type: APPROVAL_EVENT_TYPE,
       payload: {
