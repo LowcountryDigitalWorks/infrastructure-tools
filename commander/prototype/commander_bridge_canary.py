@@ -126,21 +126,49 @@ class CanaryBridge:
                        request.operation, request.issued_at, request.expires_at,
                        request.idempotency_key, request.correlation_id, self._session)
         digest = hashlib.sha256(json.dumps(fingerprint, separators=(",", ":")).encode("ascii")).hexdigest()
+        def request_live():
+            try:
+                now = self._clock()
+                return (type(now) in (int, float) and math.isfinite(now) and
+                        request.issued_at <= now < request.expires_at)
+            except Exception:
+                return False
+
+        def admit_new():
+            # Called after BEGIN IMMEDIATE and receipt classification, while
+            # the original dispatcher/probe guard is still held.
+            if not request_live():
+                return "REQUEST_EXPIRED_OR_NOT_YET_VALID"
+            try:
+                refusal = self._dispatcher._new_canary_refusal(
+                    self._session, request.dispatch_id)
+            except Exception:
+                return "SESSION_UNAVAILABLE"
+            if not request_live():
+                return "REQUEST_EXPIRED_OR_NOT_YET_VALID"
+            return refusal
+
         try:
             admission = journal.reserve_canary(self._session, request.dispatch_id,
-                                                request.idempotency_key, digest)
+                                                request.idempotency_key, digest,
+                                                admit_new=admit_new)
         except Exception:
             return receipt("BLOCKED", "HOST_JOURNAL_UNAVAILABLE")
-        # SQLite may wait for a writer lock. Recheck after reservation/read.
-        try:
-            now = self._clock()
-            live = (type(now) in (int, float) and math.isfinite(now) and
-                    request.issued_at <= now < request.expires_at)
-        except Exception:
-            live = False
-        if not live:
+        # SQLite may wait; neither cached success nor a new effect may
+        # cross the original signed session/request liveness boundary.
+        if not request_live() or admission == "REQUEST_EXPIRED_OR_NOT_YET_VALID":
             if admission == "NEW":
-                # A committed reservation remains uncertain and quarantined.
+                return receipt("AMBIGUOUS", "EXECUTION_UNCERTAIN")
+            return receipt("STALE", "REQUEST_EXPIRED_OR_NOT_YET_VALID")
+        try:
+            self._dispatcher._verify_bound_session_live()
+        except Exception:
+            if admission == "NEW":
+                # Preserve a committed reservation and quarantine.
+                return receipt("AMBIGUOUS", "EXECUTION_UNCERTAIN")
+            return receipt("BLOCKED", "SESSION_UNAVAILABLE")
+        if not request_live():
+            if admission == "NEW":
                 return receipt("AMBIGUOUS", "EXECUTION_UNCERTAIN")
             return receipt("STALE", "REQUEST_EXPIRED_OR_NOT_YET_VALID")
         if admission == "PASS":

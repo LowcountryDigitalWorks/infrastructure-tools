@@ -10,6 +10,7 @@ model-facing create/recovery/clear operation or live host enrollment exists.
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import closing
 import hashlib
 import os
@@ -152,11 +153,14 @@ class HostSessionJournal:
             raise HostJournalError("HOST_JOURNAL_UNAVAILABLE") from None
 
     def reserve_canary(self, session_id: str, dispatch_id: str,
-                       idem_key: str, fingerprint: str) -> str:
+                       idem_key: str, fingerprint: str, *,
+                       admit_new: Callable[[], str | None]) -> str:
         """Synthetic fixed-canary receipt admission in the existing journal.
 
         Only trusted guarded dispatcher code calls this. RESERVED never
         means the effect occurred; it is an unresolved, non-retryable state.
+        The trusted, guarded admission callback runs only for a new receipt
+        after the transaction wait, before any durable reservation.
         """
         sid, did = uid(session_id), uid(dispatch_id)
         if (type(idem_key) is not str or not 1 <= len(idem_key) <= 64 or
@@ -184,6 +188,13 @@ class HostSessionJournal:
                                    (sid,)).fetchone()[0]
                 if count >= 16:
                     return "CAPACITY"
+                refusal = admit_new()
+                if refusal is not None:
+                    if refusal not in ("COMMAND_ID_CONFLICT", "COMMAND_BUDGET_EXHAUSTED",
+                                       "SESSION_UNAVAILABLE", "REQUEST_EXPIRED_OR_NOT_YET_VALID"):
+                        raise HostJournalError("HOST_JOURNAL_UNAVAILABLE")
+                    db.rollback()
+                    return refusal
                 db.execute("INSERT INTO canary_receipts VALUES (?,?,?,?,'RESERVED')",
                            (did, sid, idem_key, fingerprint))
                 db.commit()

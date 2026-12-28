@@ -157,8 +157,8 @@ class CommanderBridgeCanaryTests(unittest.TestCase):
         journal = self.harness._probe._host_journal
         original = journal.reserve_canary
 
-        def delayed(*args):
-            result = original(*args)
+        def delayed(*args, **kwargs):
+            result = original(*args, **kwargs)
             self.now[0] = 2010
             return result
 
@@ -169,6 +169,125 @@ class CommanderBridgeCanaryTests(unittest.TestCase):
         self.now[0] = 2000
         fresh = CanaryBridge(self.dispatcher, "fixture-bridge", clock=lambda: self.now[0])
         self.assertEqual(fresh.run(self.req).status, "AMBIGUOUS")
+
+    def _receipt_rows(self):
+        import sqlite3
+        from contextlib import closing
+        from host_session_journal import HostSessionJournal
+
+        # Reopen the actual disposable SQLite journal, not a mock ledger.
+        HostSessionJournal(self.path)
+        with closing(sqlite3.connect(self.path)) as db:
+            return db.execute(
+                "SELECT dispatch_id,state FROM canary_receipts ORDER BY dispatch_id"
+            ).fetchall()
+
+    def _advance_time_at_journal_begin(self, req, new_time=2020):
+        journal = self.harness._probe._host_journal
+        original = journal._connect
+        now = self.now
+
+        class DelayedConnection:
+            def __init__(self, connection):
+                self.connection = connection
+
+            def execute(self, sql, *args):
+                result = self.connection.execute(sql, *args)
+                # Simulate time elapsed acquiring the real writer transaction.
+                if sql == "BEGIN IMMEDIATE":
+                    now[0] = new_time
+                return result
+
+            def __getattr__(self, name):
+                return getattr(self.connection, name)
+
+        with patch.object(journal, "_connect", side_effect=lambda: DelayedConnection(original())):
+            with patch.object(self.dispatcher, "dispatch") as call:
+                result = self.bridge.run(req)
+                call.assert_not_called()
+        return result
+
+    def test_request_expiry_during_journal_wait_refuses_new_without_reservation(self):
+        result = self._advance_time_at_journal_begin(self.req, new_time=2010)
+        self.assertEqual((result.status, result.reason),
+                         ("STALE", "REQUEST_EXPIRED_OR_NOT_YET_VALID"))
+        self.assertEqual(self._receipt_rows(), [])
+
+    def test_grant_expiry_during_journal_wait_refuses_new_without_reservation(self):
+        req = replace(self.req, expires_at=2030)
+        result = self._advance_time_at_journal_begin(req)
+        self.assertEqual((result.status, result.reason), ("BLOCKED", "SESSION_UNAVAILABLE"))
+        self.assertEqual(self._receipt_rows(), [])
+
+    def test_grant_expiry_during_journal_wait_refuses_cached_success(self):
+        req = replace(self.req, expires_at=2030)
+        self.assertEqual(self.bridge.run(req).status, "PASS")
+        result = self._advance_time_at_journal_begin(req)
+        self.assertEqual((result.status, result.reason), ("BLOCKED", "SESSION_UNAVAILABLE"))
+        self.assertEqual(result.output, "")
+        self.assertEqual(self._receipt_rows(), [(req.dispatch_id, "PASS")])
+
+    def test_grant_expiry_after_new_reservation_preserves_quarantine(self):
+        req = replace(self.req, expires_at=2030)
+        journal = self.harness._probe._host_journal
+        original = journal.reserve_canary
+
+        def delayed(*args, **kwargs):
+            result = original(*args, **kwargs)
+            self.now[0] = 2020
+            return result
+
+        with patch.object(journal, "reserve_canary", side_effect=delayed):
+            with patch.object(self.dispatcher, "dispatch") as call:
+                self.assertEqual(self.bridge.run(req).status, "AMBIGUOUS")
+                call.assert_not_called()
+        self.assertEqual(self._receipt_rows(), [(req.dispatch_id, "RESERVED")])
+
+    def test_full_command_budget_blocks_new_but_keeps_live_replay(self):
+        from session import MAX_COMMANDS
+
+        first = self.bridge.run(self.req)
+        self.assertEqual(first.status, "PASS")
+        self.assertEqual(self.harness.invoke("fs_write", {
+            "command_id": str(uuid.uuid4()), "name": "budget.txt", "value": "fixture"
+        })["state"], "LOCAL_USER_MODE_PROOF")
+        for _ in range(MAX_COMMANDS - 2):
+            self.assertEqual(self.harness.invoke("fs_read", {
+                "command_id": str(uuid.uuid4()), "name": "budget.txt"
+            })["state"], "LOCAL_USER_MODE_PROOF")
+        new = replace(self.req, dispatch_id=str(uuid.uuid4()), idempotency_key="key-2")
+        with patch.object(self.dispatcher, "dispatch") as call:
+            result = self.bridge.run(new)
+            self.assertEqual((result.status, result.reason), ("BLOCKED", "COMMAND_BUDGET_EXHAUSTED"))
+            self.assertEqual(self.bridge.run(self.req), first)
+            call.assert_not_called()
+        self.assertEqual(self._receipt_rows(), [(self.req.dispatch_id, "PASS")])
+        sid = self.dispatcher.session_id
+        self.assertEqual(self.harness.invoke("session_close", {})["state"], "REVOKED")
+        self.assertEqual(self.harness._probe._host_journal.status(sid)["state"], "REVOKED_VERIFIED")
+
+    def test_existing_nonjournal_file_command_id_does_not_reserve(self):
+        (self.path.parent / "fixture.txt").write_text("fixture", encoding="utf-8")
+        self.assertEqual(self.harness.invoke("fs_read", {
+            "command_id": self.req.dispatch_id, "name": "fixture.txt"
+        })["state"], "LOCAL_USER_MODE_PROOF")
+        self._assert_existing_command_refused_without_reservation()
+
+    def test_existing_nonjournal_fixed_command_id_does_not_reserve(self):
+        self.assertEqual(self.harness.invoke("run_fixed_canary", {
+            "command_id": self.req.dispatch_id
+        })["state"], "LOCAL_USER_MODE_PROOF")
+        self._assert_existing_command_refused_without_reservation()
+
+    def _assert_existing_command_refused_without_reservation(self):
+        with patch.object(self.dispatcher, "dispatch") as call:
+            result = self.bridge.run(self.req)
+            self.assertEqual((result.status, result.reason), ("BLOCKED", "COMMAND_ID_CONFLICT"))
+            call.assert_not_called()
+        self.assertEqual(self._receipt_rows(), [])
+        sid = self.dispatcher.session_id
+        self.assertEqual(self.harness.invoke("session_close", {})["state"], "REVOKED")
+        self.assertEqual(self.harness._probe._host_journal.status(sid)["state"], "REVOKED_VERIFIED")
 
     def test_close(self):
         self.bridge.close()
@@ -274,4 +393,5 @@ os._exit(99)
         # No effect is run; this shows that the restored file can admit a
         # new reservation in the still-open synthetic session.
         self.assertEqual(restored.reserve_canary(
-            sid, self.req.dispatch_id, self.req.idempotency_key, "a" * 64), "NEW")
+            sid, self.req.dispatch_id, self.req.idempotency_key, "a" * 64,
+            admit_new=lambda: None), "NEW")
