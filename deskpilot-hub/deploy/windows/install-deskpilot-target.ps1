@@ -702,7 +702,11 @@ try {
     }
 
     Assert-DeskPilotTaskAbsent -TaskName $TaskName
-    $argList = "target-serve --host $tailscaleIp --port $Port --token-file `"$tokenFile`" --sandbox-dir `"$sandboxDir`" --allow-wildcard-bind"
+    $argList = "target-serve --host $tailscaleIp --port $Port --token-file `"$tokenFile`" --sandbox-dir `"$sandboxDir`""
+    # Only permit a wildcard bind when the configured bind host is actually a wildcard.
+    if (@("0.0.0.0", "::", "*") -contains $tailscaleIp) {
+        $argList += " --allow-wildcard-bind"
+    }
     $action = New-ScheduledTaskAction -Execute $hubExe -Argument $argList -WorkingDirectory $InstallRoot
     $logon = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
     $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited

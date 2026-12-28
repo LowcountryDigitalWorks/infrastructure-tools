@@ -40,9 +40,15 @@ def html_headers_for_oauth_redirect(redirect_uri: object) -> dict[str, str]:
     """CSP for /oauth/authorize when redirect_uri passed server-side validation.
 
     Chromium applies form-action across the whole redirect chain after a form
-    POST, so omit form-action when the redirect target is a validated client URI.
+    POST, so omit form-action when the redirect target is a validated http(s)
+    client URI. Custom-scheme redirects (for example cursor:// or other native
+    app schemes) are not http(s) origins, so redirect_form_action_origin returns
+    None for them and the default HTML_HEADERS (form-action 'self') is kept.
     Invalid or unregistered redirect_uri callers should not reach this path with
-    a parseable URI; keep default HTML_HEADERS (form-action 'self') instead.
+    a parseable http(s) URI; they also keep default HTML_HEADERS.
+    A valid-request 401 authorize error (owner authentication failed for a
+    request whose redirect_uri validated) reuses these headers, so it omits
+    form-action exactly like the successful consent page.
     """
     headers = dict(HTML_HEADERS)
     if redirect_form_action_origin(redirect_uri):

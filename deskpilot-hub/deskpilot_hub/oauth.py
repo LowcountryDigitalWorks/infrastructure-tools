@@ -26,6 +26,7 @@ from deskpilot_hub.errors import HubError
 ACCESS_TTL_SECONDS = 15 * 60
 REFRESH_TTL_SECONDS = 30 * 24 * 60 * 60
 CODE_TTL_SECONDS = 60
+MAX_PENDING_CODES = 1024
 MAX_CLIENTS = 64
 MAX_LOGIN_FAILURES = 8
 LOGIN_LOCK_SECONDS = 30
@@ -89,6 +90,7 @@ class OAuthServer:
         self.audit = audit
         self._lock = RLock()
         self._codes: dict[str, AuthCode] = {}
+        self._max_codes = MAX_PENDING_CODES
         self._login_failures = 0
         self._locked_until = 0
         self._clients = self._load_json(CLIENTS_FILE, {"clients": {}})
@@ -276,6 +278,7 @@ class OAuthServer:
             expires_at=_now() + CODE_TTL_SECONDS,
         )
         with self._lock:
+            self._prune_codes()
             self._codes[record.code_hash] = record
         self.audit.write("oauth.authorization_granted", client_id=request["client_id"])
         query = {"code": code, "iss": self.config.issuer}
@@ -286,6 +289,21 @@ class OAuthServer:
         encoded = urlencode(query)
         new_query = f"{existing}&{encoded}" if existing else encoded
         return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, new_query, parsed.fragment))
+
+    def _prune_codes(self) -> None:
+        """Drop used/expired authorization codes and bound the in-memory store.
+
+        Caller holds the lock. When still at capacity after pruning, the
+        oldest codes (earliest expiry) are evicted first.
+        """
+        now = _now()
+        for key in [k for k, rec in self._codes.items() if rec.used or rec.expires_at < now]:
+            self._codes.pop(key, None)
+        overflow = len(self._codes) - self._max_codes + 1
+        if overflow > 0:
+            oldest = sorted(self._codes.items(), key=lambda item: item[1].expires_at)[:overflow]
+            for key, _ in oldest:
+                self._codes.pop(key, None)
 
     def _issue_tokens(self, *, client_id: str, resource: str, scope: str) -> dict:
         now = _now()

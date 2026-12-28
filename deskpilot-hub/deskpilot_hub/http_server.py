@@ -109,8 +109,49 @@ class HubHandler(BaseHTTPRequestHandler):
         accept = self.headers.get("Accept", "")
         return "text/html" in accept or self.command == "GET"
 
+    def _require_same_origin_owner_post(self, path: str) -> None:
+        """Explicit CSRF check for owner browser POST routes (beyond SameSite=Lax).
+
+        Browsers send Origin and/or Sec-Fetch-Site on cross-site form posts. A
+        request is refused when Sec-Fetch-Site is cross-site/same-site, or when a
+        present Origin (or Referer) does not match this hub. Requests carrying
+        none of these headers (non-browser API clients) are left to the session
+        cookie check.
+        """
+        owner_route = (
+            path == "/account"
+            or path.startswith("/account/")
+            or path.startswith("/approvals/")
+            or path in {"/webauthn/register/options", "/webauthn/register/verify"}
+            or path == "/oauth/authorize"
+        )
+        if not owner_route:
+            return
+        fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if fetch_site in {"cross-site", "same-site"}:
+            raise HubError("CSRF_REJECTED", status=403)
+        origin = self.headers.get("Origin")
+        if origin is None:
+            referer = self.headers.get("Referer")
+            if referer:
+                parts = urlsplit(referer)
+                origin = f"{parts.scheme}://{parts.netloc}" if parts.scheme and parts.netloc else "invalid"
+        if origin is None:
+            return
+        candidate = origin.strip().rstrip("/").lower()
+        issuer = urlsplit(self._app().config.issuer)
+        accepted = {f"{issuer.scheme}://{issuer.netloc}".lower()}
+        host = (self.headers.get("Host") or "").strip().lower()
+        if host:
+            accepted.update({f"http://{host}", f"https://{host}"})
+        if candidate not in accepted:
+            raise HubError("CSRF_REJECTED", status=403)
+
     def _read_body(self) -> bytes:
-        length = int(self.headers.get("Content-Length") or "0")
+        try:
+            length = int(self.headers.get("Content-Length") or "0")
+        except ValueError:
+            raise HubError("MALFORMED_CONTENT_LENGTH", status=400) from None
         if length < 0 or length > MAX_BODY:
             raise HubError("REQUEST_TOO_LARGE", status=413)
         return self.rfile.read(length) if length else b""
@@ -351,6 +392,7 @@ class HubHandler(BaseHTTPRequestHandler):
         path = parsed.path
         try:
             raw = self._read_body()
+            self._require_same_origin_owner_post(path)
             if path == "/oauth/register":
                 try:
                     body = self._parse_json(raw)

@@ -222,13 +222,14 @@ def test_mcp_unknown_session_404_annotations_and_cors(hub):
         headers={**auth, "Mcp-Session-Id": session},
     )
     tools = listed["result"]["tools"]
-    assert len(tools) == 14
+    assert len(tools) == 16
     for tool in tools:
         assert "annotations" in tool
         if tool["name"] in {
             "deskpilot_list_targets", "deskpilot_target_health", "deskpilot_hosts_list",
             "deskpilot_process_read", "deskpilot_fs_read", "deskpilot_run_fixed_canary",
-            "deskpilot_elevated_status",
+            "deskpilot_elevated_status", "deskpilot_patch_queue_status",
+            "deskpilot_allowlisted_socket_read",
         }:
             assert tool["annotations"]["readOnlyHint"] is True
             assert tool["annotations"]["idempotentHint"] is True
