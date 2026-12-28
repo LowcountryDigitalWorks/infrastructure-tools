@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import csv
+from datetime import datetime, timezone
+import fnmatch
+import hashlib
 import hmac
 import io
 import ipaddress
@@ -18,6 +21,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import RLock
 
+from deskpilot_hub import __version__
 from deskpilot_hub.crypto_util import chmod_private_dir, require_private_file, write_private_file
 from deskpilot_hub.errors import HubError
 from deskpilot_hub.inspection_ops import allowlisted_socket_read, patch_queue_status
@@ -46,7 +50,39 @@ DEFAULT_TAIL_LINES = 100
 MAX_TAIL_LINES = 500
 MAX_HTTP_PREVIEW = 4096
 LOCAL_HTTP_TIMEOUT_SECONDS = 3.0
-DIAGNOSTIC_CHECKS = ("summary", "docker_status", "tailscale_status", "disk_usage", "local_http_check")
+MAX_HASH_BYTES = 50 * 1024 * 1024
+MAX_DOCKER_LOG_LINES = 100
+DEFAULT_DOCKER_LOG_LINES = 40
+MAX_DOCKER_LOG_BYTES = 16384
+MAX_LISTENING_SOCKETS = 64
+CONTAINER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+GLOB_META_CHARS = frozenset("*?[]")
+SECRET_KEY_RE = re.compile(
+    r"(token|secret|password|passwd|api[_-]?key|authorization|cookie|session|private[_-]?key|credential|bearer|auth)",
+    re.IGNORECASE,
+)
+SECRET_TEXT_PATTERNS = (
+    (re.compile(r'''(?i)(authorization\s*[:=]\s*)(?:bearer|basic)\s+[^\s,;"']+'''), r'\1[REDACTED]'),
+    (re.compile(r'''(?i)\b(bearer\s+)[A-Za-z0-9._~+/=-]{8,}'''), r'\1[REDACTED]'),
+    (re.compile(r'''(?i)((?:set-)?cookie\s*[:=]\s*)[^\r\n]+'''), r'\1[REDACTED]'),
+    (
+        re.compile(
+            r'''(?i)("?(?:token|secret|password|passwd|api[_-]?key|session(?:_id)?|private[_-]?key|credential)"?\s*[:=]\s*"?)([^\s,;"'&}\]]+)'''
+        ),
+        r'\1[REDACTED]',
+    ),
+)
+DIAGNOSTIC_CHECKS = (
+    "summary",
+    "docker_status",
+    "docker_logs",
+    "tailscale_status",
+    "disk_usage",
+    "local_http_check",
+    "local_health_probe",
+    "service_health_inspect",
+    "listening_sockets",
+)
 LOOPBACK_HTTP_HOSTS = frozenset({"127.0.0.1", "localhost"})
 
 EXTENDED_FS_READ_SUPPORTED = {
@@ -60,10 +96,12 @@ EXTENDED_FS_READ_SUPPORTED = {
 }
 SYSTEM_DIAGNOSTICS_SUPPORTED = {
     "check": list(DIAGNOSTIC_CHECKS),
-    "port": "Integer 1..65535, required for check=local_http_check.",
+    "port": "Integer 1..65535, required for check=local_http_check (unless url is provided).",
     "loopback_host": sorted(LOOPBACK_HTTP_HOSTS),
     "http_path": "Path beginning with '/', default '/'. Loopback only.",
     "url": "Optional http://127.0.0.1:<port>/<path> or http://localhost:<port>/<path> instead of port/http_path.",
+    "container": "Container name/ID for check=docker_logs.",
+    "lines": f"Integer 1..{MAX_DOCKER_LOG_LINES} lines for check=docker_logs (default {DEFAULT_DOCKER_LOG_LINES}).",
 }
 
 
@@ -110,6 +148,104 @@ def _mtime(stat_result: os.stat_result) -> int:
     return int(stat_result.st_mtime)
 
 
+def _mtime_iso(stat_result: os.stat_result) -> str:
+    return datetime.fromtimestamp(stat_result.st_mtime, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _file_sha256(path: Path, size: int) -> tuple[str | None, str | None]:
+    if size > MAX_HASH_BYTES:
+        return None, "FILE_EXCEEDS_MAX_HASH_BYTES"
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while True:
+            chunk = handle.read(65536)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest(), None
+
+
+def _redact_text(text: str) -> str:
+    redacted = text
+    for pattern, repl in SECRET_TEXT_PATTERNS:
+        redacted = pattern.sub(repl, redacted)
+    return redacted
+
+
+def _redact_json(value: object, depth: int = 0) -> object:
+    if depth > 4:
+        return "[TRUNCATED]"
+    if isinstance(value, dict):
+        out: dict[str, object] = {}
+        for idx, (k, v) in enumerate(value.items()):
+            if idx >= 40:
+                out["_truncated"] = True
+                break
+            key = str(k)[:80]
+            if SECRET_KEY_RE.search(key):
+                out[key] = "[REDACTED]"
+            else:
+                out[key] = _redact_json(v, depth + 1)
+        return out
+    if isinstance(value, list):
+        items = [_redact_json(item, depth + 1) for item in value[:25]]
+        return items
+    if isinstance(value, str):
+        return _redact_text(value)[:512]
+    if isinstance(value, (int, float, bool)) or value is None:
+        return value
+    return str(value)[:256]
+
+
+def _parse_allowed_read_file_rule(raw: str) -> tuple[Path, str, bool]:
+    if not isinstance(raw, str) or not raw.strip():
+        raise HubError("INVALID_ALLOWED_READ_FILE", status=500)
+    cleaned = raw.strip()
+    if not _is_absolute_path(cleaned):
+        raise HubError("INVALID_ALLOWED_READ_FILE", "allowed-read-files entries must be absolute paths.", status=500)
+    if "**" in cleaned:
+        raise HubError("INVALID_ALLOWED_READ_FILE", "Recursive '**' globs are not permitted.", status=500)
+    expanded = Path(cleaned).expanduser()
+    if any(part == ".." for part in expanded.parts):
+        raise HubError("INVALID_ALLOWED_READ_FILE", "Path traversal '..' is not permitted in allowed-read-files.", status=500)
+    name = expanded.name
+    parent = expanded.parent
+    if not name or parent == expanded:
+        raise HubError("INVALID_ALLOWED_READ_FILE", "allowed-read-files entry must include a filename.", status=500)
+    if any(ch in str(parent) for ch in GLOB_META_CHARS):
+        raise HubError("INVALID_ALLOWED_READ_FILE", "Glob characters are only permitted in the filename, not parent directories.", status=500)
+    is_glob = any(ch in name for ch in GLOB_META_CHARS)
+    return parent, name, is_glob
+
+
+def _match_allowed_read_file(
+    absolute: str,
+    rules: tuple[tuple[Path, str, bool], ...],
+) -> tuple[Path, Path, str] | None:
+    if not rules:
+        return None
+    raw_path = Path(absolute).expanduser()
+    raw_parent_real = Path(os.path.realpath(raw_path.parent))
+    resolved = Path(os.path.realpath(raw_path))
+    resolved_parent_norm = os.path.normcase(str(resolved.parent))
+    raw_parent_norm = os.path.normcase(str(raw_parent_real))
+    resolved_name_norm = os.path.normcase(resolved.name)
+    raw_name_norm = os.path.normcase(raw_path.name)
+    for rule_parent, pattern, is_glob in rules:
+        rule_parent_real = Path(os.path.realpath(rule_parent))
+        rule_parent_norm = os.path.normcase(str(rule_parent_real))
+        if resolved_parent_norm != rule_parent_norm or raw_parent_norm != rule_parent_norm:
+            continue
+        pat_norm = os.path.normcase(pattern)
+        if is_glob:
+            if fnmatch.fnmatchcase(resolved_name_norm, pat_norm) and fnmatch.fnmatchcase(raw_name_norm, pat_norm):
+                return resolved, rule_parent_real, resolved.name
+        else:
+            if resolved_name_norm == pat_norm and raw_name_norm == pat_norm:
+                return resolved, rule_parent_real, resolved.name
+    return None
+
+
 def _bounded_int(value: object, *, default: int, minimum: int, maximum: int, name: str) -> int:
     if value is None:
         return default
@@ -134,7 +270,7 @@ def _run_fixed(argv: list[str], timeout: float = 4.0) -> subprocess.CompletedPro
         return None
 
 
-def _docker_status() -> dict[str, object]:
+def _docker_status(*, include_inspect: bool = False) -> dict[str, object]:
     completed = _run_fixed(["docker", "ps", "--format", "json"])
     if completed is None or completed.returncode != 0:
         return {"available": False, "containers": [], "count": 0}
@@ -168,10 +304,70 @@ def _docker_status() -> dict[str, object]:
             "state": str(row.get("State") or "")[:32],
             "status": str(row.get("Status") or "")[:80],
         })
+    ids = [str(c["id"]) for c in containers if c.get("id")]
+    if include_inspect and ids:
+        inspected = _run_fixed([
+            "docker",
+            "inspect",
+            "--format",
+            "{{.Id}}\t{{.RestartCount}}\t{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}",
+            *ids,
+        ])
+        if inspected is not None and inspected.returncode == 0:
+            meta: dict[str, tuple[int, str]] = {}
+            for line in (inspected.stdout or "").splitlines():
+                parts = line.split("\t")
+                if len(parts) >= 3:
+                    cid = parts[0].strip()[:12]
+                    restarts = int(parts[1].strip()) if parts[1].strip().isdigit() else 0
+                    health = parts[2].strip()[:32]
+                    meta[cid] = (restarts, health)
+            for item in containers:
+                cid = str(item.get("id") or "")
+                if cid in meta:
+                    item["restart_count"], item["health"] = meta[cid]
     return {"available": True, "containers": containers, "count": len(containers)}
 
 
-def _tailscale_status() -> dict[str, object]:
+def _docker_logs(arguments: dict) -> dict[str, object]:
+    container = arguments.get("container")
+    if not isinstance(container, str) or not CONTAINER_NAME_RE.match(container):
+        raise _diag_hint("INVALID_ARGUMENT", "container must be a valid container name or ID.")
+    lines = _bounded_int(
+        arguments.get("lines"),
+        default=DEFAULT_DOCKER_LOG_LINES,
+        minimum=1,
+        maximum=MAX_DOCKER_LOG_LINES,
+        name="lines",
+    )
+    completed = _run_fixed(["docker", "logs", "--tail", str(lines), "--timestamps", container], timeout=5.0)
+    if completed is None:
+        return {"state": "DOCKER_LOGS", "available": False, "container": container, "lines": 0, "logs": ""}
+    if completed.returncode != 0:
+        return {
+            "state": "DOCKER_LOGS",
+            "available": True,
+            "ok": False,
+            "container": container,
+            "lines": 0,
+            "logs": _redact_text((completed.stderr or "")[:512]),
+        }
+    combined = (completed.stdout or "") + (completed.stderr or "")
+    truncated = len(combined.encode("utf-8", errors="replace")) > MAX_DOCKER_LOG_BYTES
+    bounded = combined.encode("utf-8", errors="replace")[-MAX_DOCKER_LOG_BYTES:].decode("utf-8", errors="replace")
+    redacted = _redact_text(bounded)
+    return {
+        "state": "DOCKER_LOGS",
+        "available": True,
+        "ok": True,
+        "container": container,
+        "lines": len(redacted.splitlines()),
+        "truncated": truncated,
+        "logs": redacted,
+    }
+
+
+def _tailscale_status(*, include_serve_funnel: bool = False) -> dict[str, object]:
     completed = _run_fixed(["tailscale", "status", "--json"])
     if completed is None or completed.returncode != 0:
         return {"available": False}
@@ -200,6 +396,106 @@ def _tailscale_status() -> dict[str, object]:
         },
         "peer_count": len(peers),
         "peer_online_count": online,
+        **(
+            {
+                "serve": _tailscale_sub_json(["tailscale", "serve", "status", "--json"]),
+                "funnel": _tailscale_sub_json(["tailscale", "funnel", "status", "--json"]),
+            }
+            if include_serve_funnel
+            else {}
+        ),
+    }
+
+
+def _tailscale_sub_json(argv: list[str]) -> object:
+    completed = _run_fixed(argv, timeout=3.0)
+    if completed is None or completed.returncode != 0:
+        return None
+    raw = (completed.stdout or "").strip()
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    return _redact_json(parsed)
+
+
+def _decode_proc_ip(hex_ip: str, ipv6: bool) -> str:
+    try:
+        raw = bytes.fromhex(hex_ip)
+        if not ipv6 and len(raw) == 4:
+            return str(ipaddress.IPv4Address(raw[::-1]))
+        if ipv6 and len(raw) == 16:
+            words = b"".join(raw[i : i + 4][::-1] for i in range(0, 16, 4))
+            return str(ipaddress.IPv6Address(words))
+    except ValueError:
+        pass
+    return hex_ip[:40]
+
+
+def _listening_sockets() -> dict[str, object]:
+    rows: list[dict[str, object]] = []
+    if sys.platform.startswith("linux"):
+        sources = (
+            ("tcp", False, "/proc/net/tcp", True),
+            ("tcp6", True, "/proc/net/tcp6", True),
+            ("udp", False, "/proc/net/udp", False),
+            ("udp6", True, "/proc/net/udp6", False),
+        )
+        for proto, is_v6, proc_file, tcp_only_listen in sources:
+            try:
+                lines = Path(proc_file).read_text(encoding="utf-8", errors="replace").splitlines()[1:]
+            except OSError:
+                continue
+            for line in lines:
+                parts = line.split()
+                if len(parts) < 4:
+                    continue
+                state = parts[3]
+                if tcp_only_listen and state != "0A":
+                    continue
+                if ":" not in parts[1]:
+                    continue
+                ip_hex, port_hex = parts[1].split(":", 1)
+                try:
+                    port = int(port_hex, 16)
+                except ValueError:
+                    continue
+                rows.append({
+                    "protocol": proto,
+                    "local_addr": _decode_proc_ip(ip_hex, is_v6),
+                    "local_port": port,
+                    "state": "LISTEN" if state == "0A" else "BOUND",
+                })
+    elif _is_windows():
+        completed = _run_fixed(["netstat", "-ano"], timeout=5.0)
+        if completed is not None and completed.returncode == 0:
+            for line in (completed.stdout or "").splitlines():
+                parts = line.split()
+                if len(parts) >= 4 and parts[0].upper() in {"TCP", "UDP"}:
+                    if parts[0].upper() == "TCP" and parts[3].upper() != "LISTENING":
+                        continue
+                    addr_port = parts[1]
+                    if ":" not in addr_port:
+                        continue
+                    addr, port_s = addr_port.rsplit(":", 1)
+                    if not port_s.isdigit():
+                        continue
+                    rows.append({
+                        "protocol": parts[0].lower(),
+                        "local_addr": addr.strip("[]")[:64],
+                        "local_port": int(port_s),
+                        "state": "LISTEN" if parts[0].upper() == "TCP" else "BOUND",
+                    })
+    rows.sort(key=lambda r: (str(r["protocol"]), int(r["local_port"]), str(r["local_addr"])))
+    truncated = len(rows) > MAX_LISTENING_SOCKETS
+    return {
+        "state": "LISTENING_SOCKETS",
+        "host": _hostname(),
+        "sockets": rows[:MAX_LISTENING_SOCKETS],
+        "count": min(len(rows), MAX_LISTENING_SOCKETS),
+        "truncated": truncated,
     }
 
 
@@ -244,10 +540,36 @@ def _location_is_loopback(location: str, base_host: str) -> bool:
     return hostname in LOOPBACK_HTTP_HOSTS
 
 
-def _local_http_check(arguments: dict) -> dict[str, object]:
+def _normalize_health_url(raw: str) -> str:
+    host, port, path = _parse_local_http_target({"url": raw})
+    return f"http://{host}:{port}{path}"
+
+
+def _local_http_check(
+    arguments: dict,
+    *,
+    allowed_urls: tuple[str, ...] = (),
+    require_allowlist: bool = False,
+) -> dict[str, object]:
     import http.client
 
-    host, port, path = _parse_local_http_target(arguments)
+    if require_allowlist and not allowed_urls:
+        raise _diag_hint(
+            "HEALTH_URLS_EMPTY",
+            "No allowed health URLs are configured on this target. Start deskpilot-target with --allowed-health-urls <url>.",
+            403,
+        )
+    effective_args = dict(arguments)
+    if require_allowlist and effective_args.get("url") is None and effective_args.get("port") is None and len(allowed_urls) == 1:
+        effective_args["url"] = allowed_urls[0]
+    host, port, path = _parse_local_http_target(effective_args)
+    canonical_url = f"http://{host}:{port}{path}"
+    if allowed_urls and canonical_url not in allowed_urls:
+        raise _diag_hint(
+            "HEALTH_URL_NOT_ALLOWLISTED",
+            "Requested loopback URL is not in this target's configured --allowed-health-urls.",
+            403,
+        )
     connect_host = "127.0.0.1" if host == "localhost" else host
     started = time.perf_counter()
     conn = http.client.HTTPConnection(connect_host, port, timeout=LOCAL_HTTP_TIMEOUT_SECONDS)
@@ -275,18 +597,29 @@ def _local_http_check(arguments: dict) -> dict[str, object]:
     if 300 <= status < 400 and location and not _location_is_loopback(location, host):
         raise _diag_hint("NON_LOCAL_HTTP_REFUSED", "Redirect target is not loopback; redirect was not followed.", 403)
     preview = raw[:MAX_HTTP_PREVIEW]
-    return {
-        "state": "LOCAL_HTTP_CHECK",
+    decoded = preview.decode("utf-8", errors="replace")
+    json_fields = None
+    try:
+        parsed_json = json.loads(decoded)
+        if isinstance(parsed_json, dict):
+            json_fields = _redact_json(parsed_json)
+    except json.JSONDecodeError:
+        parsed_json = None
+    result: dict[str, object] = {
+        "state": "LOCAL_HEALTH_PROBE" if require_allowlist else "LOCAL_HTTP_CHECK",
         "reachable": True,
         "loopback_host": host,
         "port": port,
         "http_path": path,
         "http_status": status,
         "latency_ms": latency_ms,
-        "snippet": preview.decode("utf-8", errors="replace"),
+        "snippet": _redact_text(decoded),
         "truncated": len(raw) > MAX_HTTP_PREVIEW,
         "redirect_followed": False,
     }
+    if json_fields is not None:
+        result["json_fields"] = json_fields
+    return result
 
 
 def generate_target_token() -> str:
@@ -507,6 +840,8 @@ class TargetRuntime:
         allow_writes: bool = False,
         allowed_services: tuple[str, ...] = (),
         allowed_read_roots: tuple[str, ...] = (),
+        allowed_read_files: tuple[str, ...] = (),
+        allowed_health_urls: tuple[str, ...] = (),
     ):
         if not sandbox_dir.is_dir():
             raise HubError("SANDBOX_REQUIRED", status=500)
@@ -515,6 +850,9 @@ class TargetRuntime:
         self.allow_writes = allow_writes
         self.allowed_services = tuple(allowed_services)
         self.allowed_read_roots = tuple(Path(root).expanduser() for root in allowed_read_roots)
+        self.allowed_read_files = tuple(allowed_read_files)
+        self._allowed_read_file_rules = tuple(_parse_allowed_read_file_rule(item) for item in allowed_read_files)
+        self.allowed_health_urls = tuple(_normalize_health_url(item) for item in allowed_health_urls)
         self._lock = RLock()
         self._sessions: dict[str, float] = {}
 
@@ -524,18 +862,36 @@ class TargetRuntime:
         presented = header[7:].strip()
         return hmac.compare_digest(presented, self.token)
 
-    def health(self) -> dict[str, str]:
+    def _platform_name(self) -> str:
         if sys.platform.startswith("linux"):
-            platform_name = "linux"
-        elif _is_windows():
-            platform_name = "windows"
-        else:
-            platform_name = sys.platform
+            return "linux"
+        if _is_windows():
+            return "windows"
+        return sys.platform
+
+    def capabilities(self) -> dict[str, object]:
+        return {
+            "os": self._platform_name(),
+            "version": __version__,
+            "standard_tools": sorted(COMMANDER_OPERATIONS),
+            "elevated_scopes": sorted(ELEVATED_OPERATIONS),
+            "extended_fs_actions": list(FS_READ_ACTIONS),
+            "diagnostic_checks": list(DIAGNOSTIC_CHECKS),
+            "writes_enabled": self.allow_writes,
+            "allowed_read_root_count": len(self.allowed_read_roots),
+            "allowed_read_file_count": len(self.allowed_read_files),
+            "allowed_service_count": len(self.allowed_services),
+            "allowed_health_url_count": len(self.allowed_health_urls),
+        }
+
+    def health(self) -> dict[str, object]:
         return {
             "service": "deskpilot-target",
             "status": "ok",
             "host": _hostname(),
-            "platform": platform_name,
+            "platform": self._platform_name(),
+            "version": __version__,
+            "capabilities": self.capabilities(),
         }
 
     def call(self, tool: object, arguments: object) -> dict:
@@ -553,8 +909,10 @@ class TargetRuntime:
                 "hosts": [_hostname()],
                 "os": platform.platform(),
                 "kernel": platform.release(),
+                "version": __version__,
                 "uptime_seconds": _uptime_seconds(),
                 "sandbox_ready": self.sandbox_dir.is_dir(),
+                "capabilities": self.capabilities(),
             }
         if tool == "session_open":
             sid = os.urandom(8).hex()
@@ -656,9 +1014,28 @@ class TargetRuntime:
         if not isinstance(check, str) or check not in DIAGNOSTIC_CHECKS:
             raise _diag_hint("INVALID_ARGUMENT", "check must be one of: " + ", ".join(DIAGNOSTIC_CHECKS) + ".")
         if check == "local_http_check":
-            return _local_http_check(arguments)
+            return _local_http_check(arguments, allowed_urls=self.allowed_health_urls, require_allowlist=False)
+        if check == "local_health_probe":
+            return _local_http_check(arguments, allowed_urls=self.allowed_health_urls, require_allowlist=True)
         if check == "docker_status":
             return {"state": "DOCKER_STATUS", "host": _hostname(), "docker": _docker_status()}
+        if check == "docker_logs":
+            return _docker_logs(arguments)
+        if check == "listening_sockets":
+            return _listening_sockets()
+        if check == "service_health_inspect":
+            probes = [
+                _local_http_check({"url": u}, allowed_urls=self.allowed_health_urls, require_allowlist=True)
+                for u in self.allowed_health_urls
+            ]
+            return {
+                "state": "SERVICE_HEALTH_INSPECT",
+                "host": _hostname(),
+                "docker": _docker_status(include_inspect=True),
+                "tailscale": _tailscale_status(include_serve_funnel=True),
+                "listening_sockets": _listening_sockets(),
+                "local_health_probes": probes,
+            }
         if check == "tailscale_status":
             return {"state": "TAILSCALE_STATUS", "host": _hostname(), "tailscale": _tailscale_status()}
         disk = shutil.disk_usage(self.sandbox_dir)
@@ -687,11 +1064,11 @@ class TargetRuntime:
             "tailscale": _tailscale_status(),
         }
 
-    def _resolve_extended_path(self, arguments: dict) -> tuple[Path, Path, str]:
-        if not self.allowed_read_roots:
+    def _resolve_extended_path(self, arguments: dict, *, action: str = "read") -> tuple[Path, Path, str]:
+        if not self.allowed_read_roots and not self._allowed_read_file_rules:
             raise _fs_hint(
                 "READ_ROOTS_EMPTY",
-                "No allowed read roots are configured on this target. Start deskpilot-target with --allowed-read-roots <dir>[,<dir>...].",
+                "No allowed read roots or files are configured on this target. Start deskpilot-target with --allowed-read-roots or --allowed-read-files.",
             )
         roots = [(candidate, Path(os.path.realpath(candidate))) for candidate in self.allowed_read_roots]
         absolute = arguments.get("path")
@@ -707,13 +1084,18 @@ class TargetRuntime:
                 if _within(resolved, real_root) and (matched_real is None or len(str(real_root)) > len(str(matched_real))):
                     matched = candidate
                     matched_real = real_root
-            if matched is None or matched_real is None:
-                raise _fs_hint(
-                    "READ_ROOT_NOT_ALLOWED",
-                    "path is outside the configured allowed read roots (after resolving symlinks).",
-                )
-            rel = os.path.relpath(str(resolved), str(matched_real))
-            return resolved, matched_real, rel.replace("\\", "/")
+            if matched is not None and matched_real is not None:
+                rel = os.path.relpath(str(resolved), str(matched_real))
+                return resolved, matched_real, rel.replace("\\", "/")
+            file_match = _match_allowed_read_file(absolute, self._allowed_read_file_rules)
+            if file_match is not None:
+                if action == "list":
+                    raise _fs_hint("NOT_A_DIRECTORY", "action=list is not permitted for file-level allowlists.")
+                return file_match
+            raise _fs_hint(
+                "READ_ROOT_NOT_ALLOWED",
+                "path is outside the configured allowed read roots and allowed read files (after resolving symlinks).",
+            )
         root = arguments.get("root")
         rel_path = arguments.get("rel_path")
         if not isinstance(root, str) or not root:
@@ -740,7 +1122,7 @@ class TargetRuntime:
             action = "read"
         if not isinstance(action, str) or action not in FS_READ_ACTIONS:
             raise _fs_hint("INVALID_ARGUMENT", "action must be one of: read, list, stat, tail.")
-        path, root_real, rel = self._resolve_extended_path(arguments)
+        path, root_real, rel = self._resolve_extended_path(arguments, action=action)
         if action == "stat":
             return self._fs_stat(path, root_real, rel)
         if action == "list":
@@ -760,18 +1142,30 @@ class TargetRuntime:
                 "is_dir": False,
                 "size": None,
                 "mtime": None,
+                "mtime_iso": None,
+                "sha256": None,
             }
         info = path.stat()
-        return {
+        is_file = path.is_file()
+        sha256_hex: str | None = None
+        skip_reason: str | None = None
+        if is_file:
+            sha256_hex, skip_reason = _file_sha256(path, int(info.st_size))
+        result: dict[str, object] = {
             "state": "EXTENDED_FILE_STAT",
             "action": "stat",
             "rel_path": rel,
             "exists": True,
-            "is_file": path.is_file(),
+            "is_file": is_file,
             "is_dir": path.is_dir(),
             "size": int(info.st_size),
             "mtime": _mtime(info),
+            "mtime_iso": _mtime_iso(info),
+            "sha256": sha256_hex,
         }
+        if skip_reason is not None:
+            result["sha256_skipped_reason"] = skip_reason
+        return result
 
     def _fs_list(self, path: Path, root_real: Path, rel: str) -> dict:
         if not path.exists():
@@ -820,14 +1214,15 @@ class TargetRuntime:
             raise _fs_hint("FILE_NOT_FOUND", "File was not found under the approved read root.")
         if not path.is_file():
             raise _fs_hint("NOT_A_FILE", "action=read requires a file. Use action=list or stat for directories.")
-        max_bytes = _bounded_int(arguments.get("max_bytes"), default=MAX_FILE_BYTES, minimum=1, maximum=MAX_FILE_BYTES, name="max_bytes")
+        raw_max = arguments.get("max_bytes") if arguments.get("max_bytes") is not None else arguments.get("limit")
+        max_bytes = _bounded_int(raw_max, default=MAX_FILE_BYTES, minimum=1, maximum=MAX_FILE_BYTES, name="max_bytes")
         offset = arguments.get("offset", 0)
         if offset is None:
             offset = 0
         if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
             raise _fs_hint("INVALID_ARGUMENT", "offset must be an integer >= 0.")
         size = path.stat().st_size
-        explicit_bound = "max_bytes" in arguments or "offset" in arguments
+        explicit_bound = "max_bytes" in arguments or "limit" in arguments or "offset" in arguments
         if not explicit_bound and size > MAX_FILE_BYTES:
             raise _fs_hint("FILE_TOO_LARGE", f"File exceeds {MAX_FILE_BYTES} bytes. Retry with max_bytes and offset, or use action=tail.")
         with path.open("rb") as handle:
@@ -1019,6 +1414,8 @@ def serve_target(
     allow_writes: bool = False,
     allowed_services: tuple[str, ...] = (),
     allowed_read_roots: tuple[str, ...] = (),
+    allowed_read_files: tuple[str, ...] = (),
+    allowed_health_urls: tuple[str, ...] = (),
 ) -> None:
     token = load_token(token_file)
     if not sandbox_dir.is_dir():
@@ -1029,6 +1426,8 @@ def serve_target(
         allow_writes=allow_writes,
         allowed_services=allowed_services,
         allowed_read_roots=allowed_read_roots,
+        allowed_read_files=allowed_read_files,
+        allowed_health_urls=allowed_health_urls,
     )
     server = TargetHttpServer(host, port, runtime, allow_wildcard_bind=allow_wildcard_bind)
     try:

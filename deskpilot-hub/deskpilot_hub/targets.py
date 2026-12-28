@@ -216,6 +216,8 @@ TARGET_POLICY_CODES = frozenset({
     "ELEVATED_APPROVAL_REQUIRED",
     "ELEVATED_LEASE_EXPIRED",
     "NON_LOCAL_HTTP_REFUSED",
+    "HEALTH_URLS_EMPTY",
+    "HEALTH_URL_NOT_ALLOWLISTED",
 })
 
 
@@ -316,12 +318,18 @@ def probe_health(target: Target) -> dict[str, Any]:
             payload = remote_request(target, "GET", path)
             status = payload.get("status", "ok")
             latency_ms = int((time.perf_counter() - started) * 1000)
-            return {
+            result: dict[str, Any] = {
                 "status": status if isinstance(status, str) else "ok",
                 "reachable": True,
                 "latency_ms": latency_ms,
                 "service": payload.get("service") if isinstance(payload.get("service"), str) else None,
             }
+            for key in ("host", "platform", "version"):
+                if isinstance(payload.get(key), str):
+                    result[key] = payload[key]
+            if isinstance(payload.get("capabilities"), dict):
+                result["capabilities"] = payload["capabilities"]
+            return result
         except HubError as exc:
             last_error = exc.code
             if exc.code in {"TARGET_DISABLED", "TARGET_UNAUTHORIZED"}:
