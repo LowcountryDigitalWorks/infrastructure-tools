@@ -884,15 +884,19 @@ class TargetRuntime:
             "allowed_health_url_count": len(self.allowed_health_urls),
         }
 
-    def health(self) -> dict[str, object]:
-        return {
+    def health(self, *, authenticated: bool = False) -> dict[str, object]:
+        payload: dict[str, object] = {
             "service": "deskpilot-target",
             "status": "ok",
             "host": _hostname(),
             "platform": self._platform_name(),
             "version": __version__,
+            "arch": platform.machine() or None,
             "capabilities": self.capabilities(),
         }
+        if authenticated:
+            payload["allowed_read_roots"] = [str(root) for root in self.allowed_read_roots]
+        return payload
 
     def call(self, tool: object, arguments: object) -> dict:
         if not isinstance(tool, str) or tool not in COMMANDER_OPERATIONS:
@@ -1347,7 +1351,8 @@ class TargetHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802
         if self.path.split("?", 1)[0] in {"/healthz", "/health"}:
-            self._send(200, self.server.runtime.health())
+            authenticated = self.server.runtime.authorized(self.headers.get("Authorization"))
+            self._send(200, self.server.runtime.health(authenticated=authenticated))
             return
         self._send(404, {"error": "not_found"})
 

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "deskpilot-hub"
-version = "0.3.0"
+version = "0.4.0"
 description = "Always-on DeskPilot Remote MCP Hub with OAuth 2.1 and Tailscale target routing"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -20,7 +20,7 @@ deskpilot-hub = "deskpilot_hub.cli:main"
 include = ["deskpilot_hub*"]
 
 [tool.setuptools.package-data]
-deskpilot_hub = ["static/*.js", "static/*.css"]
+deskpilot_hub = ["static/*.js", "static/*.css", "console/index.html", "console/theme-boot.js", "console/assets/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

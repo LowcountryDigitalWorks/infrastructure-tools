@@ -27,6 +27,8 @@ passphrases stay in local config, never in Git.
 | `GET/POST /setup/<token>` | one-time setup token | set owner passphrase |
 | `GET /account` | owner session or passphrase | owner control panel |
 | `GET /approvals` | owner session | time-boxed elevated mode approvals |
+| `GET /console` | owner session | v0.4 owner console (Fleet Overview) |
+| `GET /api/owner/fleet` | owner session | fleet registry, probe, version, roots, last seen |
 | `POST /webauthn/*` | register requires owner session | passkey registration and sign-in |
 
 Default bind is `127.0.0.1:8787`. Public HTTPS is expected to terminate on the

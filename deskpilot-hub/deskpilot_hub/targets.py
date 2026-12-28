@@ -308,9 +308,30 @@ def remote_request(target: Target, method: str, path: str, body: dict | None = N
     return parsed
 
 
-def probe_health(target: Target) -> dict[str, Any]:
+def _optional_str(payload: dict, key: str) -> str | None:
+    value = payload.get(key)
+    if isinstance(value, str) and value.strip():
+        return value.strip()[:200]
+    return None
+
+
+def _optional_roots(payload: dict) -> list[str] | None:
+    roots = payload.get("allowed_read_roots")
+    if not isinstance(roots, list):
+        return None
+    out: list[str] = []
+    for item in roots:
+        if isinstance(item, str) and item.strip():
+            out.append(item.strip()[:500])
+    return out
+
+
+def probe_health(target: Target, last_seen: object | None = None) -> dict[str, Any]:
     if not target.enabled:
-        return {"status": "disabled", "reachable": False, "latency_ms": None}
+        result = {"status": "disabled", "reachable": False, "latency_ms": None}
+        if last_seen is not None:
+            result["last_seen"] = last_seen.get(target.name)
+        return result
     last_error = "TARGET_OFFLINE"
     started = time.perf_counter()
     for path in ("/healthz", "/health"):
@@ -323,19 +344,39 @@ def probe_health(target: Target) -> dict[str, Any]:
                 "reachable": True,
                 "latency_ms": latency_ms,
                 "service": payload.get("service") if isinstance(payload.get("service"), str) else None,
+                "platform": _optional_str(payload, "platform"),
+                "host": _optional_str(payload, "host"),
+                "version": _optional_str(payload, "version"),
+                "arch": _optional_str(payload, "arch"),
+                "allowed_read_roots": _optional_roots(payload),
             }
-            for key in ("host", "platform", "version"):
-                if isinstance(payload.get(key), str):
-                    result[key] = payload[key]
             if isinstance(payload.get("capabilities"), dict):
                 result["capabilities"] = payload["capabilities"]
+            if last_seen is not None:
+                result["last_seen"] = last_seen.record(target.name)
             return result
         except HubError as exc:
             last_error = exc.code
-            if exc.code in {"TARGET_DISABLED", "TARGET_UNAUTHORIZED"}:
+            if exc.code in {"TARGET_DISABLED", "TARGET_UNAUTHORIZED", "TARGET_TOKEN_INSECURE"}:
                 break
     latency_ms = int((time.perf_counter() - started) * 1000)
-    return {"status": last_error, "reachable": False, "latency_ms": latency_ms}
+    result = {"status": last_error, "reachable": False, "latency_ms": latency_ms}
+    if last_seen is not None:
+        result["last_seen"] = last_seen.get(target.name)
+    return result
+
+
+def fleet_status(target: Target, health: dict[str, Any]) -> str:
+    if not target.enabled:
+        return "disabled"
+    if health.get("reachable"):
+        return "online"
+    code = str(health.get("status") or "")
+    if code == "TARGET_UNAUTHORIZED":
+        return "unauthorized"
+    if code == "TARGET_TOKEN_INSECURE":
+        return "token_insecure"
+    return "offline"
 
 
 def dispatch_operation(target: Target, operation: object, arguments: object) -> dict[str, Any]:

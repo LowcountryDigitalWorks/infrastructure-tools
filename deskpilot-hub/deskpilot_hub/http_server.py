@@ -10,11 +10,20 @@ from urllib.parse import parse_qs, urlsplit
 from deskpilot_hub import SERVICE_NAME, __version__
 from deskpilot_hub.audit import AuditLog
 from deskpilot_hub.config import HubConfig
+from deskpilot_hub.console import (
+    is_console_asset,
+    is_console_path,
+    read_console_file,
+    read_index_html,
+    safe_console_next,
+)
 from deskpilot_hub.crypto_util import verify_passphrase
 from deskpilot_hub.elevated import ElevatedStore
 from deskpilot_hub.errors import HubError
+from deskpilot_hub.last_seen import LAST_SEEN_FILE, LastSeenStore
 from deskpilot_hub.mcp_protocol import MAX_FRAME, McpDispatcher
 from deskpilot_hub.oauth import OAuthServer
+from deskpilot_hub.owner_api import fleet_snapshot, run_safe_check, target_row
 from deskpilot_hub.owner_auth import (
     SESSION_MODE_NO_EXPIRE,
     SESSION_MODE_VISIT,
@@ -34,6 +43,7 @@ from deskpilot_hub.pages import (
     setup_success_page,
 )
 from deskpilot_hub.targets import TargetRegistry, probe_health
+from deskpilot_hub.theme import parse_theme_cookie, stamp_html_theme
 from deskpilot_hub.webauthn import PasskeyStore
 
 MAX_BODY = 65536
@@ -58,7 +68,8 @@ class HubApplication:
         self.passkeys = PasskeyStore(config)
         self.elevated = ElevatedStore(config)
         self.registry = TargetRegistry(config.path("targets.json"))
-        self.mcp = McpDispatcher(self.registry, self.audit, self.elevated)
+        self.last_seen = LastSeenStore(config.path(LAST_SEEN_FILE))
+        self.mcp = McpDispatcher(self.registry, self.audit, self.elevated, self.last_seen)
 
 
 class HubHandler(BaseHTTPRequestHandler):
@@ -81,12 +92,17 @@ class HubHandler(BaseHTTPRequestHandler):
     def _send(self, status: int, body: bytes = b"", headers: dict[str, str] | None = None, error: str | None = None) -> None:
         self.send_response(status)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
+        cache_control = "no-store"
+        if headers and "Cache-Control" in headers:
+            cache_control = headers["Cache-Control"]
+        self.send_header("Cache-Control", cache_control)
         self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=(), usb=()")
         self.send_header("Cross-Origin-Opener-Policy", "same-origin")
         self.send_header("Cross-Origin-Resource-Policy", "same-origin")
         if headers:
             for key, value in headers.items():
+                if key == "Cache-Control":
+                    continue
                 self.send_header(key, value)
         self.end_headers()
         if body and self.command != "HEAD":
@@ -99,6 +115,9 @@ class HubHandler(BaseHTTPRequestHandler):
             merged.update(headers)
         self._send(status, _json_bytes(payload), merged, error=error)
 
+    def _theme(self) -> str:
+        return parse_theme_cookie(self.headers.get("Cookie"))
+
     def _send_html(self, status: int, page: str, headers: dict[str, str] | None = None, error: str | None = None) -> None:
         merged = dict(HTML_HEADERS)
         slide = self._slide_cookie_header()
@@ -106,7 +125,8 @@ class HubHandler(BaseHTTPRequestHandler):
             merged["Set-Cookie"] = slide
         if headers:
             merged.update(headers)
-        self._send(status, page.encode("utf-8"), merged, error=error)
+        stamped = stamp_html_theme(page, self._theme())
+        self._send(status, stamped.encode("utf-8"), merged, error=error)
 
     def _wants_html(self) -> bool:
         accept = self.headers.get("Accept", "")
@@ -127,6 +147,7 @@ class HubHandler(BaseHTTPRequestHandler):
             or path.startswith("/approvals/")
             or path in {"/webauthn/register/options", "/webauthn/register/verify"}
             or path == "/oauth/authorize"
+            or path.startswith("/api/owner/")
         )
         if not owner_route:
             return
@@ -214,7 +235,7 @@ class HubHandler(BaseHTTPRequestHandler):
     def _dashboard(self, *, error: str | None = None, notice: str | None = None) -> str:
         targets = []
         for target in self._app().registry.list_targets():
-            health = probe_health(target)
+            health = probe_health(target, self._app().last_seen)
             targets.append({
                 "name": target.name,
                 "enabled": target.enabled,
@@ -236,6 +257,48 @@ class HubHandler(BaseHTTPRequestHandler):
             return True
         self._send_html(401, account_page(signed_in=False, error="Sign in to continue.", passkeys=self._app().passkeys.has_passkeys()))
         return False
+
+    def _require_owner_json(self) -> bool:
+        if self._session_ok():
+            return True
+        self._send_json(401, {"error": "OWNER_AUTH_REQUIRED"}, error="OWNER_AUTH_REQUIRED")
+        return False
+
+    def _account_next(self, query: dict[str, list[str]]) -> str:
+        raw = (query.get("next") or [""])[0]
+        if raw.startswith("/console"):
+            return safe_console_next(raw)
+        return ""
+
+    def _allowed_next(self, next_path: str) -> str | None:
+        if next_path in {"/approvals", "/account", "/"}:
+            return next_path
+        if next_path.startswith("/console"):
+            return safe_console_next(next_path)
+        return None
+
+    def _serve_console(self, path: str) -> None:
+        if is_console_asset(path):
+            payload = read_console_file(path)
+            if payload is None:
+                self._send_json(404, {"error": "not_found"}, error="not_found")
+                return
+            body, content_type, hashed = payload
+            cache = "public, max-age=31536000, immutable" if hashed else "no-store"
+            self._send(200, body, {"Content-Type": content_type, "Cache-Control": cache})
+            return
+        if not self._session_ok():
+            next_path = safe_console_next(path if path != "/console" else "/console/fleet")
+            self._send(302, b"", {
+                "Location": "/account?next=" + next_path,
+                **HTML_HEADERS,
+            })
+            return
+        page = read_index_html()
+        if page is None:
+            self._send_html(503, error_page("Console unavailable", "The owner console assets are not installed."))
+            return
+        self._send_html(200, page)
 
     def _unauthorized(self) -> None:
         self._app().audit.write("mcp.unauthorized", path=urlsplit(self.path).path)
@@ -303,7 +366,7 @@ class HubHandler(BaseHTTPRequestHandler):
                     for target in self._app().registry.list_targets():
                         if not target.enabled:
                             continue
-                        health = probe_health(target)
+                        health = probe_health(target, self._app().last_seen)
                         targets.append({
                             "name": target.name,
                             "status": "online" if health.get("reachable") else "offline",
@@ -345,10 +408,37 @@ class HubHandler(BaseHTTPRequestHandler):
                 self._send_html(200, setup_page(token))
                 return
             if path == "/account":
+                next_path = self._account_next(parse_qs(parsed.query))
                 if self._session_ok():
+                    if next_path:
+                        self._send(302, b"", {"Location": next_path, **HTML_HEADERS})
+                        return
                     self._send_html(200, self._dashboard())
                 else:
-                    self._send_html(200, account_page(signed_in=False, passkeys=self._app().passkeys.has_passkeys()))
+                    self._send_html(200, account_page(
+                        signed_in=False,
+                        passkeys=self._app().passkeys.has_passkeys(),
+                        next_path=next_path,
+                    ))
+                return
+            if is_console_path(path):
+                self._serve_console(path)
+                return
+            if path == "/api/owner/session":
+                if not self._require_owner_json():
+                    return
+                self._send_json(200, {"signed_in": True, "hub_version": __version__})
+                return
+            if path == "/api/owner/fleet":
+                if not self._require_owner_json():
+                    return
+                self._send_json(200, fleet_snapshot(self._app().registry, self._app().elevated, self._app().last_seen))
+                return
+            if path.startswith("/api/owner/fleet/"):
+                if not self._require_owner_json():
+                    return
+                name = path[len("/api/owner/fleet/"):]
+                self._send_json(200, target_row(self._app().registry, self._app().elevated, self._app().last_seen, name))
                 return
             if path == "/approvals":
                 signed_in = self._session_ok()
@@ -392,6 +482,7 @@ class HubHandler(BaseHTTPRequestHandler):
                 or path.startswith("/account")
                 or path.startswith("/approvals")
                 or path == "/"
+                or is_console_path(path)
             ):
                 self._html_error(exc)
             else:
@@ -463,8 +554,8 @@ class HubHandler(BaseHTTPRequestHandler):
                 if cookie:
                     headers["Set-Cookie"] = cookie
                     self._app().audit.write("owner.session_created", mode=parse_session_mode(form))
-                next_path = form.get("next") or ""
-                if next_path in {"/approvals", "/account", "/"}:
+                next_path = self._allowed_next(form.get("next") or "")
+                if next_path:
                     headers["Location"] = next_path
                     self._send(302, b"", headers)
                     return
@@ -628,6 +719,16 @@ class HubHandler(BaseHTTPRequestHandler):
                     notice="Request denied.",
                 ))
                 return
+            if path.startswith("/api/owner/targets/") and "/checks/" in path:
+                if not self._require_owner_json():
+                    return
+                rest = path[len("/api/owner/targets/"):]
+                name, _, check = rest.partition("/checks/")
+                if not name or not check or "/" in name or "/" in check:
+                    raise HubError("not_found", status=404)
+                self._app().audit.write("owner.check", target=name, check=check)
+                self._send_json(200, run_safe_check(self._app().registry, self._app().last_seen, name, check))
+                return
             if path == "/mcp":
                 if self._require_mcp_auth() is None:
                     return
@@ -668,6 +769,8 @@ class HubHandler(BaseHTTPRequestHandler):
                 or path.startswith("/approvals")
             ):
                 self._html_error(exc)
+            elif path.startswith("/api/owner/"):
+                self._send_json(exc.status, exc.as_dict(), error=exc.code)
             else:
                 self._send_json(exc.status, exc.as_dict(), error=exc.code)
 
