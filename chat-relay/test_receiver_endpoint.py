@@ -34,6 +34,8 @@ from receiver_endpoint import (
     ReceiverEndpointConfig,
     ReceiverEndpointService,
     create_receiver_server,
+    provision_secret_file,
+    read_secret_file,
     main as receiver_main,
     parse_and_validate_webhook_json,
     verify_grokbot_signature,
@@ -1258,3 +1260,247 @@ class TestTR460ReceiverRegressions(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestPR469LauncherWiring(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _provision(self, name: str) -> tuple[Path, str]:
+        path = self.root / name
+        provision_secret_file(path)
+        return path, read_secret_file(path)
+
+    def test_provision_secret_file_exclusive_0600_zero_stdout(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+
+        target = self.root / "new.secret"
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = receiver_main(["--provision-secret-file", str(target)])
+        self.assertEqual(rc, 0)
+        secret_val = read_secret_file(target)
+        out = buf.getvalue()
+        self.assertNotIn(secret_val, out)
+        self.assertIn('"provisioned": true', out)
+        if os.name == "posix":
+            self.assertEqual(os.stat(target).st_mode & 0o777, 0o600)
+        # Exclusive create refuses overwrite
+        with self.assertRaises(RelayError) as ctx:
+            provision_secret_file(target)
+        self.assertEqual(ctx.exception.status, 409)
+        self.assertEqual(ctx.exception.code, "SECRET_FILE_EXISTS")
+
+    def test_secret_file_wiring_and_collision_rejection(self) -> None:
+        hmac_p, hmac_s = self._provision("hmac.secret")
+        adm_p, adm_s = self._provision("adm.secret")
+        rec_p, rec_s = self._provision("rec.secret")
+        corr_p = self.root / "corr.json"
+        adm_store_p = self.root / "adm.json"
+
+        env = {
+            "CREWSTEW_RECEIVER_HMAC_SECRET_FILE": str(hmac_p),
+            "CREWSTEW_ADMISSION_MASTER_SECRET_FILE": str(adm_p),
+            "CREWSTEW_RECONCILIATION_SECRET_FILE": str(rec_p),
+            "CREWSTEW_CORRELATION_PATH": str(corr_p),
+            "CREWSTEW_ADMISSION_PATH": str(adm_store_p),
+        }
+        cfg = ReceiverEndpointConfig.from_mapping(env)
+        self.assertEqual(cfg.hmac_secret, hmac_s)
+        self.assertEqual(cfg.admission_master_secret, adm_s.encode("utf-8"))
+        self.assertEqual(cfg.reconciliation_secret, rec_s)
+        self.assertNotIn(rec_s, repr(cfg))
+
+        # Collision: reconciliation secret == delivery secret
+        with self.assertRaises(RelayError) as ctx:
+            ReceiverEndpointConfig.from_mapping({**env, "CREWSTEW_RECONCILIATION_SECRET_FILE": str(hmac_p)})
+        self.assertEqual(ctx.exception.code, "RECONCILIATION_SECRET_REUSE_REFUSED")
+
+        # Collision: reconciliation secret == admission master secret
+        with self.assertRaises(RelayError) as ctx:
+            ReceiverEndpointConfig.from_mapping({**env, "CREWSTEW_RECONCILIATION_SECRET_FILE": str(adm_p)})
+        self.assertEqual(ctx.exception.code, "RECONCILIATION_SECRET_REUSE_REFUSED")
+
+        # Collision: hmac secret == admission master secret
+        with self.assertRaises(RelayError) as ctx:
+            ReceiverEndpointConfig.from_mapping({**env, "CREWSTEW_ADMISSION_MASTER_SECRET_FILE": str(hmac_p)})
+        self.assertEqual(ctx.exception.code, "SECRET_COLLISION_REFUSED")
+
+        # Missing admission master secret fails closed
+        env_no_adm = dict(env)
+        del env_no_adm["CREWSTEW_ADMISSION_MASTER_SECRET_FILE"]
+        with self.assertRaises(RelayError) as ctx:
+            ReceiverEndpointConfig.from_mapping(env_no_adm)
+        self.assertEqual(ctx.exception.code, "INVALID_ADMISSION_SECRET")
+
+        # Missing correlation/admission paths fail closed
+        env_no_corr = dict(env)
+        del env_no_corr["CREWSTEW_CORRELATION_PATH"]
+        with self.assertRaises(RelayError) as ctx:
+            ReceiverEndpointConfig.from_mapping(env_no_corr)
+        self.assertEqual(ctx.exception.code, "MISSING_CORRELATION_PATH")
+
+        # Overlapping store paths fail closed
+        with self.assertRaises(RelayError) as ctx:
+            ReceiverEndpointConfig.from_mapping({**env, "CREWSTEW_ADMISSION_PATH": str(corr_p)})
+        self.assertEqual(ctx.exception.code, "STORE_PATH_OVERLAP_REFUSED")
+
+        # Loose permissions on secret file fail closed on POSIX
+        if os.name == "posix":
+            os.chmod(rec_p, 0o644)
+            with self.assertRaises(RelayError) as ctx:
+                ReceiverEndpointConfig.from_mapping(env)
+            self.assertEqual(ctx.exception.code, "INVALID_RECONCILIATION_SECRET_FILE")
+            os.chmod(rec_p, 0o600)
+
+        # Symlink store path fails closed on POSIX
+        if hasattr(os, "symlink"):
+            link_p = self.root / "corr_link.json"
+            os.symlink(corr_p, link_p)
+            with self.assertRaises(RelayError) as ctx:
+                ReceiverEndpointConfig.from_mapping({**env, "CREWSTEW_CORRELATION_PATH": str(link_p)})
+            self.assertEqual(ctx.exception.code, "INVALID_CORRELATION_PATH")
+
+    def test_create_receiver_server_reconciliation_secret_and_dispatcher_lifecycle(self) -> None:
+        import hashlib
+        import hmac
+        from receiver_correlation import STAGE_ACK
+        hmac_p, hmac_s = self._provision("hmac.secret")
+        adm_p, adm_s = self._provision("adm.secret")
+        rec_p, rec_s = self._provision("rec.secret")
+        cfg = ReceiverEndpointConfig(
+            hmac_secret=hmac_s,
+            correlation_path=self.root / "corr.json",
+            admission_path=self.root / "adm.json",
+            admission_master_secret=adm_s.encode("utf-8"),
+            enabled=True,
+            room_id="pilot-room",
+            lineage_epoch="epoch-469",
+        )
+        # Separate reconciliation_secret wired explicitly through create_receiver_server()
+        seen: list[str] = []
+
+        def pinned_dispatch(envelope: dict[str, object]) -> dict[str, object]:
+            seen.append(str(envelope["eventId"]))
+            return {"status": "COMPLETED", "reply_delivered": True}
+
+        server = create_receiver_server(
+            cfg,
+            dispatch_fn=pinned_dispatch,
+            reconciliation_secret=rec_s,
+            clock=lambda: 1766400000.0,
+        )
+        try:
+            st = server.service.status_payload()
+            self.assertEqual(st["configuredReconciliationKeyScope"], "SEPARATE_SECRET")
+            self.assertEqual(st["dispatcherStatus"], "PINNED")
+            body = _encode(_make_envelope(seq=99, message_id="m-99"))
+            sig = f"t=1766400000,v1={hmac.new(hmac_s.encode('utf-8'), b'1766400000.' + body, hashlib.sha256).hexdigest()}"
+            code, resp = server.service.handle_delivery(
+                headers={"X-LDW-Relay-Signature": sig},
+                raw_body=body,
+            )
+            self.assertEqual(code, 200)
+            self.assertEqual(resp["stage"], STAGE_REPLY)
+            self.assertTrue(resp["replyDelivered"])
+            self.assertEqual(seen, ["ldw-relay-seq-99"])
+
+            # Exact-ID replay does not re-execute dispatcher
+            dup_code, dup_resp = server.service.handle_delivery(
+                headers={"X-LDW-Relay-Signature": sig},
+                raw_body=body,
+            )
+            self.assertEqual(dup_code, 200)
+            self.assertEqual(dup_resp["status"], "DUPLICATE")
+            self.assertEqual(dup_resp["stage"], STAGE_REPLY)
+            self.assertEqual(seen, ["ldw-relay-seq-99"])
+        finally:
+            server.server_close()
+
+        # Without dispatcher, reports NO_DISPATCHER / UNCONFIGURED instead of execution
+        cfg_no_disp = ReceiverEndpointConfig(
+            hmac_secret=hmac_s,
+            correlation_path=self.root / "corr2.json",
+            admission_path=self.root / "adm2.json",
+            admission_master_secret=adm_s.encode("utf-8"),
+            enabled=True,
+            auto_advance_stages=True,
+        )
+        s2 = create_receiver_server(cfg_no_disp, clock=lambda: 1766400000.0)
+        try:
+            self.assertEqual(s2.service.status_payload()["dispatcherStatus"], "NO_DISPATCHER")
+            body2 = _encode(_make_envelope(seq=100, message_id="m-100"))
+            sig2 = f"t=1766400000,v1={hmac.new(hmac_s.encode('utf-8'), b'1766400000.' + body2, hashlib.sha256).hexdigest()}"
+            c2, r2 = s2.service.handle_delivery(
+                headers={"X-LDW-Relay-Signature": sig2},
+                raw_body=body2,
+            )
+            self.assertEqual(c2, 200)
+            self.assertEqual(r2["stage"], STAGE_ACK)
+            self.assertEqual(r2["dispatchOutcome"], "NO_DISPATCHER")
+            self.assertFalse(r2["replyDelivered"])
+        finally:
+            s2.server_close()
+
+    def test_cli_check_config_with_secret_files_and_serve_requires_dispatcher_or_poll_only(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+
+        hmac_p, _ = self._provision("hmac.secret")
+        adm_p, _ = self._provision("adm.secret")
+        rec_p, rec_s = self._provision("rec.secret")
+        env_file = self.root / "receiver.env"
+        env_file.write_text(
+            f"CREWSTEW_RECEIVER_HMAC_SECRET_FILE={hmac_p}\n"
+            "CREWSTEW_RECEIVER_ENABLED=1\n",
+            encoding="utf-8",
+        )
+        os.chmod(env_file, 0o600)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = receiver_main(
+                [
+                    "--env-file",
+                    str(env_file),
+                    "--admission-master-secret-file",
+                    str(adm_p),
+                    "--reconciliation-secret-file",
+                    str(rec_p),
+                    "--correlation-path",
+                    str(self.root / "corr.json"),
+                    "--admission-path",
+                    str(self.root / "adm.json"),
+                    "--check-config",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        out = buf.getvalue()
+        self.assertNotIn(rec_s, out)
+        parsed = json.loads(out)
+        self.assertEqual(parsed["configuredReconciliationKeyScope"], "SEPARATE_SECRET")
+        self.assertEqual(parsed["dispatcherMode"], "none")
+
+        # --serve without --poll-only fails closed (DISPATCHER_REQUIRED)
+        rc_serve = receiver_main(
+            [
+                "--env-file",
+                str(env_file),
+                "--admission-master-secret-file",
+                str(adm_p),
+                "--reconciliation-secret-file",
+                str(rec_p),
+                "--correlation-path",
+                str(self.root / "corr.json"),
+                "--admission-path",
+                str(self.root / "adm.json"),
+                "--opt-in",
+                RECEIVER_OPT_IN_TOKEN,
+                "--serve",
+            ]
+        )
+        self.assertEqual(rc_serve, 2)
