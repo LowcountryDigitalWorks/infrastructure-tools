@@ -5,6 +5,7 @@ import json
 import threading
 from pathlib import Path
 
+from deskpilot_hub.crypto_util import write_private_file
 from deskpilot_hub.pages import HTML_HEADERS
 from deskpilot_hub.target_agent import TargetHttpServer, TargetRuntime, init_target, load_token
 from deskpilot_hub.theme import parse_theme_cookie, stamp_html_theme
@@ -255,8 +256,7 @@ def test_owner_safe_checks_health_and_canary(hub, tmp_path):
 def test_older_target_health_falls_back_without_new_fields(hub, mock_target):
     port = mock_target.server_address[1]
     token_file = hub["config_dir"] / "mock.token"
-    token_file.write_text("target-secret-token\n", encoding="utf-8")
-    token_file.chmod(0o600)
+    write_private_file(token_file, "target-secret-token\n")
     write_targets(hub["config_dir"], [{
         "name": "legacy-target",
         "tailscale_host": "127.0.0.1",
