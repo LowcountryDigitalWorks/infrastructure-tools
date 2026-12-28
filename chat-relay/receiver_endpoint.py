@@ -708,6 +708,11 @@ class ReceiverEndpointService:
                 }
                 if receipt.terminal_status == "UNCERTAIN":
                     dup_payload["dispatchOutcome"] = "UNCERTAIN"
+                if receipt.reconciliation_key_scope is not None or receipt.reconciliation_verified is not None:
+                    dup_payload["reconciliationKeyScope"] = receipt.reconciliation_key_scope or "LEGACY_UNKNOWN"
+                    dup_payload["reconciliationVerified"] = bool(receipt.reconciliation_verified)
+                    if receipt.reconciliation_unverified_legacy:
+                        dup_payload["reconciliationUnverifiedLegacy"] = True
                 return 200, dup_payload
 
             dispatch_outcome: str | None = None
