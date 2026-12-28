@@ -559,6 +559,25 @@ class HubHandler(BaseHTTPRequestHandler):
                 self._app().audit.write("owner.passkey_login", mode=mode)
                 self._send_json(200, {"status": "ok", "mode": mode}, headers)
                 return
+            if path.startswith("/approvals/leases/") and path.endswith("/revoke"):
+                if not self._require_owner_html():
+                    return
+                lease_id = path[len("/approvals/leases/"):-len("/revoke")]
+                revoked = self._app().elevated.revoke_lease(lease_id)
+                self._app().audit.write(
+                    "elevated.revoked",
+                    lease_id=revoked.get("lease_id"),
+                    target=revoked.get("target"),
+                    scope=revoked.get("scope"),
+                    status="revoked",
+                )
+                self._send_html(200, approvals_page(
+                    signed_in=True,
+                    pending=self._app().elevated.pending_list(),
+                    leases=self._app().elevated.active_leases(),
+                    notice="Elevated lease revoked.",
+                ))
+                return
             if path == "/approvals/revoke-all":
                 if not self._require_owner_html():
                     return

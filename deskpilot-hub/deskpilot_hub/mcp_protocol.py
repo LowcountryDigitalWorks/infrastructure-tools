@@ -118,14 +118,49 @@ HUB_TOOLS = (
         "name": "deskpilot_elevated_call",
         "description": (
             "Execute an allowlisted elevated operation against a named target only when an "
-            "active owner-approved lease matches both target and scope. Arbitrary shell is refused."
+            "active owner-approved lease matches both target and scope. Arbitrary shell is refused. "
+            "extended_fs_read arguments: path (approved absolute path) OR root + rel_path "
+            "(root must exactly match a configured allowed read root; rel_path is relative, '.' for the root). "
+            "action is one of read (default), list, stat, tail. read accepts max_bytes (1..65536) and offset (>=0). "
+            "tail accepts lines (default 100, max 500) and max_bytes. list returns up to 200 entries "
+            "(name, type, size, mtime) and does not follow symlinks outside the root. "
+            "stat returns exists, is_file, is_dir, size, mtime. "
+            "system_diagnostics arguments: optional check in summary (default), docker_status, "
+            "tailscale_status, disk_usage, local_http_check. local_http_check requires port (1..65535) "
+            "and accepts loopback_host (127.0.0.1 or localhost) and http_path (default /), or url set to "
+            "http://127.0.0.1:<port>/... or http://localhost:<port>/.... Non-loopback hosts are refused "
+            "with NON_LOCAL_HTTP_REFUSED. Docker and Tailscale summaries omit keys and secrets. "
+            "Errors include detail and supported_arguments when arguments or read roots are invalid."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "target": {"type": "string"},
                 "scope": {"type": "string", "enum": sorted(ELEVATED_SCOPES)},
-                "arguments": {"type": "object"},
+                "arguments": {
+                    "type": "object",
+                    "description": (
+                        "Scope-specific arguments. extended_fs_read: path | (root, rel_path), "
+                        "action=read|list|stat|tail, max_bytes, offset, lines. "
+                        "system_diagnostics: check=summary|docker_status|tailscale_status|disk_usage|local_http_check, "
+                        "port, loopback_host, http_path, url. service_status/service_restart: service."
+                    ),
+                    "properties": {
+                        "path": {"type": "string", "description": "extended_fs_read only: approved absolute path."},
+                        "root": {"type": "string", "description": "extended_fs_read: exact allowed read root."},
+                        "rel_path": {"type": "string", "description": "extended_fs_read: relative path under root."},
+                        "action": {"type": "string", "enum": ["read", "list", "stat", "tail"]},
+                        "max_bytes": {"type": "integer", "minimum": 1, "maximum": 65536},
+                        "offset": {"type": "integer", "minimum": 0},
+                        "lines": {"type": "integer", "minimum": 1, "maximum": 500},
+                        "check": {"type": "string", "enum": ["summary", "docker_status", "tailscale_status", "disk_usage", "local_http_check"]},
+                        "port": {"type": "integer", "minimum": 1, "maximum": 65535},
+                        "loopback_host": {"type": "string", "enum": ["127.0.0.1", "localhost"]},
+                        "http_path": {"type": "string"},
+                        "url": {"type": "string"},
+                        "service": {"type": "string"},
+                    },
+                },
             },
             "required": ["target", "scope"],
             "additionalProperties": False,
@@ -426,7 +461,10 @@ class McpDispatcher:
             nested = arguments.get("arguments") or {}
             if not isinstance(nested, dict):
                 raise HubError("MALFORMED_ARGUMENTS")
-            if set(nested) & FORBIDDEN_ARG_KEYS:
+            forbidden = set(nested) & FORBIDDEN_ARG_KEYS
+            if arguments.get("scope") == "extended_fs_read":
+                forbidden -= {"path"}
+            if forbidden:
                 raise HubError("IDENTITY_INJECTION_REFUSED")
             if self.elevated is None:
                 raise HubError("ELEVATED_UNAVAILABLE", status=500)

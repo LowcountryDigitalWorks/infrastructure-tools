@@ -424,6 +424,15 @@ def approvals_page(
     pending_cards = []
     for item in pending or []:
         approval_id = str(item.get("approval_id") or "")
+        requested_ttl = item.get("ttl_minutes")
+        requested_button = ""
+        if isinstance(requested_ttl, int) and not isinstance(requested_ttl, bool) and requested_ttl not in {15, 60}:
+            requested_button = (
+                f'<form method="post" action="/approvals/{html.escape(approval_id, quote=True)}/approve">'
+                f'<input type="hidden" name="ttl_minutes" value="{requested_ttl}">'
+                f'<button type="submit">Approve requested ({requested_ttl}m)</button>'
+                f'</form>'
+            )
         pending_cards.append(f"""
           <div class="card" id="{html.escape(approval_id, quote=True)}">
             <h2>Pending approval</h2>
@@ -431,7 +440,9 @@ def approvals_page(
             <p><strong>Scope:</strong> {html.escape(str(item.get("scope") or ""))}</p>
             <p><strong>Reason:</strong> {html.escape(str(item.get("reason") or ""))}</p>
             <p><strong>Requested TTL:</strong> {html.escape(str(item.get("ttl_minutes") or ""))} minutes</p>
+            <p class="muted">Choose the approved duration. Requested TTL is what the caller asked for; the button you press is the Approved TTL.</p>
             <div class="row">
+              {requested_button}
               <form method="post" action="/approvals/{html.escape(approval_id, quote=True)}/approve">
                 <input type="hidden" name="ttl_minutes" value="15">
                 <button type="submit">Approve (15m)</button>
@@ -449,9 +460,19 @@ def approvals_page(
     lease_rows = []
     for lease in leases or []:
         remaining = int(lease.get("ttl_seconds") or 0)
+        lease_id = str(lease.get("lease_id") or "")
+        requested = lease.get("requested_ttl_minutes")
+        approved = lease.get("approved_ttl_minutes", lease.get("ttl_minutes"))
         lease_rows.append(
-            f"<li><strong>{html.escape(str(lease.get('target') or ''))}</strong> · {html.escape(str(lease.get('scope') or ''))} · "
-            f"<span data-ttl='{remaining}'>{remaining}s remaining</span></li>"
+            "<li>"
+            f"<strong>{html.escape(str(lease.get('target') or ''))}</strong> · {html.escape(str(lease.get('scope') or ''))} · "
+            f"Requested TTL: {html.escape(str(requested if requested is not None else 'unknown'))} minutes · "
+            f"Approved TTL: {html.escape(str(approved if approved is not None else 'unknown'))} minutes · "
+            f"<span data-ttl='{remaining}'>{remaining}s remaining</span> "
+            f'<form method="post" action="/approvals/leases/{html.escape(lease_id, quote=True)}/revoke">'
+            '<button class="secondary" type="submit">Revoke</button>'
+            "</form>"
+            "</li>"
         )
     body = f"""
       {_quick_nav()}

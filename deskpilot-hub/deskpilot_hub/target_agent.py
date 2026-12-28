@@ -39,6 +39,256 @@ ELEVATED_OPERATIONS = frozenset({
 })
 
 
+
+FS_READ_ACTIONS = ("read", "list", "stat", "tail")
+MAX_LIST_ENTRIES = 200
+DEFAULT_TAIL_LINES = 100
+MAX_TAIL_LINES = 500
+MAX_HTTP_PREVIEW = 4096
+LOCAL_HTTP_TIMEOUT_SECONDS = 3.0
+DIAGNOSTIC_CHECKS = ("summary", "docker_status", "tailscale_status", "disk_usage", "local_http_check")
+LOOPBACK_HTTP_HOSTS = frozenset({"127.0.0.1", "localhost"})
+
+EXTENDED_FS_READ_SUPPORTED = {
+    "path": "Approved absolute path inside a configured allowed read root. Use this OR (root, rel_path).",
+    "root": "Exact configured allowed read root (backwards-compatible form, paired with rel_path).",
+    "rel_path": "Path relative to root. Use '.' for the root directory itself.",
+    "action": list(FS_READ_ACTIONS),
+    "max_bytes": f"Integer 1..{MAX_FILE_BYTES}; bounds read/tail output (default {MAX_FILE_BYTES}).",
+    "offset": "Integer >= 0 byte offset for action=read (default 0).",
+    "lines": f"Integer 1..{MAX_TAIL_LINES} lines for action=tail (default {DEFAULT_TAIL_LINES}).",
+}
+SYSTEM_DIAGNOSTICS_SUPPORTED = {
+    "check": list(DIAGNOSTIC_CHECKS),
+    "port": "Integer 1..65535, required for check=local_http_check.",
+    "loopback_host": sorted(LOOPBACK_HTTP_HOSTS),
+    "http_path": "Path beginning with '/', default '/'. Loopback only.",
+    "url": "Optional http://127.0.0.1:<port>/<path> or http://localhost:<port>/<path> instead of port/http_path.",
+}
+
+
+def _fs_hint(code: str, detail: str) -> HubError:
+    status = 403 if code in {"READ_ROOTS_EMPTY", "READ_ROOT_NOT_ALLOWED", "READ_ROOT_NOT_ALLOWLISTED", "PATH_TRAVERSAL_REFUSED"} else 400
+    if code == "FILE_NOT_FOUND":
+        status = 404
+    return HubError(code, detail, status=status, extra={"detail": detail, "supported_arguments": EXTENDED_FS_READ_SUPPORTED})
+
+
+def _diag_hint(code: str, detail: str, status: int = 400) -> HubError:
+    return HubError(code, detail, status=status, extra={"detail": detail, "supported_arguments": SYSTEM_DIAGNOSTICS_SUPPORTED})
+
+
+def _within(child: Path, root: Path) -> bool:
+    child_s = os.path.normcase(str(child))
+    root_s = os.path.normcase(str(root))
+    if child_s == root_s:
+        return True
+    prefix = root_s if root_s.endswith(os.sep) else root_s + os.sep
+    return child_s.startswith(prefix)
+
+
+def _is_absolute_path(value: str) -> bool:
+    if value.startswith("/") or value.startswith("\\\\"):
+        return True
+    return len(value) >= 3 and value[1] == ":" and value[2] in {"/", "\\"}
+
+
+def _entry_type(path: Path) -> str:
+    try:
+        if path.is_symlink():
+            return "symlink"
+        if path.is_dir():
+            return "dir"
+        if path.is_file():
+            return "file"
+    except OSError:
+        return "unknown"
+    return "other"
+
+
+def _mtime(stat_result: os.stat_result) -> int:
+    return int(stat_result.st_mtime)
+
+
+def _bounded_int(value: object, *, default: int, minimum: int, maximum: int, name: str) -> int:
+    if value is None:
+        return default
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise _fs_hint("INVALID_ARGUMENT", f"{name} must be an integer between {minimum} and {maximum}.")
+    if value < minimum or value > maximum:
+        raise _fs_hint("INVALID_ARGUMENT", f"{name} must be an integer between {minimum} and {maximum}.")
+    return value
+
+
+def _run_fixed(argv: list[str], timeout: float = 4.0) -> subprocess.CompletedProcess[str] | None:
+    try:
+        return subprocess.run(
+            argv,
+            capture_output=True,
+            text=True,
+            shell=False,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def _docker_status() -> dict[str, object]:
+    completed = _run_fixed(["docker", "ps", "--format", "json"])
+    if completed is None or completed.returncode != 0:
+        return {"available": False, "containers": [], "count": 0}
+    containers: list[dict[str, object]] = []
+    raw = completed.stdout or ""
+    rows: list[object] = []
+    stripped = raw.strip()
+    if stripped.startswith("["):
+        try:
+            parsed = json.loads(stripped)
+        except json.JSONDecodeError:
+            parsed = []
+        if isinstance(parsed, list):
+            rows = parsed
+    else:
+        for line in raw.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rows.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue
+    for row in rows[:50]:
+        if not isinstance(row, dict):
+            continue
+        containers.append({
+            "id": str(row.get("ID") or row.get("Id") or "")[:12],
+            "name": str(row.get("Names") or row.get("Name") or "")[:80],
+            "image": str(row.get("Image") or "")[:120],
+            "state": str(row.get("State") or "")[:32],
+            "status": str(row.get("Status") or "")[:80],
+        })
+    return {"available": True, "containers": containers, "count": len(containers)}
+
+
+def _tailscale_status() -> dict[str, object]:
+    completed = _run_fixed(["tailscale", "status", "--json"])
+    if completed is None or completed.returncode != 0:
+        return {"available": False}
+    try:
+        parsed = json.loads(completed.stdout or "{}")
+    except json.JSONDecodeError:
+        return {"available": False}
+    if not isinstance(parsed, dict):
+        return {"available": False}
+    self_node = parsed.get("Self") if isinstance(parsed.get("Self"), dict) else {}
+    ips = self_node.get("TailscaleIPs") if isinstance(self_node.get("TailscaleIPs"), list) else []
+    safe_ips = [str(ip)[:64] for ip in ips[:8] if isinstance(ip, str)]
+    peers = parsed.get("Peer") if isinstance(parsed.get("Peer"), dict) else {}
+    online = 0
+    for peer in peers.values():
+        if isinstance(peer, dict) and peer.get("Online") is True:
+            online += 1
+    dns_name = self_node.get("DNSName")
+    return {
+        "available": True,
+        "backend_state": str(parsed.get("BackendState") or "")[:32],
+        "self": {
+            "online": bool(self_node.get("Online")) if isinstance(self_node.get("Online"), bool) else None,
+            "dns_name": str(dns_name)[:253] if isinstance(dns_name, str) else "",
+            "tailscale_ips": safe_ips,
+        },
+        "peer_count": len(peers),
+        "peer_online_count": online,
+    }
+
+
+def _parse_local_http_target(arguments: dict) -> tuple[str, int, str]:
+    url = arguments.get("url")
+    host = arguments.get("loopback_host", "127.0.0.1")
+    port = arguments.get("port")
+    path = arguments.get("http_path", "/")
+    if url is not None:
+        if not isinstance(url, str) or not url:
+            raise _diag_hint("INVALID_ARGUMENT", "url must be an http loopback URL.")
+        from urllib.parse import urlsplit
+        parsed = urlsplit(url)
+        if parsed.scheme != "http" or parsed.username or parsed.password or parsed.query or parsed.fragment:
+            raise _diag_hint("NON_LOCAL_HTTP_REFUSED", "local_http_check accepts only http://127.0.0.1 or http://localhost.", 403)
+        host = (parsed.hostname or "").lower()
+        port = parsed.port
+        path = parsed.path or "/"
+    if not isinstance(host, str) or host.lower() not in LOOPBACK_HTTP_HOSTS:
+        raise _diag_hint("NON_LOCAL_HTTP_REFUSED", "local_http_check is limited to 127.0.0.1 and localhost.", 403)
+    host = host.lower()
+    if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+        raise _diag_hint("INVALID_ARGUMENT", "port must be an integer from 1 to 65535.")
+    if not isinstance(path, str) or not path.startswith("/") or path.startswith("//"):
+        raise _diag_hint("INVALID_ARGUMENT", "http_path must start with a single '/'.")
+    if any(ch in path for ch in ("\r", "\n", "\\", " ")):
+        raise _diag_hint("INVALID_ARGUMENT", "http_path contains unsupported characters.")
+    if "://" in path:
+        raise _diag_hint("NON_LOCAL_HTTP_REFUSED", "http_path must not contain a URL.", 403)
+    return host, port, path
+
+
+def _location_is_loopback(location: str, base_host: str) -> bool:
+    from urllib.parse import urljoin, urlsplit
+    if not location:
+        return True
+    absolute = urljoin(f"http://{base_host}/", location)
+    parsed = urlsplit(absolute)
+    if parsed.scheme != "http":
+        return False
+    hostname = (parsed.hostname or "").lower()
+    return hostname in LOOPBACK_HTTP_HOSTS
+
+
+def _local_http_check(arguments: dict) -> dict[str, object]:
+    import http.client
+
+    host, port, path = _parse_local_http_target(arguments)
+    connect_host = "127.0.0.1" if host == "localhost" else host
+    started = time.perf_counter()
+    conn = http.client.HTTPConnection(connect_host, port, timeout=LOCAL_HTTP_TIMEOUT_SECONDS)
+    try:
+        conn.request("GET", path, headers={"Host": host, "User-Agent": "deskpilot-target", "Accept": "*/*"})
+        response = conn.getresponse()
+        raw = response.read(MAX_HTTP_PREVIEW + 1)
+        location = response.getheader("Location") or ""
+        status = int(response.status)
+    except OSError:
+        latency_ms = int((time.perf_counter() - started) * 1000)
+        return {
+            "state": "LOCAL_HTTP_CHECK",
+            "reachable": False,
+            "loopback_host": host,
+            "port": port,
+            "http_path": path,
+            "http_status": None,
+            "latency_ms": latency_ms,
+            "snippet": "",
+        }
+    finally:
+        conn.close()
+    latency_ms = int((time.perf_counter() - started) * 1000)
+    if 300 <= status < 400 and location and not _location_is_loopback(location, host):
+        raise _diag_hint("NON_LOCAL_HTTP_REFUSED", "Redirect target is not loopback; redirect was not followed.", 403)
+    preview = raw[:MAX_HTTP_PREVIEW]
+    return {
+        "state": "LOCAL_HTTP_CHECK",
+        "reachable": True,
+        "loopback_host": host,
+        "port": port,
+        "http_path": path,
+        "http_status": status,
+        "latency_ms": latency_ms,
+        "snippet": preview.decode("utf-8", errors="replace"),
+        "truncated": len(raw) > MAX_HTTP_PREVIEW,
+        "redirect_followed": False,
+    }
+
+
 def generate_target_token() -> str:
     import secrets
     return secrets.token_urlsafe(32)
@@ -377,13 +627,13 @@ class TargetRuntime:
             raise HubError("MALFORMED_ARGUMENTS")
         self._require_lease(lease, operation)
         if operation == "system_diagnostics":
-            return self._system_diagnostics()
+            return self._system_diagnostics(arguments)
         if operation == "service_status":
             return self._service_status(arguments.get("service"))
         if operation == "service_restart":
             return self._service_restart(arguments.get("service"))
         if operation == "extended_fs_read":
-            return self._extended_fs_read(arguments.get("root"), arguments.get("rel_path"))
+            return self._extended_fs_read(arguments)
         raise HubError("UNKNOWN_OPERATION")
 
     def _require_lease(self, lease: object, operation: str) -> None:
@@ -398,8 +648,27 @@ class TargetRuntime:
         if expires_at <= int(time.time()):
             raise HubError("ELEVATED_LEASE_EXPIRED", status=403)
 
-    def _system_diagnostics(self) -> dict:
+    def _system_diagnostics(self, arguments: dict | None = None) -> dict:
+        arguments = arguments or {}
+        check = arguments.get("check", "summary")
+        if check is None:
+            check = "summary"
+        if not isinstance(check, str) or check not in DIAGNOSTIC_CHECKS:
+            raise _diag_hint("INVALID_ARGUMENT", "check must be one of: " + ", ".join(DIAGNOSTIC_CHECKS) + ".")
+        if check == "local_http_check":
+            return _local_http_check(arguments)
+        if check == "docker_status":
+            return {"state": "DOCKER_STATUS", "host": _hostname(), "docker": _docker_status()}
+        if check == "tailscale_status":
+            return {"state": "TAILSCALE_STATUS", "host": _hostname(), "tailscale": _tailscale_status()}
         disk = shutil.disk_usage(self.sandbox_dir)
+        disk_view = {
+            "total_bytes": int(disk.total),
+            "used_bytes": int(disk.used),
+            "free_bytes": int(disk.free),
+        }
+        if check == "disk_usage":
+            return {"state": "DISK_USAGE", "host": _hostname(), "disk": disk_view}
         services = []
         for name in self.allowed_services[:12]:
             try:
@@ -412,12 +681,198 @@ class TargetRuntime:
             "platform": self.health()["platform"],
             "uptime_seconds": _uptime_seconds(),
             "memory": _memory_summary(),
-            "disk": {
-                "total_bytes": int(disk.total),
-                "used_bytes": int(disk.used),
-                "free_bytes": int(disk.free),
-            },
+            "disk": disk_view,
             "allowlisted_services": services,
+            "docker": _docker_status(),
+            "tailscale": _tailscale_status(),
+        }
+
+    def _resolve_extended_path(self, arguments: dict) -> tuple[Path, Path, str]:
+        if not self.allowed_read_roots:
+            raise _fs_hint(
+                "READ_ROOTS_EMPTY",
+                "No allowed read roots are configured on this target. Start deskpilot-target with --allowed-read-roots <dir>[,<dir>...].",
+            )
+        roots = [(candidate, Path(os.path.realpath(candidate))) for candidate in self.allowed_read_roots]
+        absolute = arguments.get("path")
+        if absolute is not None:
+            if not isinstance(absolute, str) or not absolute:
+                raise _fs_hint("INVALID_ARGUMENT", "path must be a non-empty absolute path string.")
+            if not _is_absolute_path(absolute):
+                raise _fs_hint("INVALID_ARGUMENT", "path must be absolute. For a relative path, pass root and rel_path.")
+            resolved = Path(os.path.realpath(Path(absolute).expanduser()))
+            matched = None
+            matched_real = None
+            for candidate, real_root in roots:
+                if _within(resolved, real_root) and (matched_real is None or len(str(real_root)) > len(str(matched_real))):
+                    matched = candidate
+                    matched_real = real_root
+            if matched is None or matched_real is None:
+                raise _fs_hint(
+                    "READ_ROOT_NOT_ALLOWED",
+                    "path is outside the configured allowed read roots (after resolving symlinks).",
+                )
+            rel = os.path.relpath(str(resolved), str(matched_real))
+            return resolved, matched_real, rel.replace("\\", "/")
+        root = arguments.get("root")
+        rel_path = arguments.get("rel_path")
+        if not isinstance(root, str) or not root:
+            raise _fs_hint("READ_ROOT_REQUIRED", "Provide an approved absolute path, or root plus rel_path.")
+        requested = Path(os.path.realpath(Path(root).expanduser()))
+        allowed = None
+        for candidate, real_root in roots:
+            if real_root == requested:
+                allowed = candidate
+                break
+        if allowed is None:
+            raise _fs_hint("READ_ROOT_NOT_ALLOWLISTED", "root must exactly match a configured allowed read root. Or pass an approved absolute path.")
+        if rel_path is None:
+            rel_path = "."
+        try:
+            path = _jail_path(Path(allowed), rel_path)
+        except HubError as exc:
+            raise _fs_hint(exc.code, "rel_path must stay inside root and must not contain '..'.") from None
+        return path, Path(os.path.realpath(allowed)), str(rel_path)
+
+    def _extended_fs_read(self, arguments: dict) -> dict:
+        action = arguments.get("action", "read")
+        if action is None:
+            action = "read"
+        if not isinstance(action, str) or action not in FS_READ_ACTIONS:
+            raise _fs_hint("INVALID_ARGUMENT", "action must be one of: read, list, stat, tail.")
+        path, root_real, rel = self._resolve_extended_path(arguments)
+        if action == "stat":
+            return self._fs_stat(path, root_real, rel)
+        if action == "list":
+            return self._fs_list(path, root_real, rel)
+        if action == "tail":
+            return self._fs_tail(path, root_real, rel, arguments)
+        return self._fs_read(path, root_real, rel, arguments)
+
+    def _fs_stat(self, path: Path, root_real: Path, rel: str) -> dict:
+        if not path.exists():
+            return {
+                "state": "EXTENDED_FILE_STAT",
+                "action": "stat",
+                "rel_path": rel,
+                "exists": False,
+                "is_file": False,
+                "is_dir": False,
+                "size": None,
+                "mtime": None,
+            }
+        info = path.stat()
+        return {
+            "state": "EXTENDED_FILE_STAT",
+            "action": "stat",
+            "rel_path": rel,
+            "exists": True,
+            "is_file": path.is_file(),
+            "is_dir": path.is_dir(),
+            "size": int(info.st_size),
+            "mtime": _mtime(info),
+        }
+
+    def _fs_list(self, path: Path, root_real: Path, rel: str) -> dict:
+        if not path.exists():
+            raise _fs_hint("FILE_NOT_FOUND", "Directory was not found under the approved read root.")
+        if not path.is_dir():
+            raise _fs_hint("NOT_A_DIRECTORY", "action=list requires a directory. Use action=read, tail, or stat for files.")
+        entries = []
+        truncated = False
+        try:
+            children = sorted(path.iterdir(), key=lambda item: item.name.lower())
+        except OSError as exc:
+            raise _fs_hint("READ_FAILED", "Directory could not be listed.") from exc
+        for child in children:
+            if len(entries) >= MAX_LIST_ENTRIES:
+                truncated = True
+                break
+            kind = _entry_type(child)
+            size = None
+            mtime = None
+            try:
+                info = child.lstat()
+                size = int(info.st_size)
+                mtime = _mtime(info)
+            except OSError:
+                pass
+            if kind == "symlink":
+                try:
+                    target_real = Path(os.path.realpath(child))
+                    if not _within(target_real, root_real):
+                        kind = "symlink_outside_root"
+                except OSError:
+                    kind = "symlink"
+            entries.append({"name": child.name[:255], "type": kind, "size": size, "mtime": mtime})
+        return {
+            "state": "EXTENDED_DIR_LIST",
+            "action": "list",
+            "rel_path": rel,
+            "entries": entries,
+            "count": len(entries),
+            "truncated": truncated,
+            "limit": MAX_LIST_ENTRIES,
+        }
+
+    def _fs_read(self, path: Path, root_real: Path, rel: str, arguments: dict) -> dict:
+        if not path.exists():
+            raise _fs_hint("FILE_NOT_FOUND", "File was not found under the approved read root.")
+        if not path.is_file():
+            raise _fs_hint("NOT_A_FILE", "action=read requires a file. Use action=list or stat for directories.")
+        max_bytes = _bounded_int(arguments.get("max_bytes"), default=MAX_FILE_BYTES, minimum=1, maximum=MAX_FILE_BYTES, name="max_bytes")
+        offset = arguments.get("offset", 0)
+        if offset is None:
+            offset = 0
+        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+            raise _fs_hint("INVALID_ARGUMENT", "offset must be an integer >= 0.")
+        size = path.stat().st_size
+        explicit_bound = "max_bytes" in arguments or "offset" in arguments
+        if not explicit_bound and size > MAX_FILE_BYTES:
+            raise _fs_hint("FILE_TOO_LARGE", f"File exceeds {MAX_FILE_BYTES} bytes. Retry with max_bytes and offset, or use action=tail.")
+        with path.open("rb") as handle:
+            handle.seek(offset)
+            data = handle.read(max_bytes + 1)
+        truncated = len(data) > max_bytes or (offset + min(len(data), max_bytes) < size)
+        data = data[:max_bytes]
+        return {
+            "state": "EXTENDED_FILE_READ",
+            "action": "read",
+            "root": str(root_real),
+            "rel_path": rel,
+            "offset": offset,
+            "bytes": len(data),
+            "truncated": truncated,
+            "value": data.decode("utf-8", errors="replace"),
+        }
+
+    def _fs_tail(self, path: Path, root_real: Path, rel: str, arguments: dict) -> dict:
+        if not path.exists():
+            raise _fs_hint("FILE_NOT_FOUND", "File was not found under the approved read root.")
+        if not path.is_file():
+            raise _fs_hint("NOT_A_FILE", "action=tail requires a file.")
+        lines = _bounded_int(arguments.get("lines"), default=DEFAULT_TAIL_LINES, minimum=1, maximum=MAX_TAIL_LINES, name="lines")
+        max_bytes = _bounded_int(arguments.get("max_bytes"), default=MAX_FILE_BYTES, minimum=1, maximum=MAX_FILE_BYTES, name="max_bytes")
+        size = path.stat().st_size
+        start = max(0, size - max_bytes)
+        with path.open("rb") as handle:
+            handle.seek(start)
+            data = handle.read(max_bytes)
+        text = data.decode("utf-8", errors="replace")
+        split = text.splitlines()
+        if start > 0 and split:
+            split = split[1:]
+        chosen = split[-lines:]
+        value = "\n".join(chosen)
+        if text.endswith("\n") and chosen:
+            value += "\n"
+        return {
+            "state": "EXTENDED_FILE_TAIL",
+            "action": "tail",
+            "rel_path": rel,
+            "lines": len(chosen),
+            "truncated": start > 0 or len(split) > len(chosen),
+            "value": value,
         }
 
     def _require_service(self, service: object) -> str:
@@ -471,32 +926,6 @@ class TargetRuntime:
         if not ok:
             raise HubError("SERVICE_RESTART_FAILED", status=503)
         return {"state": "SERVICE_RESTARTED", "service": name, "detail": detail}
-
-    def _extended_fs_read(self, root: object, rel_path: object) -> dict:
-        if not self.allowed_read_roots:
-            raise HubError("READ_ROOTS_EMPTY", status=403)
-        if not isinstance(root, str) or not root:
-            raise HubError("READ_ROOT_REQUIRED")
-        allowed = None
-        requested = Path(os.path.realpath(Path(root).expanduser()))
-        for candidate in self.allowed_read_roots:
-            if Path(os.path.realpath(candidate)) == requested:
-                allowed = candidate
-                break
-        if allowed is None:
-            raise HubError("READ_ROOT_NOT_ALLOWLISTED", status=403)
-        path = _jail_path(Path(allowed), rel_path)
-        if not path.is_file():
-            raise HubError("FILE_NOT_FOUND", status=404)
-        data = path.read_bytes()
-        if len(data) > MAX_FILE_BYTES:
-            raise HubError("FILE_TOO_LARGE")
-        return {
-            "state": "EXTENDED_FILE_READ",
-            "root": str(Path(os.path.realpath(allowed))),
-            "rel_path": rel_path,
-            "value": data.decode("utf-8"),
-        }
 
     def _gc(self) -> None:
         now = time.time()

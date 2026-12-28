@@ -205,6 +205,44 @@ class TargetRegistry:
         return [self._targets[name] for name in sorted(self._targets)]
 
 
+TARGET_POLICY_CODES = frozenset({
+    "READ_ROOTS_EMPTY",
+    "READ_ROOT_REQUIRED",
+    "READ_ROOT_NOT_ALLOWED",
+    "READ_ROOT_NOT_ALLOWLISTED",
+    "PATH_TRAVERSAL_REFUSED",
+    "SERVICE_ALLOWLIST_EMPTY",
+    "SERVICE_NOT_ALLOWLISTED",
+    "ELEVATED_APPROVAL_REQUIRED",
+    "ELEVATED_LEASE_EXPIRED",
+    "NON_LOCAL_HTTP_REFUSED",
+})
+
+
+def _safe_error_extra(parsed: object) -> dict:
+    if not isinstance(parsed, dict):
+        return {}
+    extra = {}
+    detail = parsed.get("detail")
+    if isinstance(detail, str) and detail:
+        extra["detail"] = detail[:500]
+    message = parsed.get("message")
+    if isinstance(message, str) and message and message != parsed.get("error"):
+        extra["message"] = message[:500]
+    supported = parsed.get("supported_arguments")
+    if isinstance(supported, dict):
+        extra["supported_arguments"] = supported
+    return extra
+
+
+def _elevated_forbidden(scope: object, arguments: dict) -> set[str]:
+    forbidden = set(arguments) & FORBIDDEN_ARG_KEYS
+    if scope == "extended_fs_read":
+        # Approved absolute path is a documented extended_fs_read argument, not identity injection.
+        forbidden -= {"path"}
+    return forbidden
+
+
 def _connection(base_url: str):
     parsed = urlsplit(base_url)
     port = parsed.port or (443 if parsed.scheme == "https" else 80)
@@ -247,7 +285,10 @@ def remote_request(target: Target, method: str, path: str, body: dict | None = N
         code = denied.get("error") if isinstance(denied, dict) else None
         if isinstance(code, str) and code in POLICY_DENIAL_CODES:
             # Policy denial is distinct from an authentication failure.
-            raise HubError(code, status=403)
+            raise HubError(code, status=403, extra=_safe_error_extra(denied))
+        if isinstance(code, str) and code in TARGET_POLICY_CODES:
+            # Target-side policy refusal (for example READ_ROOTS_EMPTY) must stay actionable.
+            raise HubError(code, status=403, extra=_safe_error_extra(denied))
         raise HubError("TARGET_UNAUTHORIZED", status=403)
     if response.status >= 500 or response.status == 0:
         raise HubError("TARGET_OFFLINE", status=503)
@@ -261,7 +302,7 @@ def remote_request(target: Target, method: str, path: str, body: dict | None = N
         code = parsed.get("error")
         if not isinstance(code, str) or len(code) > 80:
             code = "TARGET_REFUSED"
-        raise HubError(code, status=response.status)
+        raise HubError(code, status=response.status, extra=_safe_error_extra(parsed))
     return parsed
 
 
@@ -323,7 +364,7 @@ def dispatch_elevated(target: Target, scope: object, arguments: object, lease: d
         arguments = {}
     if not isinstance(arguments, dict):
         raise HubError("MALFORMED_ARGUMENTS")
-    extra = set(arguments) & FORBIDDEN_ARG_KEYS
+    extra = _elevated_forbidden(scope, arguments)
     if extra:
         raise HubError("IDENTITY_INJECTION_REFUSED")
     if "typed_tools" not in target.capabilities and "commander" not in target.capabilities:

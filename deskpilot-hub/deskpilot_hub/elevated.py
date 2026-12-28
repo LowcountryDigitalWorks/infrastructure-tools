@@ -82,6 +82,8 @@ class ElevatedStore:
                     "scope": lease.get("scope"),
                     "ttl_seconds": remaining,
                     "expires_at": lease.get("expires_at"),
+                    "requested_ttl_minutes": lease.get("requested_ttl_minutes", lease.get("ttl_minutes")),
+                    "approved_ttl_minutes": lease.get("ttl_minutes"),
                 })
             pending = []
             for item in data.setdefault("pending", {}).values():
@@ -168,12 +170,16 @@ class ElevatedStore:
                 raise HubError("APPROVAL_NOT_FOUND", status=404)
             lease_id = secrets.token_urlsafe(12)
             now = _now()
+            requested = record.get("ttl_minutes")
+            if isinstance(requested, bool) or not isinstance(requested, int):
+                requested = ttl
             lease = {
                 "lease_id": lease_id,
                 "approval_id": approval_id,
                 "target": record["target"],
                 "scope": record["scope"],
                 "ttl_minutes": ttl,
+                "requested_ttl_minutes": requested,
                 "created_at": now,
                 "expires_at": now + ttl * 60,
             }
@@ -196,6 +202,27 @@ class ElevatedStore:
             pending.pop(approval_id, None)
             _save_json(self.config.path(ELEVATED_FILE), data)
             return {"approval_id": approval_id, "status": "denied"}
+
+    def revoke_lease(self, lease_id: object) -> dict:
+        if not isinstance(lease_id, str) or not lease_id or len(lease_id) > 128:
+            raise HubError("LEASE_NOT_FOUND", status=404)
+        if "/" in lease_id or "\\" in lease_id or ".." in lease_id:
+            raise HubError("LEASE_NOT_FOUND", status=404)
+        with self._lock:
+            data = self._reload()
+            self._gc(data)
+            leases = data.setdefault("leases", {})
+            lease = leases.get(lease_id)
+            if not isinstance(lease, dict):
+                raise HubError("LEASE_NOT_FOUND", status=404)
+            leases.pop(lease_id, None)
+            _save_json(self.config.path(ELEVATED_FILE), data)
+            return {
+                "lease_id": lease_id,
+                "target": lease.get("target"),
+                "scope": lease.get("scope"),
+                "status": "revoked",
+            }
 
     def revoke_all(self) -> int:
         with self._lock:
