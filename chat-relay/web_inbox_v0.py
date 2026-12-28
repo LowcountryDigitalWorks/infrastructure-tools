@@ -208,6 +208,13 @@ _BASE_CSS = (
     ".room-switcher-pill[aria-current='page'] .room-count{background:var(--card);color:var(--accent-fg);border-color:var(--focus)}"
     ".room-unread-pill{display:inline-flex;align-items:center;padding:0 6px;border-radius:var(--radius-pill);background:var(--focus);color:var(--btn-fg);font-size:11px;font-weight:600;font-variant-numeric:tabular-nums}"
     ".msg-cell-reply{border-left:3px solid var(--focus);padding-left:10px}"
+    ".badge-prov-verified{background:var(--ok);color:var(--ok-fg);border-color:var(--ok-fg);font-weight:600}"
+    ".badge-prov-fallback{background:var(--accent);color:var(--accent-fg);border-color:var(--focus);font-weight:600}"
+    ".badge-prov-legacy{background:var(--warn);color:var(--warn-fg);border-color:var(--warn-fg);font-weight:600}"
+    ".prov-wrap{display:inline-flex;flex-wrap:wrap;gap:4px;margin-top:4px}"
+    ".kbd-hint{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:10.5px;"
+    "padding:0 4px;border-radius:3px;border:1px solid var(--line);background:var(--badge);"
+    "color:var(--muted);margin-left:4px;font-weight:500}"
     "mark.search-hit{background:var(--mark-bg);color:var(--mark-fg);padding:0 2px;border-radius:3px}"
     ".density-compact th,.density-compact td{padding:3px 8px;font-size:12px;line-height:1.3}"
     ".density-compact .room{padding:5px 10px}"
@@ -610,15 +617,16 @@ def _page_shell(
         else "/"
     )
     nav_items = [
-        ("inbox", inbox_href, "Inbox"),
-        ("status", f"/status{q_role}", "Health Status"),
-        ("api_health", "/api/health", "JSON Health"),
+        ("inbox", inbox_href, "Inbox", "Alt+Shift+I"),
+        ("status", f"/status{q_role}", "Health Status", "Alt+Shift+S"),
+        ("api_health", "/api/health", "JSON Health", ""),
     ]
     nav_html = "".join(
         f"<a href='{href}'"
         + (" aria-current='page'" if key == active_nav else "")
+        + (f" aria-keyshortcuts='{shortcut}'" if shortcut else "")
         + f">{label}</a>"
-        for key, href, label in nav_items
+        for key, href, label, shortcut in nav_items
     )
     return (
         "<!doctype html>"
@@ -803,7 +811,7 @@ def render_inbox_html(
                 s_current = " aria-current='true'" if (norm_sender is not None and norm_sender.casefold() == _s.casefold()) else ""
                 pill_parts.append(f"<a class='filter-pill' href='{s_href}'{s_current}>{esc_s}</a>")
         jump_reply_html = (
-            "<a class='filter-pill jump-link' href='#compose'>&#8595; Jump to reply</a>"
+            "<a class='filter-pill jump-link' href='#compose' aria-keyshortcuts='Alt+Shift+C'>&#8595; Jump to reply</a>"
             if (can_compose and csrf_token)
             else ""
         )
@@ -961,12 +969,22 @@ def render_inbox_html(
                 else:
                     time_display = "—"
             msg_td_cls = " class='msg-cell-reply'" if raw_reply else ""
+            raw_prov = row.get("reconciliation_key_scope") or row.get("provenance_scope")
+            prov_badge = ""
+            if isinstance(raw_prov, str):
+                p_norm = raw_prov.strip().upper()
+                if p_norm == "SEPARATE_SECRET":
+                    prov_badge = "<div class='prov-wrap'><span class='badge badge-prov-verified' title='Verified with separate reconciliation secret'><span class='status-dot status-dot-ok' aria-hidden='true'></span>SEPARATE_SECRET</span></div>"
+                elif p_norm == "DELIVERY_SECRET_FALLBACK":
+                    prov_badge = "<div class='prov-wrap'><span class='badge badge-prov-fallback' title='Reconciled via internal fallback seam'><span class='status-dot status-dot-accent' aria-hidden='true'></span>DELIVERY_SECRET_FALLBACK</span></div>"
+                elif p_norm == "LEGACY_UNKNOWN":
+                    prov_badge = "<div class='prov-wrap'><span class='badge badge-prov-legacy' title='Legacy record without key scope provenance'><span class='status-dot status-dot-warn' aria-hidden='true'></span>LEGACY_UNKNOWN</span></div>"
             row_items.append(
                 f"{tr_open}<td><code class='id-chip'>{mid}</code></td>"
                 f"<td><span class='{sender_cls}'>{sender}{self_cue}</span></td>"
                 f"<td{msg_td_cls}>{reply_ctx_html}{preview}</td>"
                 f"<td class='muted'>{html.escape(time_display, quote=True)}</td>"
-                f"<td><span class='badge'>{status}</span></td></tr>"
+                f"<td><span class='badge'>{status}</span>{prov_badge}</td></tr>"
             )
         empty_action = (
             f" <a class='action-link' href='#compose'>Jump to reply form</a>"

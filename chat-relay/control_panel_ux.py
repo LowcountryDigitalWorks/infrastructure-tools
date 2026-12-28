@@ -40,6 +40,15 @@ CONTROL_PANEL_UX_CSS = (
     "color:var(--ok-fg);border-color:var(--ok-fg);font-weight:600}"
     ".badge-stage-rollback{background:var(--warn);color:var(--warn-fg);"
     "border-color:var(--warn-fg);font-weight:600}"
+    ".badge-prov-verified{background:var(--ok);color:var(--ok-fg);"
+    "border-color:var(--ok-fg);font-weight:600}"
+    ".badge-prov-fallback{background:var(--accent);color:var(--accent-fg);"
+    "border-color:var(--focus);font-weight:600}"
+    ".badge-prov-legacy,.badge-prov-unknown{background:var(--warn);color:var(--warn-fg);"
+    "border-color:var(--warn-fg);font-weight:600}"
+    ".kbd-hint{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:10.5px;"
+    "padding:0 4px;border-radius:3px;border:1px solid var(--line);background:var(--badge);"
+    "color:var(--muted);margin-left:4px;font-weight:500}"
 )
 
 _STAGE_PILL_STYLES: dict[str, tuple[str, str, str]] = {
@@ -193,3 +202,81 @@ def render_error_alert_card(
         f"<p class='muted'><a class='action-link' href='{esc_href}'>Return to Inbox</a></p>"
         "</div>"
     )
+
+PROVENANCE_GUIDANCE: dict[str, str] = {
+    "SEPARATE_SECRET": (
+        "Reconciliation digest verified with a dedicated reconciliation secret "
+        "separate from the webhook delivery secret."
+    ),
+    "DELIVERY_SECRET_FALLBACK": (
+        "Reconciled using the internal delivery-secret fallback seam; "
+        "not marked verified for independent operator provenance."
+    ),
+    "LEGACY_UNKNOWN": (
+        "Legacy record lacking reconciliation_key_scope provenance. "
+        "Original evidence is retained, but verification is downgraded to unverified."
+    ),
+    "UNCONFIGURED": (
+        "No separate reconciliation secret configured; reconciliation fails closed "
+        "with 403 RECONCILIATION_SECRET_REQUIRED unless internal fallback is enabled."
+    ),
+}
+
+_PROVENANCE_PILL_STYLES: dict[str, tuple[str, str, str]] = {
+    "SEPARATE_SECRET": (
+        "badge badge-prov-verified",
+        "status-dot status-dot-ok",
+        PROVENANCE_GUIDANCE["SEPARATE_SECRET"],
+    ),
+    "DELIVERY_SECRET_FALLBACK": (
+        "badge badge-prov-fallback",
+        "status-dot status-dot-accent",
+        PROVENANCE_GUIDANCE["DELIVERY_SECRET_FALLBACK"],
+    ),
+    "LEGACY_UNKNOWN": (
+        "badge badge-prov-legacy",
+        "status-dot status-dot-warn",
+        PROVENANCE_GUIDANCE["LEGACY_UNKNOWN"],
+    ),
+    "UNCONFIGURED": (
+        "badge badge-prov-unknown",
+        "status-dot status-dot-warn",
+        PROVENANCE_GUIDANCE["UNCONFIGURED"],
+    ),
+}
+
+
+def render_provenance_badge(
+    scope: str | None,
+    *,
+    verified: bool | None = None,
+    unverified_legacy: bool = False,
+) -> str:
+    """Render an accessible provenance badge for reconciliation key scope (zero JS).
+
+    Never implies verified status unless ``scope == 'SEPARATE_SECRET'`` and
+    ``verified is not False`` and ``not unverified_legacy``.
+    """
+    norm = str(scope).strip().upper() if isinstance(scope, str) and scope.strip() else "UNKNOWN"
+    effective_scope = norm
+    if unverified_legacy and effective_scope == "SEPARATE_SECRET":
+        effective_scope = "LEGACY_UNKNOWN"
+    style = _PROVENANCE_PILL_STYLES.get(effective_scope)
+    esc_label = html.escape(effective_scope, quote=True)
+    if style is None:
+        return (
+            f"<span class='badge badge-prov-unknown' title='Unknown provenance scope'>"
+            f"<span class='status-dot status-dot-warn' aria-hidden='true'></span>"
+            f"{esc_label}</span>"
+        )
+    badge_cls, dot_cls, title_text = style
+    if effective_scope == "SEPARATE_SECRET" and verified is False:
+        badge_cls = "badge badge-prov-legacy"
+        dot_cls = "status-dot status-dot-warn"
+        title_text = "Dedicated key scope recorded, but reconciliation_verified is False."
+    esc_title = html.escape(title_text, quote=True)
+    return (
+        f"<span class='{badge_cls}' title='{esc_title}'>"
+        f"<span class='{dot_cls}' aria-hidden='true'></span>{esc_label}</span>"
+    )
+
