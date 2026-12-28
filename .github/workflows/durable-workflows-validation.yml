@@ -36,3 +36,7 @@ jobs:
         run: npm run build
       - name: Offline D1/SQLite verification
         run: npm run verify:offline
+      - name: Formaloo LAB sandbox proof
+        run: npm run proof:sandbox
+      - name: Sandbox wrangler dry-run
+        run: npx wrangler deploy --dry-run --config wrangler.sandbox.toml --outdir dist-sandbox

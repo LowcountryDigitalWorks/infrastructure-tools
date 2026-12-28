@@ -1,0 +1,74 @@
+# Sandbox / preview template for LDW Durable Workflows.
+# $0 Workers Free only. This file is documentation + dry-run config.
+# Do not deploy from this draft. Do not commit secret values.
+#
+# Dry-run (no upload, no credentials required for compile):
+#   npx wrangler deploy --dry-run --config wrangler.sandbox.toml --outdir dist-sandbox
+#
+# Secrets (set later with `wrangler secret put --config wrangler.sandbox.toml NAME`):
+# - WEBHOOK_HMAC_SECRET
+# - FORMALOO_WEBHOOK_SECRET
+# - APPROVAL_HMAC_SECRET
+# - FORMALOO_API_KEY
+# - FORMALOO_API_TOKEN
+# - ADMIN_BEARER_TOKEN
+#
+# Replace database_id only after an operator creates a dedicated sandbox D1
+# database. The all-zero placeholder is not a live identifier.
+
+name = "ldw-durable-workflows-sandbox"
+main = "src/worker.ts"
+compatibility_date = "2026-12-17"
+workers_dev = true
+
+[vars]
+FORMALOO_API_BASE = "https://api.formaloo.me"
+FORMALOO_WORKSPACE_ID = "rznrlPYZ"
+FORMALOO_FORM_ID = "piAiLYG1"
+SIGNATURE_MAX_SKEW_SECONDS = "300"
+SANDBOX_MODE = "true"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "ldw-durable-workflows-sandbox"
+database_id = "00000000-0000-0000-0000-000000000000"
+migrations_dir = "migrations"
+
+[[workflows]]
+name = "ldw-intake-workflow-sandbox"
+binding = "INTAKE_WORKFLOW"
+class_name = "IntakeWorkflow"
+
+  [workflows.default_retention]
+  success_retention = "3 days"
+  error_retention = "3 days"
+
+[[workflows]]
+name = "ldw-proposal-workflow-sandbox"
+binding = "PROPOSAL_WORKFLOW"
+class_name = "ProposalWorkflow"
+
+  [workflows.default_retention]
+  success_retention = "3 days"
+  error_retention = "3 days"
+
+[[workflows]]
+name = "ldw-onboarding-workflow-sandbox"
+binding = "ONBOARDING_WORKFLOW"
+class_name = "OnboardingWorkflow"
+
+  [workflows.default_retention]
+  success_retention = "3 days"
+  error_retention = "3 days"
+
+[[workflows]]
+name = "ldw-care-workflow-sandbox"
+binding = "CARE_WORKFLOW"
+class_name = "CareWorkflow"
+
+  [workflows.default_retention]
+  success_retention = "3 days"
+  error_retention = "3 days"
+
+[triggers]
+crons = ["0 6 * * *"]

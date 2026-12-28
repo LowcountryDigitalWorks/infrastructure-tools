@@ -19,6 +19,8 @@ durable-workflows/
   migrations/0003_milestone3.sql  Proposal, onboarding, care, DLQ, audit
   src/cli/operator.ts       Local operator CLI
   scripts/verify-offline.mjs  Offline wrangler dry-run + migration checks
+  scripts/sandbox-proof.ts  $0 Formaloo LAB sandbox proof harness
+  wrangler.sandbox.toml     Sandbox/preview Worker template (placeholders only)
   test/                     Vitest suite (npm test)
 ```
 
@@ -33,14 +35,15 @@ npm run typecheck
 npm test
 npm run build
 npm run verify:offline
+npm run proof:sandbox
 npm run start:local
 npm run reconcile:local
 npm run cli -- status
 ```
 
-`npm run build` is `wrangler deploy --dry-run` only. It compiles the Worker and checks `wrangler.toml` without uploading. `npm run verify:offline` repeats that dry-run, then applies `0001_init.sql` and `0002_commercial.sql` to a fresh SQLite database and to local Wrangler D1, and asserts schema integrity plus re-apply idempotency. Neither command needs Cloudflare credentials or live Formaloo access.
+`npm run build` is `wrangler deploy --dry-run` only. It compiles the Worker and checks `wrangler.toml` without uploading. `npm run verify:offline` repeats that dry-run, then applies `0001_init.sql` and `0002_commercial.sql` to a fresh SQLite database and to local Wrangler D1, and asserts schema integrity plus re-apply idempotency. `npm run proof:sandbox` runs the offline Formaloo LAB → `eddie-approval` → resume → audit export harness. None of these commands need Cloudflare credentials or live Formaloo access.
 
-See [docs/DEPLOY_CLOUDFLARE.md](docs/DEPLOY_CLOUDFLARE.md) and [docs/DEPLOY_LOCAL_AND_DBOS.md](docs/DEPLOY_LOCAL_AND_DBOS.md).
+See [docs/DEPLOY_CLOUDFLARE.md](docs/DEPLOY_CLOUDFLARE.md), [docs/DEPLOY_LOCAL_AND_DBOS.md](docs/DEPLOY_LOCAL_AND_DBOS.md), and [docs/FORMALOO_LAB_SANDBOX_RUNBOOK.md](docs/FORMALOO_LAB_SANDBOX_RUNBOOK.md).
 
 ## Cloudflare Free-tier setup (operators)
 
