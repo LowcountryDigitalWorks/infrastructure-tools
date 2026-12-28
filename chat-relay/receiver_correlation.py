@@ -208,6 +208,9 @@ class CorrelationReceipt:
     duplicate_count: int
     terminal_status: str | None
     updated_at: float
+    reconciliation_key_scope: str | None = None
+    reconciliation_verified: bool | None = None
+    reconciliation_unverified_legacy: bool = False
 
 
 class ReceiverCorrelationStore:
@@ -381,12 +384,20 @@ class ReceiverCorrelationStore:
             evict_keys = {digest for digest, _ in to_evict}
             replay_until = round(now + self._tombstone_ttl_s, 6)
             for digest, rec in to_evict:
-                next_tombstones[digest] = {
+                tomb_entry: dict[str, Any] = {
                     "evicted_at": now,
                     "replay_until": replay_until,
                     "terminal_status": rec["terminal_status"],
                     "duplicate_count": rec["duplicate_count"],
                 }
+                if "reconciled_at" in rec or "reconciled_by" in rec:
+                    rec_verified = bool(rec.get("reconciliation_verified", False))
+                    rec_scope = rec.get("reconciliation_key_scope", "LEGACY_UNKNOWN")
+                    tomb_entry["reconciliation_key_scope"] = rec_scope
+                    tomb_entry["reconciliation_verified"] = rec_verified
+                    if not rec_verified:
+                        tomb_entry["reconciliation_unverified_legacy"] = True
+                next_tombstones[digest] = tomb_entry
             next_records = {
                 digest: rec for digest, rec in records.items() if digest not in evict_keys
             }
@@ -516,7 +527,8 @@ class ReceiverCorrelationStore:
                 if not _is_sha256_hex(rec_digest):
                     raise RelayError(400, "CORRELATION_RECONCILIATION_INVALID")
                 out["reconciliation_digest"] = rec_digest
-            if "reconciliation_key_scope" in rec and rec.get("reconciliation_key_scope") is not None:
+            has_key_scope = "reconciliation_key_scope" in rec and rec.get("reconciliation_key_scope") is not None
+            if has_key_scope:
                 key_scope = rec.get("reconciliation_key_scope")
                 if type(key_scope) is not str or key_scope not in (
                     "SEPARATE_SECRET",
@@ -531,7 +543,16 @@ class ReceiverCorrelationStore:
             verified_flag = bool(has_rec_digest and key_scope == "SEPARATE_SECRET")
             if "reconciliation_verified" in rec:
                 raw_verified = rec.get("reconciliation_verified")
-                if type(raw_verified) is not bool or raw_verified != verified_flag:
+                if type(raw_verified) is not bool:
+                    raise RelayError(400, "CORRELATION_RECONCILIATION_INVALID")
+                # Migrate historical #464 records (digest present, reconciliation_verified=True,
+                # missing reconciliation_key_scope) on load without discarding evidence.
+                is_legacy_464 = (
+                    not has_key_scope
+                    and has_rec_digest
+                    and raw_verified is True
+                )
+                if not is_legacy_464 and raw_verified != verified_flag:
                     raise RelayError(400, "CORRELATION_RECONCILIATION_INVALID")
             out["reconciliation_key_scope"] = key_scope
             out["reconciliation_verified"] = verified_flag
@@ -554,12 +575,39 @@ class ReceiverCorrelationStore:
             dup_count: int | None = None
         else:
             dup_count = _validate_nonneg_int(raw_dup_count, "CORRELATION_DUPLICATE_COUNT_INVALID")
-        return {
+        out_tomb: dict[str, Any] = {
             "evicted_at": evicted_at,
             "replay_until": replay_until,
             "terminal_status": terminal_status,
             "duplicate_count": dup_count,
         }
+        has_tomb_scope = "reconciliation_key_scope" in tomb and tomb.get("reconciliation_key_scope") is not None
+        has_tomb_verified = "reconciliation_verified" in tomb and tomb.get("reconciliation_verified") is not None
+        has_tomb_unverified = "reconciliation_unverified_legacy" in tomb and tomb.get("reconciliation_unverified_legacy") is not None
+        if has_tomb_scope or has_tomb_verified or has_tomb_unverified:
+            tomb_scope = tomb.get("reconciliation_key_scope", "LEGACY_UNKNOWN")
+            if type(tomb_scope) is not str or tomb_scope not in (
+                "SEPARATE_SECRET",
+                "DELIVERY_SECRET_FALLBACK",
+                "LEGACY_UNKNOWN",
+            ):
+                raise RelayError(400, "CORRELATION_RECONCILIATION_INVALID")
+            tomb_verified = tomb.get("reconciliation_verified", False)
+            if type(tomb_verified) is not bool:
+                raise RelayError(400, "CORRELATION_RECONCILIATION_INVALID")
+            if tomb_verified and tomb_scope != "SEPARATE_SECRET":
+                raise RelayError(400, "CORRELATION_RECONCILIATION_INVALID")
+            out_tomb["reconciliation_key_scope"] = tomb_scope
+            out_tomb["reconciliation_verified"] = tomb_verified
+            if has_tomb_unverified:
+                raw_unv = tomb.get("reconciliation_unverified_legacy")
+                if type(raw_unv) is not bool or raw_unv != (not tomb_verified):
+                    raise RelayError(400, "CORRELATION_RECONCILIATION_INVALID")
+                if raw_unv:
+                    out_tomb["reconciliation_unverified_legacy"] = True
+            elif not tomb_verified:
+                out_tomb["reconciliation_unverified_legacy"] = True
+        return out_tomb
 
     def _check_tombstone_replay(
         self,
@@ -708,6 +756,13 @@ class ReceiverCorrelationStore:
         return round(_validate_finite_timestamp(self._clock(), "INVALID_CLOCK"), 6)
 
     def _receipt(self, digest: str, rec: dict[str, Any], *, duplicate: bool) -> CorrelationReceipt:
+        rec_scope: str | None = None
+        rec_verified: bool | None = None
+        rec_unverified_legacy = False
+        if "reconciled_at" in rec or "reconciled_by" in rec:
+            rec_verified = bool(rec.get("reconciliation_verified", False))
+            rec_scope = rec.get("reconciliation_key_scope", "LEGACY_UNKNOWN")
+            rec_unverified_legacy = not rec_verified
         return CorrelationReceipt(
             event_digest=digest,
             stage=rec["stage"],
@@ -715,6 +770,9 @@ class ReceiverCorrelationStore:
             duplicate_count=rec["duplicate_count"],
             terminal_status=rec["terminal_status"],
             updated_at=rec["updated_at"],
+            reconciliation_key_scope=rec_scope,
+            reconciliation_verified=rec_verified,
+            reconciliation_unverified_legacy=rec_unverified_legacy,
         )
 
     def _mutate(self, fn):
@@ -1061,7 +1119,7 @@ class ReceiverCorrelationStore:
         if rec is None:
             if tomb is not None:
                 expired = tomb["replay_until"] <= now
-                return {
+                tomb_out: dict[str, Any] = {
                     "classification": (
                         RECOVERY_HORIZON_EXPIRED_HOLD if expired else RECOVERY_TOMBSTONED_HOLD
                     ),
@@ -1072,6 +1130,14 @@ class ReceiverCorrelationStore:
                     "replay_until": tomb["replay_until"],
                     "duplicate_count": tomb["duplicate_count"],
                 }
+                if "reconciliation_key_scope" in tomb or "reconciliation_verified" in tomb:
+                    tomb_verified = bool(tomb.get("reconciliation_verified", False))
+                    tomb_scope = tomb.get("reconciliation_key_scope", "LEGACY_UNKNOWN")
+                    tomb_out["reconciliation_verified"] = tomb_verified
+                    tomb_out["reconciliation_key_scope"] = tomb_scope
+                    if not tomb_verified:
+                        tomb_out["reconciliation_unverified_legacy"] = True
+                return tomb_out
             if pruned_through is not None:
                 return {
                     "classification": RECOVERY_HISTORY_EXHAUSTED_HOLD,

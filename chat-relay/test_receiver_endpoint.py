@@ -1137,5 +1137,124 @@ class TestTR460ReceiverRegressions(unittest.TestCase):
         self.assertEqual(state["reconciliation_key_scope"], "SEPARATE_SECRET")
         self.assertNotIn("reconciliation_unverified_legacy", state)
 
+    def test_tr465_historical_464_record_migrates_without_discarding_evidence(self) -> None:
+        cfg = self._cfg()
+        svc = ReceiverEndpointService(
+            cfg,
+            dispatch_fn=lambda _env: {"status": "UNCERTAIN", "reply_delivered": False},
+            reconciliation_secret="separate-operator-key-tr465",
+            clock=lambda: self.now_value,
+        )
+        env = _make_envelope(seq=14, message_id="m-hist-464")
+        body = _encode(env)
+        _parsed_env, event_id, _seq = parse_and_validate_webhook_json(body)
+        svc.handle_delivery(headers=self._signed(body), raw_body=body)
+        mac = svc.compute_reconciliation_evidence_mac(
+            event_id,
+            resolved_status="COMPLETED",
+            authority_id="operator:eddie",
+            reply_delivered=True,
+        )
+        svc.reconcile_uncertain_event(
+            event_id,
+            resolved_status="COMPLETED",
+            authority_id="operator:eddie",
+            evidence_mac=mac,
+            reply_delivered=True,
+        )
+
+        # Simulate historical #464 record: digest present, reconciliation_verified=True,
+        # NO reconciliation_key_scope.
+        raw_doc = json.loads(cfg.correlation_path.read_text(encoding="utf-8"))
+        saved_digest = None
+        saved_reconciled_at = None
+        saved_reconciled_by = None
+        for rec in raw_doc["records"].values():
+            saved_digest = rec["reconciliation_digest"]
+            saved_reconciled_at = rec["reconciled_at"]
+            saved_reconciled_by = rec["reconciled_by"]
+            rec.pop("reconciliation_key_scope", None)
+            rec["reconciliation_verified"] = True
+        cfg.correlation_path.write_text(json.dumps(raw_doc), encoding="utf-8")
+        cfg.correlation_path.chmod(0o600)
+
+        svc_reload = ReceiverEndpointService(cfg, clock=lambda: self.now_value + 5.0)
+        svc_reload.correlation_store.verify_integrity()
+        loaded = list(svc_reload.correlation_store._records.values())[0]
+        self.assertEqual(loaded["reconciliation_key_scope"], "LEGACY_UNKNOWN")
+        self.assertFalse(loaded["reconciliation_verified"])
+        self.assertEqual(loaded["reconciliation_digest"], saved_digest)
+        self.assertEqual(loaded["reconciled_at"], saved_reconciled_at)
+        self.assertEqual(loaded["reconciled_by"], saved_reconciled_by)
+
+        # Duplicate HTTP replay must surface migrated provenance fields.
+        st_dup, pl_dup = svc_reload.handle_delivery(headers=self._signed(body), raw_body=body)
+        self.assertEqual(st_dup, 200)
+        self.assertTrue(pl_dup["duplicate"])
+        self.assertEqual(pl_dup["reconciliationKeyScope"], "LEGACY_UNKNOWN")
+        self.assertFalse(pl_dup["reconciliationVerified"])
+        self.assertTrue(pl_dup["reconciliationUnverifiedLegacy"])
+
+    def test_tr465_tombstone_preserves_reconciliation_provenance(self) -> None:
+        from receiver_correlation import ReceiverCorrelationStore
+
+        cfg = self._cfg()
+        store = ReceiverCorrelationStore(
+            cfg.correlation_path,
+            max_records=1,
+            max_tombstones=10,
+            tombstone_ttl_s=60.0,
+            clock=lambda: self.now_value,
+        )
+        svc = ReceiverEndpointService(
+            cfg,
+            correlation_store=store,
+            dispatch_fn=lambda _env: {"status": "UNCERTAIN", "reply_delivered": False},
+            allow_delivery_secret_fallback=True,
+            clock=lambda: self.now_value,
+        )
+        env1 = _make_envelope(seq=15, message_id="m-tomb-prov-1")
+        body1 = _encode(env1)
+        _p1, eid1, _s1 = parse_and_validate_webhook_json(body1)
+        svc.handle_delivery(headers=self._signed(body1), raw_body=body1)
+        mac1 = svc.compute_reconciliation_evidence_mac(
+            eid1,
+            resolved_status="COMPLETED",
+            authority_id="operator:eddie",
+            reply_delivered=True,
+        )
+        svc.reconcile_uncertain_event(
+            eid1,
+            resolved_status="COMPLETED",
+            authority_id="operator:eddie",
+            evidence_mac=mac1,
+            reply_delivered=True,
+        )
+
+        # Inserting a second event evicts the completed first event into a tombstone.
+        env2 = _make_envelope(seq=16, message_id="m-tomb-prov-2")
+        body2 = _encode(env2)
+        svc.handle_delivery(headers=self._signed(body2), raw_body=body2)
+
+        raw_doc = json.loads(cfg.correlation_path.read_text(encoding="utf-8"))
+        self.assertEqual(len(raw_doc["tombstones"]), 1)
+        tomb = list(raw_doc["tombstones"].values())[0]
+        self.assertEqual(tomb["reconciliation_key_scope"], "DELIVERY_SECRET_FALLBACK")
+        self.assertFalse(tomb["reconciliation_verified"])
+        self.assertTrue(tomb["reconciliation_unverified_legacy"])
+
+        # Recovery state readback after reload from tombstoned record preserves provenance.
+        store_reload = ReceiverCorrelationStore(
+            cfg.correlation_path,
+            max_records=1,
+            max_tombstones=10,
+            tombstone_ttl_s=60.0,
+            clock=lambda: self.now_value + 1.0,
+        )
+        state = store_reload.evaluate_recovery_state(eid1, sender_dispatched=True)
+        self.assertEqual(state["reconciliation_key_scope"], "DELIVERY_SECRET_FALLBACK")
+        self.assertFalse(state["reconciliation_verified"])
+        self.assertTrue(state["reconciliation_unverified_legacy"])
+
 if __name__ == "__main__":
     unittest.main()
