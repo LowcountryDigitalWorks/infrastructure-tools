@@ -1722,3 +1722,71 @@ class TestPR470Residuals(unittest.TestCase):
         with self.assertRaises(RelayError) as ctx:
             read_secret_file(hmac_p, expected_uid=os.geteuid() + 1)
         self.assertEqual(ctx.exception.code, "INVALID_SECRET_FILE")
+
+
+class TestPR471PathEquivalence(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_rejects_relative_traversal_and_noncanonical_paths_before_fs_access(self) -> None:
+        from receiver_endpoint import _validate_canonical_abs_path, validate_store_path
+
+        valid_file = self.root / "inert.secret"
+        provision_secret_file(valid_file)
+        sub_dir = self.root / "sub"
+        sub_dir.mkdir(mode=0o700)
+        sym_dir = self.root / "sym_dir"
+        if hasattr(os, "symlink"):
+            os.symlink(sub_dir, sym_dir)
+
+        bad_paths: list[str] = [
+            "",
+            "   ",
+            "relative.secret",
+            "./relative.secret",
+            "../escape.secret",
+            f"{self.root}/sub/../inert.secret",
+            f"{self.root}/./inert.secret",
+            f"{self.root}//inert.secret",
+            f"{self.root}/inert.secret/",
+            f"{self.root}/bad\x00name.secret",
+            f"{self.root}/bad\nname.secret",
+        ]
+        if hasattr(os, "symlink"):
+            bad_paths.append(f"{sym_dir}/../inert.secret")
+
+        for bad in bad_paths:
+            with self.subTest(path=bad):
+                with self.assertRaises(RelayError):
+                    _validate_canonical_abs_path(bad, error_code="INVALID_PATH")
+                with self.assertRaises(RelayError):
+                    read_secret_file(bad)
+                with self.assertRaises(RelayError):
+                    provision_secret_file(bad)
+                with self.assertRaises(RelayError):
+                    validate_store_path(bad, code="INVALID_PATH")
+
+    def test_load_secret_derives_inode_identity_from_same_opened_fd_without_relstat(self) -> None:
+        if os.name != "posix":
+            self.skipTest("POSIX dir_fd/fstat checks only")
+        from unittest import mock
+        from receiver_endpoint import _load_distinct_secret_with_id
+
+        secret_p = self.root / "inert_fd.secret"
+        provision_secret_file(secret_p)
+        expected_st = os.stat(secret_p)
+        expected_id = (expected_st.st_dev, expected_st.st_ino)
+
+        with mock.patch("receiver_endpoint.os.lstat", side_effect=AssertionError("os.lstat must not be called")):
+            val, ident = _load_distinct_secret_with_id(
+                {"CREWSTEW_RECONCILIATION_SECRET_FILE": str(secret_p)},
+                file_key="CREWSTEW_RECONCILIATION_SECRET_FILE",
+                value_keys=(),
+                missing_code="MISSING_SECRET",
+            )
+        self.assertTrue(val)
+        self.assertEqual(ident, expected_id)

@@ -116,48 +116,119 @@ def _file_identity(st: os.stat_result | None) -> tuple[int, int] | None:
     return (st.st_dev, st.st_ino)
 
 
-def _check_safe_parent_chain(
-    target: Path,
+def _validate_canonical_abs_path(path: str | Path, *, error_code: str) -> Path:
+    """Reject relative paths, traversal segments, and noncanonical forms up front.
+
+    Static canonical path checks are distinct from native race/scope guarantees
+    and from Windows NTFS ACL qualification.
+    """
+    if not isinstance(path, (str, Path)):
+        raise RelayError(400, error_code)
+    raw = os.fspath(path)
+    if not raw or not raw.strip() or "\x00" in raw or "\r" in raw or "\n" in raw:
+        raise RelayError(400, error_code)
+    if not os.path.isabs(raw):
+        raise RelayError(400, error_code)
+    sep_chars = [os.sep] + ([os.altsep] if os.altsep else [])
+    parts = [raw]
+    for sep in sep_chars:
+        parts = [sub for part in parts for sub in part.split(sep)]
+    if ".." in parts or "." in parts:
+        raise RelayError(400, error_code)
+    if os.path.normpath(raw) != raw:
+        raise RelayError(400, error_code)
+    canonical = Path(raw)
+    if not canonical.name or canonical == canonical.parent:
+        raise RelayError(400, error_code)
+    return canonical
+
+
+def _open_parent_dir_fd(
+    canonical: Path,
     *,
     error_code: str,
     expected_uid: int | None = None,
-) -> None:
-    """Walk the entire absolute parent directory chain fail-closed.
+) -> int:
+    """Walk from root to ``canonical.parent`` using ``dir_fd`` + ``O_NOFOLLOW``.
 
-    - Rejects any symlink or non-directory anywhere in the ancestor chain.
-    - On POSIX, requires the immediate parent directory to match ``expected_uid``
+    Validates every component via ``os.fstat`` on the opened descriptor:
+    - Rejects symlinks and non-directories at every step.
+    - Rejects group/world-writable ancestors without the sticky bit.
+    - Requires the immediate parent directory to match ``expected_uid``
       (defaults to ``os.geteuid()``) and be owner-private (``mode & 0o077 == 0``).
-    - On POSIX, rejects any ancestor directory that is group/world-writable
-      without the sticky bit.
+    Caller must close the returned descriptor.
     """
-    abs_target = Path(os.path.abspath(os.fspath(target)))
-    parent = abs_target.parent
-    uid = expected_uid if (expected_uid is not None or os.name != "posix") else os.geteuid()
-    # Walk from immediate parent up to filesystem root without following symlinks.
-    curr = parent
-    is_immediate = True
-    while True:
-        try:
-            st = os.lstat(curr)
-        except OSError as exc:
-            raise RelayError(400, error_code) from exc
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+    uid = expected_uid if expected_uid is not None else os.geteuid()
+    parent = canonical.parent
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    components = parent.parts
+    if not components or components[0] != os.sep:
+        raise RelayError(400, error_code)
+    try:
+        curr_fd = os.open(os.sep, dir_flags)
+    except OSError as exc:
+        raise RelayError(400, error_code) from exc
+    try:
+        rel_parts = components[1:]
+        if not rel_parts:
+            st = os.fstat(curr_fd)
+            if not stat.S_ISDIR(st.st_mode):
+                raise RelayError(400, error_code)
+            if st.st_uid != uid or (stat.S_IMODE(st.st_mode) & 0o077):
+                raise RelayError(400, error_code)
+            return curr_fd
+
+        st_root = os.fstat(curr_fd)
+        if not stat.S_ISDIR(st_root.st_mode):
             raise RelayError(400, error_code)
-        if os.name == "posix":
+        root_mode = stat.S_IMODE(st_root.st_mode)
+        if (root_mode & 0o022) and not (root_mode & stat.S_ISVTX):
+            raise RelayError(400, error_code)
+
+        for idx, name in enumerate(rel_parts):
+            if not name or name in (".", "..") or os.sep in name:
+                raise RelayError(400, error_code)
+            try:
+                nxt_fd = os.open(name, dir_flags, dir_fd=curr_fd)
+            except OSError as exc:
+                raise RelayError(400, error_code) from exc
+            os.close(curr_fd)
+            curr_fd = nxt_fd
+            st = os.fstat(curr_fd)
+            if not stat.S_ISDIR(st.st_mode):
+                raise RelayError(400, error_code)
             mode = stat.S_IMODE(st.st_mode)
+            is_immediate = idx == len(rel_parts) - 1
             if is_immediate:
-                if uid is not None and st.st_uid != uid:
+                if st.st_uid != uid:
                     raise RelayError(400, error_code)
                 if mode & 0o077:
                     raise RelayError(400, error_code)
             else:
                 if (mode & 0o022) and not (mode & stat.S_ISVTX):
                     raise RelayError(400, error_code)
-        is_immediate = False
-        nxt = curr.parent
-        if nxt == curr:
-            break
-        curr = nxt
+        return curr_fd
+    except Exception:
+        os.close(curr_fd)
+        raise
+
+
+def _check_safe_parent_chain(
+    target: Path,
+    *,
+    error_code: str,
+    expected_uid: int | None = None,
+) -> Path:
+    """Validate canonical absolute path and full ancestor chain fail-closed."""
+    canonical = _validate_canonical_abs_path(target, error_code=error_code)
+    if os.name == "posix":
+        dir_fd = _open_parent_dir_fd(
+            canonical,
+            error_code=error_code,
+            expected_uid=expected_uid,
+        )
+        os.close(dir_fd)
+    return canonical
 
 
 def _check_safe_existing_file(
@@ -167,12 +238,26 @@ def _check_safe_existing_file(
     expected_uid: int | None = None,
     require_exact_0600: bool = True,
 ) -> os.stat_result | None:
-    """Fail closed on symlinks, non-regular files, wrong owner, or non-0600 POSIX mode."""
-    _check_safe_parent_chain(target, error_code=error_code, expected_uid=expected_uid)
-    try:
-        st = os.lstat(target)
-    except FileNotFoundError:
-        return None
+    """Fail closed on noncanonical paths, symlinks, non-regular files, wrong owner, or non-0600 mode."""
+    canonical = _validate_canonical_abs_path(target, error_code=error_code)
+    if os.name == "posix":
+        dir_fd = _open_parent_dir_fd(
+            canonical,
+            error_code=error_code,
+            expected_uid=expected_uid,
+        )
+        try:
+            try:
+                st = os.lstat(canonical.name, dir_fd=dir_fd)
+            except FileNotFoundError:
+                return None
+        finally:
+            os.close(dir_fd)
+    else:
+        try:
+            st = os.lstat(canonical)
+        except FileNotFoundError:
+            return None
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
         raise RelayError(400, error_code)
     if os.name == "posix":
@@ -189,44 +274,49 @@ def _check_safe_existing_file(
 
 
 def validate_store_path(
-    path: Path,
+    path: str | Path,
     *,
     code: str,
     expected_uid: int | None = None,
 ) -> Path:
-    """Validate an explicit correlation or admission store path fail-closed."""
-    if not str(path).strip():
-        raise RelayError(400, code)
+    """Validate an explicit canonical correlation or admission store path fail-closed."""
+    canonical = _validate_canonical_abs_path(path, error_code=code)
     _check_safe_existing_file(
-        path,
+        canonical,
         error_code=code,
         expected_uid=expected_uid,
         require_exact_0600=True,
     )
-    return path
+    return canonical
 
 
-def read_secret_file(
+def _read_secret_file_with_id(
     path: str | Path,
     *,
     error_code: str = "INVALID_SECRET_FILE",
     expected_uid: int | None = None,
-) -> str:
-    """Read a single secret from a regular, non-symlink, owner-matched exact POSIX 0600 file."""
-    target = Path(path)
-    if not str(target).strip():
-        raise RelayError(400, error_code)
-    _check_safe_existing_file(
-        target,
-        error_code=error_code,
-        expected_uid=expected_uid,
-        require_exact_0600=True,
-    )
+) -> tuple[str, tuple[int, int]]:
+    """Read a secret and derive ``(st_dev, st_ino)`` from the exact same opened ``fd``."""
+    canonical = _validate_canonical_abs_path(path, error_code=error_code)
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        fd = os.open(str(target), flags)
-    except OSError as exc:
-        raise RelayError(400, error_code) from exc
+    if os.name == "posix":
+        dir_fd = _open_parent_dir_fd(
+            canonical,
+            error_code=error_code,
+            expected_uid=expected_uid,
+        )
+        try:
+            try:
+                fd = os.open(canonical.name, flags, dir_fd=dir_fd)
+            except OSError as exc:
+                raise RelayError(400, error_code) from exc
+        finally:
+            os.close(dir_fd)
+    else:
+        try:
+            fd = os.open(str(canonical), flags)
+        except OSError as exc:
+            raise RelayError(400, error_code) from exc
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
@@ -237,6 +327,7 @@ def read_secret_file(
                 raise RelayError(400, error_code)
             if stat.S_IMODE(st.st_mode) != 0o600:
                 raise RelayError(400, error_code)
+        ident = (st.st_dev, st.st_ino)
         chunks: list[bytes] = []
         remaining = _MAX_SECRET_FILE_BYTES + 1
         while remaining > 0:
@@ -260,26 +351,50 @@ def read_secret_file(
         text = text[:-1]
     if not text or "\r" in text or "\n" in text:
         raise RelayError(400, error_code)
+    return text, ident
+
+
+def read_secret_file(
+    path: str | Path,
+    *,
+    error_code: str = "INVALID_SECRET_FILE",
+    expected_uid: int | None = None,
+) -> str:
+    """Read a single secret from a canonical, regular, non-symlink, owner-matched exact POSIX 0600 file."""
+    text, _ = _read_secret_file_with_id(
+        path,
+        error_code=error_code,
+        expected_uid=expected_uid,
+    )
     return text
 
 
 def provision_secret_file(path: str | Path, *, nbytes: int = 32) -> Path:
-    """Atomically create a new 0600 secret file using O_CREAT|O_EXCL (zero stdout)."""
+    """Atomically create a new 0600 secret file using O_CREAT|O_EXCL via dir_fd (zero stdout)."""
     if type(nbytes) is not int or isinstance(nbytes, bool) or not (16 <= nbytes <= 128):
         raise RelayError(400, "INVALID_SECRET_LENGTH")
-    target = Path(path)
-    if not str(target).strip():
-        raise RelayError(400, "INVALID_SECRET_FILE")
-    if target.parent and not target.parent.exists():
-        raise RelayError(400, "INVALID_SECRET_FILE")
-    _check_safe_parent_chain(target, error_code="INVALID_SECRET_FILE")
+    canonical = _validate_canonical_abs_path(path, error_code="INVALID_SECRET_FILE")
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        fd = os.open(str(target), flags, 0o600)
-    except FileExistsError as exc:
-        raise RelayError(409, "SECRET_FILE_EXISTS") from exc
-    except OSError as exc:
-        raise RelayError(400, "INVALID_SECRET_FILE") from exc
+    if os.name == "posix":
+        dir_fd = _open_parent_dir_fd(canonical, error_code="INVALID_SECRET_FILE")
+        try:
+            try:
+                fd = os.open(canonical.name, flags, 0o600, dir_fd=dir_fd)
+            except FileExistsError as exc:
+                raise RelayError(409, "SECRET_FILE_EXISTS") from exc
+            except OSError as exc:
+                raise RelayError(400, "INVALID_SECRET_FILE") from exc
+        finally:
+            os.close(dir_fd)
+    else:
+        if not canonical.parent.exists():
+            raise RelayError(400, "INVALID_SECRET_FILE")
+        try:
+            fd = os.open(str(canonical), flags, 0o600)
+        except FileExistsError as exc:
+            raise RelayError(409, "SECRET_FILE_EXISTS") from exc
+        except OSError as exc:
+            raise RelayError(400, "INVALID_SECRET_FILE") from exc
     try:
         if os.name == "posix":
             os.fchmod(fd, 0o600)
@@ -291,7 +406,7 @@ def provision_secret_file(path: str | Path, *, nbytes: int = 32) -> Path:
         os.fsync(fd)
     finally:
         os.close(fd)
-    return target
+    return canonical
 
 
 def _load_distinct_secret_with_id(
@@ -313,13 +428,8 @@ def _load_distinct_secret_with_id(
     if file_raw and inline_raw:
         raise RelayError(400, "AMBIGUOUS_SECRET_SOURCE")
     if file_raw:
-        val = read_secret_file(file_raw, error_code=file_error_code)
-        st = _check_safe_existing_file(
-            Path(file_raw),
-            error_code=file_error_code,
-            require_exact_0600=True,
-        )
-        return val, _file_identity(st)
+        val, ident = _read_secret_file_with_id(file_raw, error_code=file_error_code)
+        return val, ident
     if inline_raw:
         return inline_raw, None
     if required:
@@ -667,15 +777,17 @@ class ReceiverEndpointConfig:
             raise RelayError(400, "MISSING_CORRELATION_PATH")
         if not adm_raw:
             raise RelayError(400, "MISSING_ADMISSION_PATH")
+        corr_canonical = _validate_canonical_abs_path(corr_raw, error_code="INVALID_CORRELATION_PATH")
+        adm_canonical = _validate_canonical_abs_path(adm_raw, error_code="INVALID_ADMISSION_PATH")
 
         secret_ids = [ident for ident in (hmac_id, master_id, rec_id) if ident is not None]
         if len(secret_ids) != len(set(secret_ids)):
             raise RelayError(400, "SECRET_FILE_ALIAS_REFUSED")
         corr_st_id = _file_identity(
-            _check_safe_existing_file(Path(corr_raw), error_code="INVALID_CORRELATION_PATH")
+            _check_safe_existing_file(corr_canonical, error_code="INVALID_CORRELATION_PATH")
         )
         adm_st_id = _file_identity(
-            _check_safe_existing_file(Path(adm_raw), error_code="INVALID_ADMISSION_PATH")
+            _check_safe_existing_file(adm_canonical, error_code="INVALID_ADMISSION_PATH")
         )
         store_ids = [ident for ident in (corr_st_id, adm_st_id) if ident is not None]
         if len(store_ids) != len(set(store_ids)):
@@ -730,8 +842,8 @@ class ReceiverEndpointConfig:
 
         return cls(
             hmac_secret=hmac_secret,
-            correlation_path=Path(corr_raw),
-            admission_path=Path(adm_raw),
+            correlation_path=corr_canonical,
+            admission_path=adm_canonical,
             admission_master_secret=admission_master_secret,
             host=host,
             port=port,
