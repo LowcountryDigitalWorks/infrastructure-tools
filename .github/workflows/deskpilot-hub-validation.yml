@@ -13,7 +13,7 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 18
     steps:
       - uses: actions/checkout@v4
         with:
@@ -22,8 +22,23 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: deskpilot-hub/console-ui/package-lock.json
       - name: Install test dependency
         run: python -m pip install pytest build 'cryptography>=42'
+      - name: Verify Pine Console contrast
+        working-directory: deskpilot-hub
+        run: python contrast.py
+      - name: Build and test owner console
+        working-directory: deskpilot-hub/console-ui
+        run: |
+          npm ci
+          npm test
+          npm run build
       - name: Run DeskPilot hub tests
         working-directory: deskpilot-hub
         run: python -m pytest -W error -q

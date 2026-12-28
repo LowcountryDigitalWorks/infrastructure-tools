@@ -66,6 +66,12 @@
         userHandle: assertion.response.userHandle ? bufToB64url(assertion.response.userHandle) : null,
       },
     });
+    var nextField = document.querySelector('input[name="next"]');
+    var nextPath = nextField && nextField.value ? nextField.value : "";
+    if (nextPath === "/console" || nextPath.indexOf("/console/") === 0) {
+      window.location.assign(nextPath);
+      return;
+    }
     window.location.reload();
   }
 
