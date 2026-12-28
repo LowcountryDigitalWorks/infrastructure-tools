@@ -271,11 +271,57 @@ class TestTR460FreshnessFraming(unittest.TestCase):
         self.assertIn("pilot-room", page)
         self.assertIn("epoch-1", page)
         self.assertIn("abc123def456", page)
-        self.assertIn("Replay &amp; Provenance Inspection (2 events)", page)
+        self.assertIn("Replay &amp; Provenance Preview — caller-supplied (2 events)", page)
+        self.assertIn("not a live authenticated server event projection", page.lower())
+        self.assertIn("Event Ref", page)
+        self.assertIn("Event Time", page)
+        self.assertIn("Origin Label", page)
         self.assertIn("1 (replay)", page)
         self.assertIn("gm-dot", page)
+        self.assertIn("unverified", page)
         self.assertNotIn("<script", page.lower())
-        self.assertIn("role='region' aria-label='Recent correlation and replay provenance'", page)
+        self.assertIn("role='region' aria-label='Preview of correlation and replay provenance'", page)
+
+    def test_configured_key_scope_never_green_and_no_live_projection_preview(self) -> None:
+        # Live-shaped status_payload with configuredReconciliationKeyScope only
+        page = cpp.render_control_panel_page(
+            receiver={
+                "status": "OK",
+                "ready": True,
+                "enabled": True,
+                "configuredReconciliationKeyScope": "SEPARATE_SECRET",
+                "reconciliationKeyScope": "SEPARATE_SECRET",
+                "roomId": "pilot-room",
+            },
+            recent_events=[],
+            disclosure_open=True,
+        )
+        self.assertIn("Configured key scope", page)
+        self.assertIn("badge-prov-configured", page)
+        self.assertIn("SEPARATE_SECRET (configured)", page)
+        page_body = page.split("</style>", 1)[1]
+        self.assertNotIn("badge-prov-verified", page_body)
+        self.assertIn("Replay &amp; Provenance Preview (no live projection)", page)
+
+        # Free-form arbitrary origin string is not treated as trusted
+        preview = cpp.render_control_panel_page(
+            receiver={"status": "OK", "reconciliationKeyScope": "SEPARATE_SECRET"},
+            recent_events=[
+                {
+                    "eventRef": "evt_abc12345",
+                    "stage": "ACK",
+                    "reconciliationKeyScope": "SEPARATE_SECRET",
+                    "reconciliationVerified": True,
+                    "reconciledBy": "custom-untrusted-host.evil",
+                    "eventAt": 1766400000,
+                }
+            ],
+            disclosure_open=True,
+        )
+        self.assertIn("evt_abc12345", preview)
+        self.assertIn("badge-prov-verified", preview)
+        self.assertNotIn("custom-untrusted-host.evil", preview)
+        self.assertIn("unverified", preview)
 
 
 if __name__ == "__main__":

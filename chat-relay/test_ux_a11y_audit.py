@@ -242,6 +242,23 @@ class TestUxA11yAudit(unittest.TestCase):
                 {
                     "message_id": "m-p2",
                     "sender": "gm-dot",
+                    "preview": "Explicitly verified message",
+                    "created_at": 1766400005,
+                    "reconciliation_key_scope": "SEPARATE_SECRET",
+                    "reconciliation_verified": True,
+                },
+                {
+                    "message_id": "m-p3",
+                    "sender": "gm-dot",
+                    "preview": "Conflicting alias message",
+                    "created_at": 1766400008,
+                    "reconciliationKeyScope": "SEPARATE_SECRET",
+                    "reconciliation_key_scope": "DELIVERY_SECRET_FALLBACK",
+                    "reconciliation_verified": True,
+                },
+                {
+                    "message_id": "m-p4",
+                    "sender": "gm-dot",
                     "preview": "Legacy message",
                     "created_at": 1766400010,
                     "reconciliation_key_scope": "LEGACY_UNKNOWN",
@@ -250,10 +267,13 @@ class TestUxA11yAudit(unittest.TestCase):
             can_compose=True,
             csrf_token="123:" + "d" * 64,
         )
-        self.assertIn("aria-keyshortcuts='Alt+Shift+I'", doc)
-        self.assertIn("aria-keyshortcuts='Alt+Shift+S'", doc)
-        self.assertIn("aria-keyshortcuts='Alt+Shift+C'", doc)
-        self.assertIn("badge-prov-verified", doc)
+        # TR #467 Finding 2: no unsupported aria-keyshortcuts in zero-JS view
+        self.assertNotIn("aria-keyshortcuts", doc)
+        self.assertIn("href='#compose'", doc)
+        self.assertIn("Jump to reply", doc)
+        # TR #467 Finding 1: scope alone is downgraded; only explicit verified=True is green
+        body = doc.split("</style>", 1)[1]
+        self.assertEqual(body.count("badge-prov-verified"), 1)
         self.assertIn("badge-prov-legacy", doc)
         self.assertIn("SEPARATE_SECRET", doc)
         self.assertIn("LEGACY_UNKNOWN", doc)

@@ -44,11 +44,10 @@ CONTROL_PANEL_UX_CSS = (
     "border-color:var(--ok-fg);font-weight:600}"
     ".badge-prov-fallback{background:var(--accent);color:var(--accent-fg);"
     "border-color:var(--focus);font-weight:600}"
+    ".badge-prov-configured{background:var(--badge);color:var(--fg);"
+    "border-color:var(--muted);font-weight:600}"
     ".badge-prov-legacy,.badge-prov-unknown{background:var(--warn);color:var(--warn-fg);"
     "border-color:var(--warn-fg);font-weight:600}"
-    ".kbd-hint{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:10.5px;"
-    "padding:0 4px;border-radius:3px;border:1px solid var(--line);background:var(--badge);"
-    "color:var(--muted);margin-left:4px;font-weight:500}"
 )
 
 _STAGE_PILL_STYLES: dict[str, tuple[str, str, str]] = {
@@ -205,15 +204,16 @@ def render_error_alert_card(
 
 PROVENANCE_GUIDANCE: dict[str, str] = {
     "SEPARATE_SECRET": (
-        "Reconciliation digest verified with a dedicated reconciliation secret "
-        "separate from the webhook delivery secret."
+        "MAC verified with a dedicated reconciliation secret separate from the "
+        "webhook delivery secret. Proves key scope only, not authenticated real "
+        "operator or receiver execution."
     ),
     "DELIVERY_SECRET_FALLBACK": (
         "Reconciled using the internal delivery-secret fallback seam; "
         "not marked verified for independent operator provenance."
     ),
     "LEGACY_UNKNOWN": (
-        "Legacy record lacking reconciliation_key_scope provenance. "
+        "Legacy or ambiguous record lacking verified reconciliation_key_scope provenance. "
         "Original evidence is retained, but verification is downgraded to unverified."
     ),
     "UNCONFIGURED": (
@@ -245,38 +245,145 @@ _PROVENANCE_PILL_STYLES: dict[str, tuple[str, str, str]] = {
     ),
 }
 
+ALLOWED_PROVENANCE_SCOPES: frozenset[str] = frozenset(_PROVENANCE_PILL_STYLES.keys())
+
+
+def resolve_provenance_fields(
+    record: dict[str, object],
+) -> tuple[str | None, bool | None, bool, bool]:
+    """Resolve camelCase/snake_case provenance aliases fail-closed.
+
+    Returns ``(scope, verified, unverified_legacy, conflict)``.
+    If both camelCase and snake_case aliases are present with disagreeing values,
+    ``conflict=True`` and verification is forced to ``False`` / ``LEGACY_UNKNOWN``.
+    """
+    conflict = False
+
+    has_c_scope = "reconciliationKeyScope" in record and record.get("reconciliationKeyScope") is not None
+    has_s_scope = "reconciliation_key_scope" in record and record.get("reconciliation_key_scope") is not None
+    raw_scope: object = None
+    if has_c_scope and has_s_scope:
+        c_val = str(record.get("reconciliationKeyScope")).strip().upper()
+        s_val = str(record.get("reconciliation_key_scope")).strip().upper()
+        if c_val != s_val:
+            conflict = True
+            raw_scope = "LEGACY_UNKNOWN"
+        else:
+            raw_scope = c_val
+    elif has_c_scope:
+        raw_scope = record.get("reconciliationKeyScope")
+    elif has_s_scope:
+        raw_scope = record.get("reconciliation_key_scope")
+    elif "provenance_scope" in record and record.get("provenance_scope") is not None:
+        raw_scope = record.get("provenance_scope")
+
+    scope: str | None = None
+    if isinstance(raw_scope, str) and raw_scope.strip():
+        norm = raw_scope.strip().upper()
+        scope = norm if norm in ALLOWED_PROVENANCE_SCOPES else "UNKNOWN"
+
+    has_c_ver = "reconciliationVerified" in record and record.get("reconciliationVerified") is not None
+    has_s_ver = "reconciliation_verified" in record and record.get("reconciliation_verified") is not None
+    verified: bool | None = None
+    if has_c_ver and has_s_ver:
+        cv = record.get("reconciliationVerified")
+        sv = record.get("reconciliation_verified")
+        if type(cv) is bool and type(sv) is bool and cv == sv:
+            verified = cv
+        else:
+            conflict = True
+            verified = False
+    elif has_c_ver:
+        cv = record.get("reconciliationVerified")
+        verified = cv if type(cv) is bool else False
+    elif has_s_ver:
+        sv = record.get("reconciliation_verified")
+        verified = sv if type(sv) is bool else False
+
+    has_c_leg = (
+        "reconciliationUnverifiedLegacy" in record
+        and record.get("reconciliationUnverifiedLegacy") is not None
+    )
+    has_s_leg = (
+        "reconciliation_unverified_legacy" in record
+        and record.get("reconciliation_unverified_legacy") is not None
+    )
+    unverified_legacy = False
+    if has_c_leg and has_s_leg:
+        cl = record.get("reconciliationUnverifiedLegacy")
+        sl = record.get("reconciliation_unverified_legacy")
+        if type(cl) is bool and type(sl) is bool and cl == sl:
+            unverified_legacy = cl
+        else:
+            conflict = True
+            unverified_legacy = True
+    elif has_c_leg:
+        cl = record.get("reconciliationUnverifiedLegacy")
+        unverified_legacy = cl if type(cl) is bool else True
+    elif has_s_leg:
+        sl = record.get("reconciliation_unverified_legacy")
+        unverified_legacy = sl if type(sl) is bool else True
+
+    if conflict:
+        scope = "LEGACY_UNKNOWN"
+        verified = False
+        unverified_legacy = True
+
+    return scope, verified, unverified_legacy, conflict
+
 
 def render_provenance_badge(
     scope: str | None,
     *,
     verified: bool | None = None,
     unverified_legacy: bool = False,
+    configured_only: bool = False,
 ) -> str:
-    """Render an accessible provenance badge for reconciliation key scope (zero JS).
+    """Render a truthful, accessible provenance badge (zero JS).
 
-    Never implies verified status unless ``scope == 'SEPARATE_SECRET'`` and
-    ``verified is not False`` and ``not unverified_legacy``.
+    - When ``configured_only=True``, renders a neutral configuration label
+      (never green verified).
+    - For event evidence (``configured_only=False``), green verified is allowed
+      ONLY when ``scope == 'SEPARATE_SECRET'`` AND ``verified is True`` AND
+      ``not unverified_legacy``.
     """
     norm = str(scope).strip().upper() if isinstance(scope, str) and scope.strip() else "UNKNOWN"
+    esc_norm = html.escape(norm, quote=True)
+
+    if configured_only:
+        cfg_title = (
+            f"Configured reconciliation key scope: {norm}. "
+            "Configuration only; does not prove any event was verified."
+        )
+        return (
+            f"<span class='badge badge-prov-configured' title='{html.escape(cfg_title, quote=True)}'>"
+            f"<span class='status-dot' aria-hidden='true'></span>{esc_norm} (configured)</span>"
+        )
+
     effective_scope = norm
     if unverified_legacy and effective_scope == "SEPARATE_SECRET":
         effective_scope = "LEGACY_UNKNOWN"
     style = _PROVENANCE_PILL_STYLES.get(effective_scope)
-    esc_label = html.escape(effective_scope, quote=True)
     if style is None:
         return (
-            f"<span class='badge badge-prov-unknown' title='Unknown provenance scope'>"
+            f"<span class='badge badge-prov-unknown' title='Unknown provenance scope — unverified'>"
             f"<span class='status-dot status-dot-warn' aria-hidden='true'></span>"
-            f"{esc_label}</span>"
+            f"{html.escape(effective_scope, quote=True)}</span>"
         )
     badge_cls, dot_cls, title_text = style
-    if effective_scope == "SEPARATE_SECRET" and verified is False:
+    if effective_scope == "SEPARATE_SECRET" and verified is not True:
         badge_cls = "badge badge-prov-legacy"
         dot_cls = "status-dot status-dot-warn"
-        title_text = "Dedicated key scope recorded, but reconciliation_verified is False."
+        if verified is False:
+            title_text = "Dedicated key scope recorded, but reconciliation_verified is False."
+        else:
+            title_text = (
+                "Dedicated key scope label present without explicit reconciliation_verified=True "
+                "event evidence; treated as unverified."
+            )
+    esc_label = html.escape(effective_scope, quote=True)
     esc_title = html.escape(title_text, quote=True)
     return (
         f"<span class='{badge_cls}' title='{esc_title}'>"
         f"<span class='{dot_cls}' aria-hidden='true'></span>{esc_label}</span>"
     )
-
