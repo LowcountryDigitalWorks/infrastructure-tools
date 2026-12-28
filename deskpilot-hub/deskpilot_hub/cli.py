@@ -135,6 +135,8 @@ def build_parser() -> argparse.ArgumentParser:
     target_serve.add_argument("--allow-writes", action="store_true", help="allow sandbox fs_write and session changes")
     target_serve.add_argument("--allowed-services", default="")
     target_serve.add_argument("--allowed-read-roots", default="")
+    target_serve.add_argument("--allowed-read-files", default="")
+    target_serve.add_argument("--allowed-health-urls", default="")
     return parser
 
 
@@ -203,6 +205,8 @@ def main(argv: list[str] | None = None) -> int:
                 allow_writes=bool(args.allow_writes),
                 allowed_services=parse_csv_list(args.allowed_services),
                 allowed_read_roots=parse_csv_list(args.allowed_read_roots),
+                allowed_read_files=parse_csv_list(args.allowed_read_files),
+                allowed_health_urls=parse_csv_list(args.allowed_health_urls),
             )
             return 0
         parser.error("unknown command")

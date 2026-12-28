@@ -216,6 +216,8 @@ TARGET_POLICY_CODES = frozenset({
     "ELEVATED_APPROVAL_REQUIRED",
     "ELEVATED_LEASE_EXPIRED",
     "NON_LOCAL_HTTP_REFUSED",
+    "HEALTH_URLS_EMPTY",
+    "HEALTH_URL_NOT_ALLOWLISTED",
 })
 
 
@@ -337,7 +339,7 @@ def probe_health(target: Target, last_seen: object | None = None) -> dict[str, A
             payload = remote_request(target, "GET", path)
             status = payload.get("status", "ok")
             latency_ms = int((time.perf_counter() - started) * 1000)
-            result = {
+            result: dict[str, Any] = {
                 "status": status if isinstance(status, str) else "ok",
                 "reachable": True,
                 "latency_ms": latency_ms,
@@ -348,6 +350,8 @@ def probe_health(target: Target, last_seen: object | None = None) -> dict[str, A
                 "arch": _optional_str(payload, "arch"),
                 "allowed_read_roots": _optional_roots(payload),
             }
+            if isinstance(payload.get("capabilities"), dict):
+                result["capabilities"] = payload["capabilities"]
             if last_seen is not None:
                 result["last_seen"] = last_seen.record(target.name)
             return result

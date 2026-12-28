@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import secrets
+from concurrent.futures import ThreadPoolExecutor
 from threading import RLock
 from typing import Any
 
@@ -153,7 +154,9 @@ HUB_TOOLS = (
                         "max_bytes": {"type": "integer", "minimum": 1, "maximum": 65536},
                         "offset": {"type": "integer", "minimum": 0},
                         "lines": {"type": "integer", "minimum": 1, "maximum": 500},
-                        "check": {"type": "string", "enum": ["summary", "docker_status", "tailscale_status", "disk_usage", "local_http_check"]},
+                        "check": {"type": "string", "enum": ["summary", "docker_status", "docker_logs", "tailscale_status", "disk_usage", "local_http_check", "local_health_probe", "service_health_inspect", "listening_sockets"]},
+                        "container": {"type": "string"},
+                        "limit": {"type": "integer", "minimum": 1, "maximum": 65536},
                         "port": {"type": "integer", "minimum": 1, "maximum": 65535},
                         "loopback_host": {"type": "string", "enum": ["127.0.0.1", "localhost"]},
                         "http_path": {"type": "string"},
@@ -295,6 +298,52 @@ class McpSessionStore:
             return self._sessions.pop(session_id, None) is not None
 
 
+
+_TARGET_ERROR_MESSAGES = {
+    "TARGET_OFFLINE": "Target did not respond to the health probe. Check that the DeskPilot target agent is running and reachable.",
+    "TARGET_DISABLED": "Target is disabled in the hub registry.",
+    "TARGET_UNAUTHORIZED": "Target rejected the hub credential. Check the target token enrollment.",
+    "TARGET_TOKEN_INSECURE": "Target token file permissions are too open. Restrict the token file before retrying.",
+    "TARGET_INVALID_RESPONSE": "Target returned a response the hub could not parse.",
+    "TARGET_PROBE_ERROR": "Target health probe failed unexpectedly. Other targets are unaffected.",
+}
+
+
+def _correlation_id() -> str:
+    return secrets.token_hex(8)
+
+
+def _target_error_message(code: str) -> str:
+    return _TARGET_ERROR_MESSAGES.get(code, "Target health probe failed. Other targets are unaffected.")
+
+
+def _annotate_unreachable(health: dict[str, Any], *, target_name: str) -> dict[str, Any]:
+    if health.get("reachable"):
+        return health
+    code = str(health.get("status") or "TARGET_OFFLINE")
+    annotated = dict(health)
+    annotated["error"] = code
+    annotated["message"] = _target_error_message(code)
+    annotated["correlation_id"] = _correlation_id()
+    annotated["hub_version"] = __version__
+    annotated["target"] = target_name
+    return annotated
+
+
+def _probe_target(target, last_seen) -> dict[str, Any]:
+    try:
+        health = probe_health(target, last_seen)
+    except Exception:
+        health = {
+            "status": "TARGET_PROBE_ERROR",
+            "reachable": False,
+            "latency_ms": None,
+        }
+    if not isinstance(health, dict):
+        health = {"status": "TARGET_PROBE_ERROR", "reachable": False, "latency_ms": None}
+    return _annotate_unreachable(health, target_name=target.name)
+
+
 class McpDispatcher:
     def __init__(self, registry: TargetRegistry, audit: AuditLog, elevated: ElevatedStore | None = None, last_seen=None):
         self.registry = registry
@@ -382,6 +431,19 @@ class McpDispatcher:
         except HubError as exc:
             self.audit.write("mcp.tool_error", tool=name, error=exc.code)
             return self._tool_error(message.get("id"), exc.code, extra=exc.extra)
+        except Exception:
+            correlation_id = _correlation_id()
+            self.audit.write("mcp.tool_error", tool=name, error="INTERNAL_ERROR", correlation_id=correlation_id)
+            return self._tool_error(
+                message.get("id"),
+                "INTERNAL_ERROR",
+                extra={
+                    "message": "DeskPilot hit an unexpected error while handling this tool. Retry, and include the correlation ID if it repeats.",
+                    "correlation_id": correlation_id,
+                    "hub_version": __version__,
+                    "tool": str(name),
+                },
+            )
 
     def _tool_error(self, request_id: object, code: str, extra: dict | None = None) -> dict:
         payload = {"error": code}
@@ -405,22 +467,49 @@ class McpDispatcher:
         if name == "deskpilot_list_targets":
             if arguments:
                 raise HubError("UNKNOWN_ARGUMENT_FIELD")
-            targets = []
-            for target in self.registry.list_targets():
-                health = probe_health(target, self.last_seen)
-                targets.append(target.public_view(reachable=bool(health.get("reachable")), health=health))
-            return {"targets": targets}
+            registered = list(self.registry.list_targets())
+            if registered:
+                workers = min(8, len(registered))
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    healths = list(pool.map(lambda target: _probe_target(target, self.last_seen), registered))
+            else:
+                healths = []
+            targets = [
+                target.public_view(reachable=bool(health.get("reachable")), health=health)
+                for target, health in zip(registered, healths)
+            ]
+            return {"targets": targets, "hub_version": __version__}
         if name == "deskpilot_target_health":
             extra = set(arguments) - {"target"}
             if extra or "target" not in arguments:
                 raise HubError("MALFORMED_ARGUMENTS")
             target = self.registry.get(arguments["target"])
-            health = probe_health(target, self.last_seen)
+            health = _probe_target(target, self.last_seen)
             if not target.enabled:
-                raise HubError("TARGET_DISABLED", status=403)
+                raise HubError(
+                    "TARGET_DISABLED",
+                    status=403,
+                    extra={
+                        "message": _target_error_message("TARGET_DISABLED"),
+                        "correlation_id": health.get("correlation_id") or _correlation_id(),
+                        "hub_version": __version__,
+                        "target": target.name,
+                    },
+                )
             if not health.get("reachable"):
-                raise HubError(str(health.get("status") or "TARGET_OFFLINE"), status=503)
-            return {"target": target.public_view(reachable=True, health=health)}
+                code = str(health.get("status") or "TARGET_OFFLINE")
+                raise HubError(
+                    code,
+                    status=503,
+                    extra={
+                        "message": health.get("message") or _target_error_message(code),
+                        "correlation_id": health.get("correlation_id") or _correlation_id(),
+                        "hub_version": __version__,
+                        "target": target.name,
+                        "health": health,
+                    },
+                )
+            return {"target": target.public_view(reachable=True, health=health), "hub_version": __version__}
         if name == "deskpilot_call":
             extra = set(arguments) - {"target", "operation", "arguments"}
             if extra or "target" not in arguments or "operation" not in arguments:
