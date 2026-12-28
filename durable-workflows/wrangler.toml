@@ -1,0 +1,38 @@
+name = "ldw-durable-workflows"
+main = "src/worker.ts"
+compatibility_date = "2026-12-17"
+
+# Secrets (set via `wrangler secret put`, never commit values):
+# - WEBHOOK_HMAC_SECRET
+# - FORMALOO_WEBHOOK_SECRET
+# - APPROVAL_HMAC_SECRET
+# - FORMALOO_API_KEY
+# - FORMALOO_API_TOKEN
+# - ADMIN_BEARER_TOKEN
+#
+# Replace database_id after `wrangler d1 create ldw-durable-workflows`.
+# This placeholder is not a live database identifier.
+
+[vars]
+FORMALOO_API_BASE = "https://api.formaloo.me"
+FORMALOO_WORKSPACE_ID = "rznrlPYZ"
+FORMALOO_FORM_ID = "piAiLYG1"
+SIGNATURE_MAX_SKEW_SECONDS = "300"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "ldw-durable-workflows"
+database_id = "00000000-0000-0000-0000-000000000000"
+migrations_dir = "migrations"
+
+[[workflows]]
+name = "ldw-intake-workflow"
+binding = "INTAKE_WORKFLOW"
+class_name = "IntakeWorkflow"
+
+  [workflows.default_retention]
+  success_retention = "3 days"
+  error_retention = "3 days"
+
+[triggers]
+crons = ["0 6 * * *"]
