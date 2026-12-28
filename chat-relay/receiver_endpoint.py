@@ -463,12 +463,15 @@ class ReceiverEndpointService:
         dispatch_fn: DispatchFn | None = None,
         proof_provider: ProofProviderFn | None = None,
         reconciliation_secret: str | None = None,
+        allow_delivery_secret_fallback: bool = False,
         clock: Callable[[], float] | None = None,
     ) -> None:
         self.config = config
         self._clock: Callable[[], float] = clock or time.time
         self._dispatch_fn = dispatch_fn
         self._proof_provider = proof_provider
+        if type(allow_delivery_secret_fallback) is not bool:
+            raise RelayError(400, "INVALID_RECONCILIATION_SECRET")
         if reconciliation_secret is not None:
             if (
                 type(reconciliation_secret) is not str
@@ -479,13 +482,22 @@ class ReceiverEndpointService:
                 raise RelayError(400, "INVALID_RECONCILIATION_SECRET")
             if hmac.compare_digest(reconciliation_secret, config.hmac_secret):
                 raise RelayError(400, "RECONCILIATION_SECRET_REUSE_REFUSED")
-            self._reconciliation_secret = reconciliation_secret.encode("utf-8")
+            self._reconciliation_secret: bytes | None = reconciliation_secret.encode("utf-8")
             self._reconciliation_secret_separated = True
-        else:
-            # Internal trusted-seam fallback only when no separate reconciliation
-            # secret is configured; does not prove independent operator origin.
+            self._reconciliation_key_scope: str | None = "SEPARATE_SECRET"
+        elif allow_delivery_secret_fallback:
+            # Explicit opt-in internal trusted-seam fallback only; records created
+            # with this fallback are labeled DELIVERY_SECRET_FALLBACK and
+            # reconciliation_verified=False.
             self._reconciliation_secret = config.hmac_secret.encode("utf-8")
             self._reconciliation_secret_separated = False
+            self._reconciliation_key_scope = "DELIVERY_SECRET_FALLBACK"
+        else:
+            # Fail closed by default: reconciliation requires a separate non-delivery
+            # secret unless the caller explicitly opts into the fallback seam.
+            self._reconciliation_secret = None
+            self._reconciliation_secret_separated = False
+            self._reconciliation_key_scope = None
         self._lock = threading.Lock()
         self._counters: dict[str, int] = {
             "requestsTotal": 0,
@@ -779,6 +791,8 @@ class ReceiverEndpointService:
         separate secret, falls back to the delivery HMAC key as an internal
         trusted seam only (not independent operator/receiver origin proof).
         """
+        if self._reconciliation_secret is None:
+            raise RelayError(403, "RECONCILIATION_SECRET_REQUIRED")
         ledger_id = self.correlation_store.verify_integrity()
         return compute_reconciliation_mac(
             self._reconciliation_secret,
@@ -805,6 +819,8 @@ class ReceiverEndpointService:
         in the same transaction when ``resolved_status == "COMPLETED"`` and
         ``reply_delivered is True``.
         """
+        if self._reconciliation_secret is None or self._reconciliation_key_scope is None:
+            raise RelayError(403, "RECONCILIATION_SECRET_REQUIRED")
         self.correlation_store.verify_integrity()
         receipt = self.correlation_store.reconcile_uncertain(
             event_id,
@@ -813,6 +829,7 @@ class ReceiverEndpointService:
             reconciliation_secret=self._reconciliation_secret,
             evidence_mac=evidence_mac,
             reply_delivered=reply_delivered,
+            reconciliation_key_scope=self._reconciliation_key_scope,
         )
         return {
             "status": "RECONCILED",
@@ -820,6 +837,8 @@ class ReceiverEndpointService:
             "stage": receipt.stage,
             "terminalStatus": receipt.terminal_status,
             "replyDelivered": bool(receipt.stage == STAGE_REPLY),
+            "reconciliationKeyScope": self._reconciliation_key_scope,
+            "reconciliationVerified": bool(self._reconciliation_key_scope == "SEPARATE_SECRET"),
             "updatedAt": receipt.updated_at,
         }
 

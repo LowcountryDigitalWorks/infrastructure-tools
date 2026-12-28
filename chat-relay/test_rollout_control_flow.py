@@ -10,6 +10,7 @@ this Linux VM).
 """
 from __future__ import annotations
 
+import os
 import re
 import stat
 import subprocess
@@ -391,6 +392,47 @@ sys.exit(0)
         self.assertNotEqual(res.returncode, 0)
         self.assertFalse(any(c.startswith("ss -tlnH") for c in res.calls))
 
+    def test_bash_existing_backup_fails_closed_without_overwrite_or_skip(self) -> None:
+        # Execute the exact backup snippet from plex-pc-rollout.md against a pre-existing backup path.
+        lines = self.bash_block.splitlines()
+        start = next(i for i, ln in enumerate(lines) if ln.startswith("BACKUP_FILE="))
+        end = next(i for i, ln in enumerate(lines[start:], start) if ln.startswith("chmod 0600"))
+        snippet = "\n".join(lines[start : end + 1])
+        self.assertNotIn("cp -p --no-clobber", snippet)
+        self.assertIn('cat "$ENV_FILE" > "$BACKUP_FILE"', snippet)
+        self.assertIn('if [ -e "$BACKUP_FILE" ] || [ -L "$BACKUP_FILE" ]; then', snippet)
+        with tempfile.TemporaryDirectory() as td:
+            env_file = Path(td) / "webhook.env"
+            env_file.write_bytes(b"GROKBOT_WEBHOOK_ENABLED=1\n")
+            # Pre-create the exact backup path that a same-second PID collision would target.
+            # Run via bash with a stubbed `date` returning a fixed timestamp.
+            bin_dir = Path(td) / "bin"
+            bin_dir.mkdir()
+            date_stub = bin_dir / "date"
+            date_stub.write_text("#!/usr/bin/env bash\necho 20261227T200000Z\n", encoding="utf-8")
+            date_stub.chmod(0o755)
+            wrapper = Path(td) / "run_bak.sh"
+            wrapper.write_text(
+                f"#!/usr/bin/env bash\nset -euo pipefail\nENV_FILE={env_file}\n{snippet}\n",
+                encoding="utf-8",
+            )
+            wrapper.chmod(0o755)
+            # Launch via a known PID using `exec` after pre-creating the collision target.
+            collision = Path(f"{env_file}.rollback.20261227T200000Z.999999")
+            collision.write_bytes(b"EXISTING_BACKUP_SENTINEL\n")
+            # Use bash directly with $$ overridden by inspecting a fixed snippet line replacing $$.
+            fixed_snippet = snippet.replace("$$", "999999")
+            env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"}
+            proc = subprocess.run(
+                ["bash", "-euo", "pipefail", "-c", f'ENV_FILE="{env_file}"\n{fixed_snippet}'],
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("already exists", proc.stderr)
+            self.assertEqual(collision.read_bytes(), b"EXISTING_BACKUP_SENTINEL\n")
+
     def test_powershell_structural_predicates_sockets_process_and_backup_guards(self) -> None:
         # Static verification (pwsh is not installed on Linux VM).
         self.assertIn("function Invoke-ComponentVerifier", self.ps_block)
@@ -401,9 +443,11 @@ sys.exit(0)
         self.assertNotIn("verdict", self.ps_block)
         self.assertIn('"--expected-env-value", "1"', self.ps_block)
         self.assertIn('"--expected-env-value", "0"', self.ps_block)
-        self.assertIn('@("127.0.0.1", "0.0.0.0", "::1", "::")', self.ps_block)
+        self.assertIn("$_.LocalPort -eq 8788", self.ps_block)
+        self.assertNotIn('@("127.0.0.1", "0.0.0.0", "::1", "::")', self.ps_block)
         self.assertIn("OrdinalIgnoreCase", self.ps_block)
-        self.assertIn("$null -ne $_.CommandLine", self.ps_block)
+        self.assertIn("$null -eq $_.CommandLine", self.ps_block)
+        self.assertIn("UNKNOWN process absence proof", self.ps_block)
         self.assertIn("Test-Path -LiteralPath $Backup", self.ps_block)
         self.assertNotIn("Copy-Item -LiteralPath $EnvFile -Destination $Backup -Force", self.ps_block)
         idx_identity = self.ps_block.index("--disposition identity_only")
