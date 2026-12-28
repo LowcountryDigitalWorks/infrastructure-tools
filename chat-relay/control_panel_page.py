@@ -34,6 +34,7 @@ from control_panel_ux import (
     format_error_guidance,
     render_provenance_badge,
     render_status_pill,
+    resolve_provenance_fields,
 )
 
 CONTROL_PANEL_CSP = (
@@ -61,9 +62,24 @@ _ALLOWED_READINESS_MODES = frozenset({"executable", "receipt_only"})
 _ALLOWED_WAKE_AUTHORITIES = frozenset({"NONE", "MANUAL", "WEBHOOK"})
 _ALLOWED_STORAGE_MODES = frozenset({"hash_only", "sqlite_durable", "json_atomic", "memory_only"})
 _ALLOWED_STAGES = frozenset({"RECEIVED", "ACK", "START", "TERMINAL", "REPLY"})
-_ALLOWED_PROVENANCE_SCOPES = frozenset(
-    {"SEPARATE_SECRET", "DELIVERY_SECRET_FALLBACK", "LEGACY_UNKNOWN", "UNCONFIGURED"}
+_ALLOWED_ORIGIN_LABELS = frozenset(
+    {
+        "gm-dot",
+        "muse",
+        "vesper",
+        "grokbot",
+        "codex",
+        "gemini",
+        "officepc",
+        "raft-cindy",
+        "operator",
+        "webhook",
+        "loopback",
+        "unknown",
+    }
 )
+_CANONICAL_ORIGIN_RE = re.compile(r"^(?:role:[a-z0-9-]{1,24}|key:[a-f0-9]{8,16})$")
+_SAFE_EVENT_REF_RE = re.compile(r"^(?:[a-f0-9]{8,16}|evt_[A-Za-z0-9_-]{4,20})$")
 _SAFE_ORIGIN_RE = re.compile(r"^[A-Za-z0-9._:@/-]{1,64}$")
 _SAFE_PREFIX_RE = re.compile(r"^[A-Za-z0-9._-]{1,24}$")
 
@@ -249,31 +265,38 @@ def render_control_panel_section(
         wake_val = _safe_enum(receiver.get("wake_authority"), _ALLOWED_WAKE_AUTHORITIES)
         if wake_val is not None:
             recv_rows.append(_kv_row("wake_authority", html.escape(wake_val, quote=True)))
-        rec_scope = _safe_enum(
-            receiver.get("reconciliationKeyScope") or receiver.get("reconciliation_key_scope"),
-            _ALLOWED_PROVENANCE_SCOPES,
-        )
-        rec_verified = _safe_strict_bool(
-            receiver.get("reconciliationVerified")
-            if "reconciliationVerified" in receiver
-            else receiver.get("reconciliation_verified")
-        )
-        rec_legacy = _safe_strict_bool(
-            receiver.get("reconciliationUnverifiedLegacy")
-            if "reconciliationUnverifiedLegacy" in receiver
-            else receiver.get("reconciliation_unverified_legacy")
-        )
-        if rec_scope is not None:
-            recv_rows.append(
-                _kv_row(
-                    "Reconciliation key scope",
-                    render_provenance_badge(
-                        rec_scope,
-                        verified=rec_verified,
-                        unverified_legacy=bool(rec_legacy),
-                    ),
+        cfg_scope_raw = receiver.get("configuredReconciliationKeyScope")
+        if cfg_scope_raw is not None:
+            cfg_scope, _, _, _ = resolve_provenance_fields({"reconciliationKeyScope": cfg_scope_raw})
+            if cfg_scope is not None:
+                recv_rows.append(
+                    _kv_row(
+                        "Configured key scope",
+                        render_provenance_badge(cfg_scope, configured_only=True),
+                    )
                 )
-            )
+        else:
+            rec_scope, rec_ver, rec_leg, _ = resolve_provenance_fields(receiver)
+            if rec_scope is not None:
+                if rec_ver is None and not rec_leg:
+                    # Scope alone without explicit verification boolean is treated as configured-only.
+                    recv_rows.append(
+                        _kv_row(
+                            "Configured key scope",
+                            render_provenance_badge(rec_scope, configured_only=True),
+                        )
+                    )
+                else:
+                    recv_rows.append(
+                        _kv_row(
+                            "Reconciliation key scope",
+                            render_provenance_badge(
+                                rec_scope,
+                                verified=rec_ver,
+                                unverified_legacy=rec_leg,
+                            ),
+                        )
+                    )
         room_id_val = _safe_pattern(receiver.get("roomId"), _SAFE_ORIGIN_RE)
         if room_id_val is not None:
             recv_rows.append(_kv_row("Room", html.escape(room_id_val, quote=True)))
@@ -454,58 +477,90 @@ def render_control_panel_section(
         for item in recent_events[:25]:
             if not isinstance(item, dict):
                 continue
+            raw_ref = item.get("eventRef") if "eventRef" in item else item.get("event_ref")
+            ref_val = _safe_pattern(raw_ref, _SAFE_EVENT_REF_RE)
+            ref_cell = html.escape(ref_val, quote=True) if ref_val is not None else "—"
             stage_val = _safe_enum(item.get("stage"), _ALLOWED_STAGES)
-            stage_cell = render_status_pill(stage_val) if stage_val is not None else render_status_pill("UNKNOWN")
-            ev_scope = _safe_enum(
-                item.get("reconciliationKeyScope") or item.get("reconciliation_key_scope"),
-                _ALLOWED_PROVENANCE_SCOPES,
+            stage_cell = (
+                render_status_pill(stage_val)
+                if stage_val is not None
+                else render_status_pill("UNKNOWN")
             )
-            ev_verified = _safe_strict_bool(
-                item.get("reconciliationVerified")
-                if "reconciliationVerified" in item
-                else item.get("reconciliation_verified")
-            )
-            ev_legacy = _safe_strict_bool(
-                item.get("reconciliationUnverifiedLegacy")
-                if "reconciliationUnverifiedLegacy" in item
-                else item.get("reconciliation_unverified_legacy")
-            )
+            ev_scope, ev_verified, ev_legacy, _ = resolve_provenance_fields(item)
             prov_cell = (
-                render_provenance_badge(ev_scope, verified=ev_verified, unverified_legacy=bool(ev_legacy))
+                render_provenance_badge(
+                    ev_scope,
+                    verified=ev_verified,
+                    unverified_legacy=ev_legacy,
+                )
                 if ev_scope is not None
                 else "<span class='muted'>—</span>"
             )
             dup_val = _pick_nonneg_int(item, "duplicateCount", "duplicate_count")
             dup_str = str(dup_val) if dup_val is not None else "—"
             replay_flag = _safe_strict_bool(
-                item.get("idempotentReplay") if "idempotentReplay" in item else item.get("idempotent_replay")
+                item.get("idempotentReplay")
+                if "idempotentReplay" in item
+                else item.get("idempotent_replay")
             )
             if replay_flag is True:
                 dup_str = f"{dup_str} (replay)"
-            origin_val = _safe_pattern(
-                item.get("reconciledBy") or item.get("reconciled_by") or item.get("origin"),
-                _SAFE_ORIGIN_RE,
-            )
-            origin_cell = html.escape(origin_val, quote=True) if origin_val is not None else "—"
+            ts_raw = item.get("eventAt")
+            if ts_raw is None:
+                ts_raw = item.get("updatedAt", item.get("created_at"))
+            if isinstance(ts_raw, (int, float)) and not isinstance(ts_raw, bool):
+                ts_cell = html.escape(
+                    _format_freshness_label(
+                        float(ts_raw),
+                        observed_at=observed_at,
+                        stale_after_s=stale_after_s,
+                    ),
+                    quote=True,
+                )
+            else:
+                ts_cell = "—"
+            origin_raw = item.get("origin")
+            if origin_raw is None:
+                origin_raw = item.get("reconciledBy", item.get("reconciled_by"))
+            origin_cell = "unverified"
+            if isinstance(origin_raw, str):
+                o_norm = origin_raw.strip().lower()
+                if o_norm in _ALLOWED_ORIGIN_LABELS or _CANONICAL_ORIGIN_RE.fullmatch(o_norm):
+                    origin_cell = html.escape(o_norm, quote=True)
             ev_rows.append(
-                f"<tr><td>{stage_cell}</td>"
+                f"<tr><td>{ref_cell}</td>"
+                f"<td>{stage_cell}</td>"
                 f"<td>{prov_cell}</td>"
                 f"<td>{html.escape(dup_str, quote=True)}</td>"
+                f"<td>{ts_cell}</td>"
                 f"<td>{origin_cell}</td></tr>"
             )
         if ev_rows:
             replay_html = (
                 f"<details class='diag'{open_attr}>"
-                f"<summary id='crewstew-replay-panel'>Replay &amp; Provenance Inspection ({len(ev_rows)} events)</summary>"
+                f"<summary id='crewstew-replay-panel'>"
+                f"Replay &amp; Provenance Preview — caller-supplied ({len(ev_rows)} events)"
+                f"</summary>"
                 "<div class='diag-body'>"
-                "<div class='table-wrap' role='region' aria-label='Recent correlation and replay provenance' tabindex='0'>"
+                "<p class='muted'>Preview only: rendered from caller-supplied snapshots, "
+                "not a live authenticated server event projection.</p>"
+                "<div class='table-wrap' role='region' aria-label='Preview of correlation and replay provenance' tabindex='0'>"
                 "<table class='replay-table'>"
-                "<caption class='sr-only'>Recent correlation lifecycle and reconciliation provenance</caption>"
-                "<thead><tr><th scope='col'>Stage</th><th scope='col'>Provenance</th>"
-                "<th scope='col'>Duplicates</th><th scope='col'>Origin</th></tr></thead>"
+                "<caption class='sr-only'>Caller-supplied preview of correlation lifecycle and reconciliation provenance</caption>"
+                "<thead><tr><th scope='col'>Event Ref</th><th scope='col'>Stage</th>"
+                "<th scope='col'>Provenance</th><th scope='col'>Duplicates</th>"
+                "<th scope='col'>Event Time</th><th scope='col'>Origin Label</th></tr></thead>"
                 f"<tbody>{''.join(ev_rows)}</tbody>"
                 "</table></div></div></details>"
             )
+    else:
+        replay_html = (
+            f"<details class='diag'{open_attr}>"
+            "<summary id='crewstew-replay-panel'>Replay &amp; Provenance Preview (no live projection)</summary>"
+            "<div class='diag-body'>"
+            "<p class='muted'>UNKNOWN — no authenticated server event projection is wired to this standalone view.</p>"
+            "</div></details>"
+        )
 
     return (
         "<section aria-labelledby='crewstew-panel-heading'>"

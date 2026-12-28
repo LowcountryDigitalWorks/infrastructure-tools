@@ -149,6 +149,58 @@ class TestControlPanelUx(unittest.TestCase):
         self.assertIn("badge-prov-fallback", fallback)
         self.assertIn("DELIVERY_SECRET_FALLBACK", fallback)
 
+        # TR #467 Finding 1: missing verified=None MUST NOT render green verified
+        missing_verified = ux.render_provenance_badge("SEPARATE_SECRET", verified=None)
+        self.assertIn("badge-prov-legacy", missing_verified)
+        self.assertNotIn("badge-prov-verified", missing_verified)
+        self.assertIn("unverified", missing_verified.lower())
+
+        # TR #467 Finding 1: configured_only=True MUST render neutral (never green)
+        cfg_badge = ux.render_provenance_badge("SEPARATE_SECRET", configured_only=True)
+        self.assertIn("badge-prov-configured", cfg_badge)
+        self.assertNotIn("badge-prov-verified", cfg_badge)
+        self.assertIn("(configured)", cfg_badge)
+        self.assertIn("does not prove any event was verified", cfg_badge.lower())
+
+        # Tooltip/guidance must state MAC/key scope only, not authenticated operator execution
+        self.assertIn("key scope only", verified.lower())
+        self.assertIn("not authenticated real operator", ux.PROVENANCE_GUIDANCE["SEPARATE_SECRET"].lower())
+
+        # resolve_provenance_fields: fail-closed alias & conflict resolution
+        self.assertEqual(
+            ux.resolve_provenance_fields({"reconciliation_key_scope": "SEPARATE_SECRET"}),
+            ("SEPARATE_SECRET", None, False, False),
+        )
+        # Non-bool verified coerces to False
+        self.assertEqual(
+            ux.resolve_provenance_fields(
+                {"reconciliation_key_scope": "SEPARATE_SECRET", "reconciliation_verified": "true"}
+            ),
+            ("SEPARATE_SECRET", False, False, False),
+        )
+        # Conflicting scope aliases fail closed
+        self.assertEqual(
+            ux.resolve_provenance_fields(
+                {
+                    "reconciliationKeyScope": "SEPARATE_SECRET",
+                    "reconciliation_key_scope": "DELIVERY_SECRET_FALLBACK",
+                    "reconciliationVerified": True,
+                }
+            ),
+            ("LEGACY_UNKNOWN", False, True, True),
+        )
+        # Conflicting verified aliases fail closed
+        self.assertEqual(
+            ux.resolve_provenance_fields(
+                {
+                    "reconciliationKeyScope": "SEPARATE_SECRET",
+                    "reconciliationVerified": True,
+                    "reconciliation_verified": False,
+                }
+            ),
+            ("LEGACY_UNKNOWN", False, True, True),
+        )
+
         unconf = ux.render_provenance_badge("UNCONFIGURED")
         self.assertIn("badge-prov-unknown", unconf)
         self.assertIn("UNCONFIGURED", unconf)

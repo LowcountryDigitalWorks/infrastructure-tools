@@ -17,12 +17,18 @@
 
 CrewStew distinguishes reconciliation authority explicitly across durable records, tombstones, recovery readback, duplicate HTTP replies, and the Control Panel UI:
 
-- `SEPARATE_SECRET`: Verified with a dedicated reconciliation secret distinct from the webhook delivery secret (`reconciliation_verified: true`).
+- `SEPARATE_SECRET`: MAC verified with a dedicated reconciliation secret distinct from the webhook delivery secret (`reconciliation_verified: true` AND no contradictory/legacy flag). **Scope clarification:** this proves MAC/key scope only, **not** authenticated real operator or receiver execution.
 - `DELIVERY_SECRET_FALLBACK`: Internal trusted fallback seam only (`reconciliation_verified: false`).
-- `LEGACY_UNKNOWN`: Historical records missing `reconciliation_key_scope` (including migrated `#464` records). Original digest, timestamp, and authority evidence are preserved, while verification is downgraded to `false` (`reconciliation_unverified_legacy: true`).
+- `LEGACY_UNKNOWN`: Historical or ambiguous records missing verified `reconciliation_key_scope` provenance (including migrated `#464` records or conflicting camelCase/snake_case aliases). Original digest, timestamp, and authority evidence are preserved, while verification is downgraded to `false` (`reconciliation_unverified_legacy: true`).
 - `UNCONFIGURED`: No separate reconciliation secret configured on the receiver endpoint; reconciliation fails closed with `403 RECONCILIATION_SECRET_REQUIRED`.
 
-Note: Pre-`#466` tombstones lacking provenance metadata remain unknown and are never treated as verified proof. Tombstone HTTP replays return a generic `409` hold; operators should inspect recovery readback and the Control Panel Replay & Provenance panel for detailed provenance.
+**Configuration vs. Event Evidence:** `receiver_endpoint.py` `status_payload()` exposes `configuredReconciliationKeyScope` (configuration only, rendered as a neutral `(configured)` badge — never green verified). A green `SEPARATE_SECRET` badge on an event requires strict `reconciliation_verified: true` (boolean `True`), no `reconciliation_unverified_legacy: true`, and no conflicting camelCase/snake_case aliases via the shared `resolve_provenance_fields()` contract in `control_panel_ux.py`.
+
+**Replay & Provenance Preview:** The Control Panel Replay & Provenance table is a bounded standalone caller-supplied preview (`recent_events`), **not** a live authenticated projection. When no caller-supplied rows exist, it displays `(no live projection)`. Rows show a redacted stable event reference, stage, provenance badge, duplicate count, event time/freshness, and canonical trusted origin label (defaulting to `unverified` — arbitrary free-form origin strings are never rendered as trusted).
+
+**Keyboard Semantics (Zero-JS):** Unsupported `aria-keyshortcuts` attributes are intentionally omitted in zero-JS views; navigation relies on standard Tab/Enter focus order and the `Jump to reply` anchor link.
+
+Note: Pre-`#466` tombstones lacking provenance metadata remain unknown and are never treated as verified proof. Tombstone HTTP replays return a generic `409` hold; operators should inspect recovery readback independently rather than relying on the preview panel as live evidence.
 
 ## 3. OAuth 2.1 + PKCE (`S256`) Integration
 
