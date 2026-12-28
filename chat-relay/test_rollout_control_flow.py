@@ -1,9 +1,10 @@
 """Inert control-flow tests for rollback snippets in docs/plex-pc-rollout.md.
 
-Covers real ``rollout_verifier.py`` JSON schema (``ok: true``,
-``status: "PASS_PARTIAL"``), dual-unit pre-mutation identity checks, exact
-single-backup preservation (capturing count, regular/non-symlink type, mode,
-and exact bytes inside ``TemporaryDirectory`` scope), explicit process + socket
+Covers exact typed ``rollout_verifier.py`` JSON schema (``ok``, ``status``,
+``platform``, ``disposition``, ``complete_bundle``, ``partial``,
+``external_proof_required``, and ``checks``), dual-unit pre-mutation identity
+checks, exact single non-clobbering backup preservation inside
+``TemporaryDirectory`` scope, redacted PID-only process absence + socket
 absence proofs, and static PowerShell structural checks (``pwsh`` absent on
 this Linux VM).
 """
@@ -82,6 +83,8 @@ class TestRolloutRollbackControlFlow(unittest.TestCase):
         verifier_stopped_rc: int = 2,
         verifier_stopped_ok: bool = True,
         verifier_stopped_status: str = "PASS_PARTIAL",
+        verifier_stopped_platform: str = "linux",
+        verifier_stopped_external: list[str] | None = None,
         verifier_stopped_use_legacy_verdict_key: bool = False,
         ss_rc: int = 0,
         ss_stdout: str = "",
@@ -89,6 +92,7 @@ class TestRolloutRollbackControlFlow(unittest.TestCase):
         pgrep_stdout: str = "",
         curl_rc: int = 0,
     ) -> tuple[RollbackRunResult, bytes]:
+        exp_ext = ["process_socket_absence"] if verifier_stopped_external is None else verifier_stopped_external
         original_env_bytes = f"GROKBOT_WEBHOOK_ENABLED={env_value}\nFICTIONAL_KEY=fixture-only\n".encode("utf-8")
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -167,24 +171,53 @@ if "--disposition" in args:
         unit_file = args[args.index("--check-unit") + 1]
         rc = {webhook_identity_rc} if "webhook" in unit_file else {server_identity_rc}
         status = "PASS_FULL" if rc == 0 else "FAIL"
-        print(json.dumps({{"ok": rc == 0, "status": status, "disposition": "identity_only", "partial": False, "external_proof_required": []}}))
+        print(json.dumps({{
+            "ok": rc == 0,
+            "status": status,
+            "platform": "linux",
+            "disposition": "identity_only",
+            "complete_bundle": rc == 0,
+            "partial": rc != 0,
+            "external_proof_required": [],
+            "checks": [{{"name": "linux_unit", "ok": rc == 0, "disposition": "identity_only", "errors": [] if rc == 0 else ["mismatch"]}}],
+        }}))
         sys.exit(rc)
-    if disp == "stopped":
+    if disp == "stopped" and "--check-unit" in args:
         if {verifier_stopped_use_legacy_verdict_key!r}:
             payload = {{"verdict": {verifier_stopped_status!r}, "external_proof_required": ["process_socket_absence"]}}
         else:
             payload = {{
                 "ok": {verifier_stopped_ok!r},
                 "status": {verifier_stopped_status!r},
+                "platform": {verifier_stopped_platform!r},
                 "disposition": "stopped",
                 "complete_bundle": False,
                 "partial": True,
-                "external_proof_required": ["process_socket_absence"],
+                "external_proof_required": {exp_ext!r},
+                "checks": [
+                    {{"name": "linux_unit", "ok": True, "disposition": "stopped", "errors": []}},
+                    {{"name": "env", "ok": True, "errors": []}},
+                    {{"name": "check_config", "ok": True, "errors": []}},
+                ],
             }}
         print(json.dumps(payload))
         sys.exit({verifier_stopped_rc})
     if disp == "poll_only":
-        print(json.dumps({{"ok": True, "status": "PASS_FULL", "disposition": "poll_only", "partial": False, "external_proof_required": []}}))
+        print(json.dumps({{
+            "ok": True,
+            "status": "PASS_FULL",
+            "platform": "linux",
+            "disposition": "poll_only",
+            "complete_bundle": True,
+            "partial": False,
+            "external_proof_required": [],
+            "checks": [
+                {{"name": "linux_unit", "ok": True, "disposition": "poll_only", "errors": []}},
+                {{"name": "env", "ok": True, "errors": []}},
+                {{"name": "check_config", "ok": True, "errors": []}},
+                {{"name": "health", "ok": True, "disposition": "poll_only", "errors": []}},
+            ],
+        }}))
         sys.exit(0)
 
 if "--check-env" in args:
@@ -194,13 +227,24 @@ if "--check-env" in args:
         print(json.dumps({{
             "ok": True,
             "status": "PASS_PARTIAL",
+            "platform": "linux",
             "disposition": "stopped",
             "complete_bundle": False,
             "partial": True,
             "external_proof_required": ["process_socket_absence"],
+            "checks": [{{"name": "env", "ok": True, "errors": []}}],
         }}))
         sys.exit(2)
-    print(json.dumps({{"ok": False, "status": "FAIL", "partial": True, "external_proof_required": ["process_socket_absence"]}}))
+    print(json.dumps({{
+        "ok": False,
+        "status": "FAIL",
+        "platform": "linux",
+        "disposition": "stopped",
+        "complete_bundle": False,
+        "partial": True,
+        "external_proof_required": ["process_socket_absence"],
+        "checks": [{{"name": "env", "ok": False, "errors": ["mismatch"]}}],
+    }}))
     sys.exit(1)
 
 sys.exit(0)
@@ -222,7 +266,6 @@ sys.exit(0)
                 check=False,
             )
             calls = log_file.read_text(encoding="utf-8").splitlines() if log_file.exists() else []
-            # Capture all backup metadata and exact bytes INSIDE TemporaryDirectory scope.
             backups: list[BackupSnapshot] = []
             for p in sorted(cfg_dir.glob("grokbot-webhook.env.rollback.*")):
                 st = p.lstat()
@@ -267,8 +310,7 @@ sys.exit(0)
         self.assertTrue(any("systemctl --user stop ldw-relay-grokbot-webhook.service" in c for c in res.calls))
         self.assertTrue(any("systemctl --user disable --now ldw-relay-server.service" in c for c in res.calls))
         self.assertTrue(any(c.startswith("ss -tlnH") for c in res.calls))
-        self.assertTrue(any(c.startswith("pgrep -af") for c in res.calls))
-        # Both identity checks must precede env check / mutation / stop.
+        self.assertTrue(any(c.startswith("pgrep -f") for c in res.calls))
         idx_wh_id = next(i for i, c in enumerate(res.calls) if "webhook_unit_pre.txt" in c and "identity_only" in c)
         idx_sv_id = next(i for i, c in enumerate(res.calls) if "server_unit_pre.txt" in c and "identity_only" in c)
         idx_env = next(i for i, c in enumerate(res.calls) if "--check-env" in c)
@@ -281,7 +323,7 @@ sys.exit(0)
         _verify_single_preserved_backup(res.backups, orig)
         self.assertEqual(res.final_env_bytes, orig)
         self.assertTrue(any(c.startswith("ss -tlnH") for c in res.calls))
-        self.assertTrue(any(c.startswith("pgrep -af") for c in res.calls))
+        self.assertTrue(any(c.startswith("pgrep -f") for c in res.calls))
 
     def test_bash_poll_only_succeeds(self) -> None:
         res, orig = self._run_bash_fixture(mode="poll_only", env_value="1")
@@ -308,13 +350,26 @@ sys.exit(0)
         res, _orig = self._run_bash_fixture(mode="stopped", ss_rc=1)
         self.assertNotEqual(res.returncode, 0)
 
-    def test_bash_process_still_running_fails_closed(self) -> None:
-        res, _orig = self._run_bash_fixture(mode="stopped", pgrep_rc=0, pgrep_stdout="12345 python3 relay_server.py")
+    def test_bash_process_still_running_reports_bounded_pid_without_argv_leak(self) -> None:
+        res, _orig = self._run_bash_fixture(
+            mode="stopped",
+            pgrep_rc=0,
+            pgrep_stdout="12345\n67890\n",
+        )
         self.assertNotEqual(res.returncode, 0)
+        self.assertIn("count=2", res.stderr)
+        self.assertIn("first_pid=12345", res.stderr)
+        self.assertNotIn("relay_server.py", res.stderr)
 
     def test_bash_pgrep_query_error_fails_closed(self) -> None:
         res, _orig = self._run_bash_fixture(mode="stopped", pgrep_rc=2)
         self.assertNotEqual(res.returncode, 0)
+
+    def test_bash_wrong_platform_or_external_proof_list_fails_closed(self) -> None:
+        res_plat, _ = self._run_bash_fixture(mode="stopped", verifier_stopped_platform="windows")
+        self.assertNotEqual(res_plat.returncode, 0)
+        res_ext, _ = self._run_bash_fixture(mode="stopped", verifier_stopped_external=["unexpected_proof"])
+        self.assertNotEqual(res_ext.returncode, 0)
 
     def test_bash_legacy_verdict_key_without_status_fails_closed(self) -> None:
         res, _orig = self._run_bash_fixture(
@@ -336,15 +391,21 @@ sys.exit(0)
         self.assertNotEqual(res.returncode, 0)
         self.assertFalse(any(c.startswith("ss -tlnH") for c in res.calls))
 
-    def test_powershell_structural_status_schema_and_process_absence_guards(self) -> None:
+    def test_powershell_structural_predicates_sockets_process_and_backup_guards(self) -> None:
         # Static verification (pwsh is not installed on Linux VM).
         self.assertIn("function Invoke-ComponentVerifier", self.ps_block)
-        self.assertIn('$Parsed.ok -eq $true -and $Parsed.status -eq "PASS_PARTIAL"', self.ps_block)
+        self.assertIn("$Parsed.status -eq $ExpStatus", self.ps_block)
+        self.assertIn("$Parsed.platform -eq $ExpectedPlatform", self.ps_block)
+        self.assertIn("$Parsed.disposition -eq $ExpectedDisposition", self.ps_block)
+        self.assertIn("process_socket_absence", self.ps_block)
         self.assertNotIn("verdict", self.ps_block)
         self.assertIn('"--expected-env-value", "1"', self.ps_block)
         self.assertIn('"--expected-env-value", "0"', self.ps_block)
-        self.assertIn("Get-NetTCPConnection -State Listen -ErrorAction Stop", self.ps_block)
-        self.assertIn("Get-CimInstance Win32_Process -ErrorAction Stop", self.ps_block)
+        self.assertIn('@("127.0.0.1", "0.0.0.0", "::1", "::")', self.ps_block)
+        self.assertIn("OrdinalIgnoreCase", self.ps_block)
+        self.assertIn("$null -ne $_.CommandLine", self.ps_block)
+        self.assertIn("Test-Path -LiteralPath $Backup", self.ps_block)
+        self.assertNotIn("Copy-Item -LiteralPath $EnvFile -Destination $Backup -Force", self.ps_block)
         idx_identity = self.ps_block.index("--disposition identity_only")
         idx_backup = self.ps_block.index("Copy-Item -LiteralPath $EnvFile -Destination $Backup")
         self.assertLess(idx_identity, idx_backup)

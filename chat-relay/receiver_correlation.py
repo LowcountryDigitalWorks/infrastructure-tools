@@ -57,6 +57,7 @@ import hmac
 import json
 import math
 import os
+import re
 import secrets
 import stat
 import threading
@@ -104,6 +105,7 @@ RECOVERY_POST_DISPATCH_PENDING = "POST_DISPATCH_PENDING"
 RECOVERY_POST_DISPATCH_IN_FLIGHT = "POST_DISPATCH_IN_FLIGHT"
 RECOVERY_POST_DISPATCH_TERMINAL = "POST_DISPATCH_TERMINAL"
 RECOVERY_POST_DISPATCH_UNCERTAIN = "POST_DISPATCH_UNCERTAIN"
+_AUTHORITY_ID_RE = re.compile(r"^[A-Za-z0-9._:@/-]{1,64}$")
 
 
 def compute_reconciliation_mac(
@@ -501,17 +503,27 @@ class ReceiverCorrelationStore:
                 raise RelayError(400, "CORRELATION_RECONCILIATION_INVALID")
             if stage == STAGE_REPLY and validated_times[STAGE_REPLY] < reconciled_at:
                 raise RelayError(400, "CORRELATION_RECONCILIATION_INVALID")
-            if type(reconciled_by_raw) is not str or not reconciled_by_raw.strip() or len(reconciled_by_raw) > 128:
+            if type(reconciled_by_raw) is not str:
                 raise RelayError(400, "CORRELATION_RECONCILIATION_INVALID")
-            if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in reconciled_by_raw):
+            clean_reconciled_by = reconciled_by_raw.strip()
+            if not _AUTHORITY_ID_RE.match(clean_reconciled_by):
                 raise RelayError(400, "CORRELATION_RECONCILIATION_INVALID")
             out["reconciled_at"] = reconciled_at
-            out["reconciled_by"] = reconciled_by_raw.strip()
-            if "reconciliation_digest" in rec:
+            out["reconciled_by"] = clean_reconciled_by
+            if "reconciliation_digest" in rec and rec.get("reconciliation_digest") is not None:
                 rec_digest = rec.get("reconciliation_digest")
                 if not _is_sha256_hex(rec_digest):
                     raise RelayError(400, "CORRELATION_RECONCILIATION_INVALID")
                 out["reconciliation_digest"] = rec_digest
+                verified_flag = True
+            else:
+                # Legacy records lacking reconciliation_digest are explicitly unverified.
+                verified_flag = False
+            if "reconciliation_verified" in rec:
+                raw_verified = rec.get("reconciliation_verified")
+                if type(raw_verified) is not bool or raw_verified != verified_flag:
+                    raise RelayError(400, "CORRELATION_RECONCILIATION_INVALID")
+            out["reconciliation_verified"] = verified_flag
         return out
 
     def _validate_tombstone(self, digest: str, tomb: Any) -> dict[str, Any]:
@@ -727,6 +739,8 @@ class ReceiverCorrelationStore:
                     pruned_duplicate_total=pruned_dups,
                     pruned_duplicate_count_unknown=pruned_unknown,
                 )
+                for _d, _r in records.items():
+                    self._validate_record(_d, _r)
                 self._records = records
                 self._tombstones = tombstones
                 self._history_pruned_through = pruned_through
@@ -760,6 +774,8 @@ class ReceiverCorrelationStore:
                     pruned_duplicate_total=pruned_dups,
                     pruned_duplicate_count_unknown=pruned_unknown,
                 )
+                for _d, _r in records.items():
+                    self._validate_record(_d, _r)
                 self._save_unlocked(
                     records,
                     tombstones,
@@ -867,6 +883,8 @@ class ReceiverCorrelationStore:
             if prior_stage == STAGE_TERMINAL and stage == STAGE_REPLY and rec["terminal_status"] == "UNCERTAIN":
                 raise RelayError(409, "CORRELATION_UNCERTAIN_REQUIRES_RECONCILIATION")
             prior_ts = rec["stage_times"][prior_stage]
+            if stage == STAGE_REPLY and "reconciled_at" in rec:
+                prior_ts = max(prior_ts, rec["reconciled_at"])
             if now < prior_ts:
                 raise RelayError(409, "CORRELATION_STAGE_TIMESTAMP_REGRESSION")
             rec["stage"] = stage
@@ -899,9 +917,7 @@ class ReceiverCorrelationStore:
         """
         if type(resolved_status) is not str or resolved_status not in ("COMPLETED", "FAILED", "ABORTED"):
             raise RelayError(400, "CORRELATION_RECONCILIATION_STATUS_INVALID")
-        if type(authority_id) is not str or not authority_id.strip() or len(authority_id) > 128:
-            raise RelayError(400, "CORRELATION_RECONCILIATION_AUTHORITY_INVALID")
-        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in authority_id):
+        if type(authority_id) is not str or not _AUTHORITY_ID_RE.match(authority_id.strip()):
             raise RelayError(400, "CORRELATION_RECONCILIATION_AUTHORITY_INVALID")
         if type(reply_delivered) is not bool:
             raise RelayError(400, "CORRELATION_RECONCILIATION_INVALID")
@@ -941,6 +957,7 @@ class ReceiverCorrelationStore:
             rec["reconciled_at"] = now
             rec["reconciled_by"] = clean_authority
             rec["reconciliation_digest"] = hashlib.sha256(evidence_mac.encode("ascii")).hexdigest()
+            rec["reconciliation_verified"] = True
             rec["updated_at"] = max(rec["updated_at"], now)
             if resolved_status == "COMPLETED" and reply_delivered:
                 rec["stage"] = STAGE_REPLY

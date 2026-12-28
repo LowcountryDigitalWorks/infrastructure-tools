@@ -310,33 +310,49 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 
 run_component_verifier() {
   local allow_partial="$1"
-  local require_external="$2"
-  local out_file="$3"
-  shift 3
+  local expected_platform="$2"
+  local expected_disposition="$3"
+  local expected_checks_csv="$4"
+  local out_file="$5"
+  shift 5
   local rc=0
   python3 "$VERIFIER" "$@" > "$out_file" || rc=$?
-  if [ "$rc" -eq 0 ]; then
-    return 0
+  if [ "$rc" -ne 0 ] && ! { [ "$rc" -eq 2 ] && [ "$allow_partial" = "1" ]; }; then
+    echo "Verifier failed closed (rc=$rc)" >&2
+    return "$rc"
   fi
-  if [ "$rc" -eq 2 ] && [ "$allow_partial" = "1" ]; then
-    python3 - "$out_file" "$require_external" << 'PY'
+  python3 - "$out_file" "$rc" "$expected_platform" "$expected_disposition" "$expected_checks_csv" << 'PY'
 import json, sys
 data = json.load(open(sys.argv[1], encoding="utf-8"))
-req_ext = sys.argv[2] == "1"
-ext = data.get("external_proof_required")
+rc = int(sys.argv[2])
+exp_platform = sys.argv[3]
+exp_disp = sys.argv[4]
+exp_checks = sorted(c for c in sys.argv[5].split(",") if c)
+exp_status = "PASS_FULL" if rc == 0 else "PASS_PARTIAL"
+exp_partial = rc == 2
+exp_complete = rc == 0
+exp_ext = ["process_socket_absence"] if exp_disp == "stopped" else []
+checks = data.get("checks")
+check_names = sorted(c.get("name") for c in checks) if isinstance(checks, list) and all(isinstance(c, dict) for c in checks) else None
+checks_ok = (
+    check_names == exp_checks
+    and all(c.get("ok") is True and c.get("errors") == [] for c in checks)
+)
 if (
-    data.get("ok") is True
-    and data.get("status") == "PASS_PARTIAL"
-    and (not req_ext or (isinstance(ext, list) and len(ext) > 0))
+    isinstance(data, dict)
+    and data.get("ok") is True
+    and data.get("status") == exp_status
+    and data.get("platform") == exp_platform
+    and data.get("disposition") == exp_disp
+    and data.get("partial") is exp_partial
+    and data.get("complete_bundle") is exp_complete
+    and data.get("external_proof_required") == exp_ext
+    and checks_ok
 ):
     sys.exit(0)
+print(f"Verifier predicate mismatch (rc={rc}, status={data.get('status')!r}, disp={data.get('disposition')!r})", file=sys.stderr)
 sys.exit(2)
 PY
-    return $?
-  fi
-  echo "Verifier failed closed (rc=$rc)" >&2
-  cat "$out_file" >&2 || true
-  return "$rc"
 }
 
 test ! -L "$ENV_FILE" && test -f "$ENV_FILE" || { echo "Missing/symlink env file: $ENV_FILE" >&2; exit 1; }
@@ -379,23 +395,26 @@ test -f "$EXPECT_SERVER" && cp -f "$EXPECT_SERVER" "$TMP_DIR/expect_server.json"
 systemctl --user show "$WEBHOOK_UNIT" \
   -p Id,FragmentPath,ActiveState,SubState,UnitFileState,WorkingDirectory,User,ExecStart \
   > "$TMP_DIR/webhook_unit_pre.txt"
-run_component_verifier 0 0 "$TMP_DIR/webhook_identity.json" --platform linux --disposition identity_only \
+run_component_verifier 0 linux identity_only linux_unit "$TMP_DIR/webhook_identity.json" --platform linux --disposition identity_only \
   --expect-json "$TMP_DIR/expect_webhook.json" --check-unit "$TMP_DIR/webhook_unit_pre.txt" --json
 
 systemctl --user show "$SERVER_UNIT" \
   -p Id,FragmentPath,ActiveState,SubState,UnitFileState,WorkingDirectory,User,ExecStart \
   > "$TMP_DIR/server_unit_pre.txt"
-run_component_verifier 0 0 "$TMP_DIR/server_identity.json" --platform linux --disposition identity_only \
+run_component_verifier 0 linux identity_only linux_unit "$TMP_DIR/server_identity.json" --platform linux --disposition identity_only \
   --expect-json "$TMP_DIR/expect_server.json" --check-unit "$TMP_DIR/server_unit_pre.txt" --json
 
 # 2. Backup env file ONLY after BOTH pre-mutation unit identity checks passed.
-cp -p "$ENV_FILE" "${ENV_FILE}.rollback.$(date -u +%Y%m%dT%H%M%SZ)"
-chmod 0600 "${ENV_FILE}".rollback.*
+# Refuse same-second collision/overwrite using a unique suffix and noclobber.
+BACKUP_FILE="${ENV_FILE}.rollback.$(date -u +%Y%m%dT%H%M%SZ).$$"
+(set -o noclobber; umask 077; cp -p --no-clobber "$ENV_FILE" "$BACKUP_FILE")
+test -f "$BACKUP_FILE" && test ! -L "$BACKUP_FILE" || { echo "Backup creation failed" >&2; exit 1; }
+chmod 0600 "$BACKUP_FILE"
 
 # 3. Validate existing env file is canonical (accepting 1 or 0 with status == "PASS_PARTIAL"),
 # set GROKBOT_WEBHOOK_ENABLED=0, and capture strict --check-config JSON.
-if ! run_component_verifier 1 0 "$TMP_DIR/env_check.json" --platform linux --check-env "$ENV_FILE" --expected-env-value 1 --json; then
-  run_component_verifier 1 0 "$TMP_DIR/env_check.json" --platform linux --check-env "$ENV_FILE" --expected-env-value 0 --json
+if ! run_component_verifier 1 linux stopped env "$TMP_DIR/env_check.json" --platform linux --disposition stopped --check-env "$ENV_FILE" --expected-env-value 1 --json; then
+  run_component_verifier 1 linux stopped env "$TMP_DIR/env_check.json" --platform linux --disposition stopped --check-env "$ENV_FILE" --expected-env-value 0 --json
 fi
 sed -i 's/^GROKBOT_WEBHOOK_ENABLED=1$/GROKBOT_WEBHOOK_ENABLED=0/' "$ENV_FILE"
 python3 "$WEBHOOK_SCRIPT" --env-file "$ENV_FILE" --check-config > "$TMP_DIR/check_config.json"
@@ -407,7 +426,7 @@ systemctl --user stop "$WEBHOOK_UNIT"
 systemctl --user show "$WEBHOOK_UNIT" \
   -p Id,FragmentPath,ActiveState,SubState,UnitFileState,WorkingDirectory,User,ExecStart \
   > "$TMP_DIR/webhook_unit.txt"
-run_component_verifier 1 1 "$TMP_DIR/webhook_verify.json" \
+run_component_verifier 1 linux stopped "linux_unit,env,check_config" "$TMP_DIR/webhook_verify.json" \
   --platform linux \
   --disposition stopped \
   --expect-json "$TMP_DIR/expect_webhook.json" \
@@ -424,7 +443,7 @@ if [ "$MODE" = "stopped" ]; then
   systemctl --user show "$SERVER_UNIT" \
     -p Id,FragmentPath,ActiveState,SubState,UnitFileState,WorkingDirectory,User,ExecStart \
     > "$TMP_DIR/server_unit.txt"
-  run_component_verifier 1 1 "$TMP_DIR/server_verify.json" \
+  run_component_verifier 1 linux stopped "linux_unit,env,check_config" "$TMP_DIR/server_verify.json" \
     --platform linux \
     --disposition stopped \
     --expect-json "$TMP_DIR/expect_server.json" \
@@ -441,10 +460,13 @@ if [ "$MODE" = "stopped" ]; then
     exit 1
   fi
   # Explicit process absence proof alongside socket absence (pgrep: 1=absent, 0=found, >=2=error).
+  # Match both absolute and relative script invocations; report bounded PID count only (never full argv).
   PROC_RC=0
-  PROC_OUT="$(pgrep -af "$SERVER_SCRIPT|$WEBHOOK_SCRIPT")" || PROC_RC=$?
-  if [ "$PROC_RC" -eq 0 ] || [ -n "$PROC_OUT" ]; then
-    echo "CrewStew relay/webhook process still running after stop: $PROC_OUT" >&2
+  PROC_PIDS="$(pgrep -f "(^|[[:space:]/])(relay_server\.py|grokbot_webhook\.py)([[:space:]]|$)")" || PROC_RC=$?
+  if [ "$PROC_RC" -eq 0 ] || [ -n "$PROC_PIDS" ]; then
+    PID_COUNT="$(printf '%s\n' "$PROC_PIDS" | grep -c '^[0-9][0-9]*$' || true)"
+    FIRST_PID="$(printf '%s\n' "$PROC_PIDS" | grep -m1 '^[0-9][0-9]*$' || true)"
+    echo "CrewStew relay/webhook process still running after stop (count=${PID_COUNT}, first_pid=${FIRST_PID:-unknown})" >&2
     exit 1
   elif [ "$PROC_RC" -ne 1 ]; then
     echo "Process absence query failed (pgrep rc=$PROC_RC)" >&2
@@ -545,32 +567,50 @@ try {
   & py -3.11 $Verifier --platform windows --disposition identity_only --expect-json $ExpectPath --check-unit $TaskPreSnap --json | Out-Null
   if ($LASTEXITCODE -ne 0) { throw "Pre-mutation Scheduled Task identity check failed ($LASTEXITCODE)" }
 
-  # 2. Preserve rollback backup before modifying.
-  $Backup = "$EnvFile.rollback." + (Get-Date).ToUniversalTime().ToString("yyyyMMddTHHmmssZ")
-  Copy-Item -LiteralPath $EnvFile -Destination $Backup -Force
+  # 2. Preserve rollback backup with unique suffix (refuse same-second overwrite).
+  $Backup = "$EnvFile.rollback." + (Get-Date).ToUniversalTime().ToString("yyyyMMddTHHmmssZ") + "." + ([Guid]::NewGuid().ToString("N").Substring(0, 8))
+  if (Test-Path -LiteralPath $Backup) { throw "Backup target already exists: $Backup" }
+  Copy-Item -LiteralPath $EnvFile -Destination $Backup -ErrorAction Stop
   Assert-OwnerOnlyAcl -TargetPath $Backup -IsDirectory $false
 
-  function Invoke-ComponentVerifier([bool]$AllowPartial, [bool]$RequireExternalProof, [string[]]$VerifierArgs) {
+  function Invoke-ComponentVerifier([bool]$AllowPartial, [string]$ExpectedPlatform, [string]$ExpectedDisposition, [string[]]$ExpectedChecks, [string[]]$VerifierArgs) {
     $Out = (& py -3.11 $Verifier @VerifierArgs) | Out-String
     $Rc = $LASTEXITCODE
-    if ($Rc -eq 0) { return $Out }
-    if ($Rc -eq 2 -and $AllowPartial) {
-      $Parsed = $Out | ConvertFrom-Json
-      $HasExternal = ($Parsed.external_proof_required -is [array] -and $Parsed.external_proof_required.Count -gt 0)
-      if ($Parsed.ok -eq $true -and $Parsed.status -eq "PASS_PARTIAL" -and (-not $RequireExternalProof -or $HasExternal)) {
-        return $Out
-      }
+    if ($Rc -ne 0 -and -not ($Rc -eq 2 -and $AllowPartial)) {
+      throw "rollout_verifier.py failed closed (rc=$Rc)"
     }
-    throw "rollout_verifier.py failed closed (rc=$Rc): $Out"
+    $Parsed = $Out | ConvertFrom-Json
+    $ExpStatus = if ($Rc -eq 0) { "PASS_FULL" } else { "PASS_PARTIAL" }
+    $ExpPartial = ($Rc -eq 2)
+    $ExpComplete = ($Rc -eq 0)
+    $ExpExt = if ($ExpectedDisposition -eq "stopped") { @("process_socket_absence") } else { @() }
+    $ActualExt = @($Parsed.external_proof_required)
+    $ExtMatch = ($ActualExt.Count -eq $ExpExt.Count) -and (($ExpExt.Count -eq 0) -or ($ActualExt[0] -eq $ExpExt[0]))
+    $ActualNames = @($Parsed.checks | ForEach-Object { $_.name } | Sort-Object)
+    $ExpectedSorted = @($ExpectedChecks | Sort-Object)
+    $ChecksMatch = ($ActualNames.Count -eq $ExpectedSorted.Count) -and (($ActualNames -join ",") -eq ($ExpectedSorted -join ","))
+    $AllChecksOk = (@($Parsed.checks | Where-Object { $_.ok -ne $true -or @($_.errors).Count -gt 0 }).Count -eq 0)
+    if (
+      $Parsed.ok -eq $true -and
+      $Parsed.status -eq $ExpStatus -and
+      $Parsed.platform -eq $ExpectedPlatform -and
+      $Parsed.disposition -eq $ExpectedDisposition -and
+      $Parsed.partial -eq $ExpPartial -and
+      $Parsed.complete_bundle -eq $ExpComplete -and
+      $ExtMatch -and $ChecksMatch -and $AllChecksOk
+    ) {
+      return $Out
+    }
+    throw "rollout_verifier.py predicate mismatch (rc=$Rc, status=$($Parsed.status), disp=$($Parsed.disposition))"
   }
 
   # 3. Validate canonical key before editing (accepting 1 or 0 with ok=true, status=PASS_PARTIAL exit 2),
   # disable dispatch, and re-verify ACL.
   try {
-    Invoke-ComponentVerifier -AllowPartial $true -RequireExternalProof $false -VerifierArgs @("--platform", "windows", "--check-env", $EnvFile, "--expected-env-value", "1", "--json") | Out-Null
+    Invoke-ComponentVerifier -AllowPartial $true -ExpectedPlatform "windows" -ExpectedDisposition "stopped" -ExpectedChecks @("env") -VerifierArgs @("--platform", "windows", "--disposition", "stopped", "--check-env", $EnvFile, "--expected-env-value", "1", "--json") | Out-Null
   }
   catch {
-    Invoke-ComponentVerifier -AllowPartial $true -RequireExternalProof $false -VerifierArgs @("--platform", "windows", "--check-env", $EnvFile, "--expected-env-value", "0", "--json") | Out-Null
+    Invoke-ComponentVerifier -AllowPartial $true -ExpectedPlatform "windows" -ExpectedDisposition "stopped" -ExpectedChecks @("env") -VerifierArgs @("--platform", "windows", "--disposition", "stopped", "--check-env", $EnvFile, "--expected-env-value", "0", "--json") | Out-Null
   }
   $Content = (Get-Content -LiteralPath $EnvFile -Raw) -replace '(?m)^GROKBOT_WEBHOOK_ENABLED=1$', 'GROKBOT_WEBHOOK_ENABLED=0'
   Set-Content -LiteralPath $EnvFile -Value $Content -NoNewline -Encoding UTF8
@@ -585,7 +625,7 @@ try {
     Disable-ScheduledTask -TaskName $TaskName -TaskPath $ExpectedTaskPath -ErrorAction Stop | Out-Null
     Stop-ScheduledTask -TaskName $TaskName -TaskPath $ExpectedTaskPath -ErrorAction Stop
     Export-TaskSnapshot -OutPath $TaskSnap
-    $VerifyOut = Invoke-ComponentVerifier -AllowPartial $true -RequireExternalProof $true -VerifierArgs @(
+    $VerifyOut = Invoke-ComponentVerifier -AllowPartial $true -ExpectedPlatform "windows" -ExpectedDisposition "stopped" -ExpectedChecks @("windows_task", "env", "check_config") -VerifierArgs @(
       "--platform", "windows",
       "--disposition", "stopped",
       "--expect-json", $ExpectPath,
@@ -597,23 +637,27 @@ try {
     )
     Write-Output $VerifyOut
 
-    # Fail closed on query errors (never treat Get-NetTCPConnection errors as port absence).
+    # Fail closed on query errors; check IPv4 loopback, wildcard, and IPv6 bindings on port 8788.
     $AllListen = @(Get-NetTCPConnection -State Listen -ErrorAction Stop | Where-Object {
-      $_.LocalAddress -eq "127.0.0.1" -and $_.LocalPort -eq 8788
+      $_.LocalPort -eq 8788 -and $_.LocalAddress -in @("127.0.0.1", "0.0.0.0", "::1", "::")
     })
     if ($AllListen.Count -gt 0) {
-      throw "Port 127.0.0.1:8788 is still listening after stop (PID=$($AllListen[0].OwningProcess))"
+      throw "Port 8788 is still listening after stop (addr=$($AllListen[0].LocalAddress), PID=$($AllListen[0].OwningProcess))"
     }
 
-    # Explicit process absence proof alongside socket absence (fail closed on CIM query error).
-    $RunningProcs = @(Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object {
-      $_.CommandLine -and (
-        $_.CommandLine.Contains($ServerScript) -or $_.CommandLine.Contains($WebhookScript)
+    # Explicit case-insensitive process absence proof (safe on null CommandLine; bounded PID count only).
+    $AllProcs = @(Get-CimInstance Win32_Process -ErrorAction Stop)
+    $RunningProcs = @($AllProcs | Where-Object {
+      $null -ne $_.CommandLine -and (
+        $_.CommandLine.IndexOf($ServerScript, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+        $_.CommandLine.IndexOf($WebhookScript, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+        $_.CommandLine.IndexOf("relay_server.py", [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+        $_.CommandLine.IndexOf("grokbot_webhook.py", [System.StringComparison]::OrdinalIgnoreCase) -ge 0
       )
     })
     if ($RunningProcs.Count -gt 0) {
       $Pids = ($RunningProcs | ForEach-Object { $_.ProcessId }) -join ","
-      throw "CrewStew relay/webhook process still running after stop (PIDs=$Pids)"
+      throw "CrewStew relay/webhook process still running after stop (count=$($RunningProcs.Count), PIDs=$Pids)"
     }
   }
   else {
