@@ -510,19 +510,30 @@ class ReceiverCorrelationStore:
                 raise RelayError(400, "CORRELATION_RECONCILIATION_INVALID")
             out["reconciled_at"] = reconciled_at
             out["reconciled_by"] = clean_reconciled_by
-            if "reconciliation_digest" in rec and rec.get("reconciliation_digest") is not None:
+            has_rec_digest = "reconciliation_digest" in rec and rec.get("reconciliation_digest") is not None
+            if has_rec_digest:
                 rec_digest = rec.get("reconciliation_digest")
                 if not _is_sha256_hex(rec_digest):
                     raise RelayError(400, "CORRELATION_RECONCILIATION_INVALID")
                 out["reconciliation_digest"] = rec_digest
-                verified_flag = True
+            if "reconciliation_key_scope" in rec and rec.get("reconciliation_key_scope") is not None:
+                key_scope = rec.get("reconciliation_key_scope")
+                if type(key_scope) is not str or key_scope not in (
+                    "SEPARATE_SECRET",
+                    "DELIVERY_SECRET_FALLBACK",
+                    "LEGACY_UNKNOWN",
+                ):
+                    raise RelayError(400, "CORRELATION_RECONCILIATION_INVALID")
             else:
-                # Legacy records lacking reconciliation_digest are explicitly unverified.
-                verified_flag = False
+                # Legacy records lacking reconciliation_key_scope default to LEGACY_UNKNOWN
+                # and must NOT be labeled verified even when a digest is present.
+                key_scope = "LEGACY_UNKNOWN"
+            verified_flag = bool(has_rec_digest and key_scope == "SEPARATE_SECRET")
             if "reconciliation_verified" in rec:
                 raw_verified = rec.get("reconciliation_verified")
                 if type(raw_verified) is not bool or raw_verified != verified_flag:
                     raise RelayError(400, "CORRELATION_RECONCILIATION_INVALID")
+            out["reconciliation_key_scope"] = key_scope
             out["reconciliation_verified"] = verified_flag
         return out
 
@@ -905,6 +916,7 @@ class ReceiverCorrelationStore:
         reconciliation_secret: bytes,
         evidence_mac: str,
         reply_delivered: bool = False,
+        reconciliation_key_scope: str = "SEPARATE_SECRET",
     ) -> CorrelationReceipt:
         """Reconcile a durable ``UNCERTAIN`` terminal record atomically and monotonically.
 
@@ -920,6 +932,11 @@ class ReceiverCorrelationStore:
         if type(authority_id) is not str or not _AUTHORITY_ID_RE.match(authority_id.strip()):
             raise RelayError(400, "CORRELATION_RECONCILIATION_AUTHORITY_INVALID")
         if type(reply_delivered) is not bool:
+            raise RelayError(400, "CORRELATION_RECONCILIATION_INVALID")
+        if type(reconciliation_key_scope) is not str or reconciliation_key_scope not in (
+            "SEPARATE_SECRET",
+            "DELIVERY_SECRET_FALLBACK",
+        ):
             raise RelayError(400, "CORRELATION_RECONCILIATION_INVALID")
         if reply_delivered and resolved_status != "COMPLETED":
             raise RelayError(400, "CORRELATION_UNCERTAIN_REPLY_REFUSED")
@@ -957,7 +974,8 @@ class ReceiverCorrelationStore:
             rec["reconciled_at"] = now
             rec["reconciled_by"] = clean_authority
             rec["reconciliation_digest"] = hashlib.sha256(evidence_mac.encode("ascii")).hexdigest()
-            rec["reconciliation_verified"] = True
+            rec["reconciliation_key_scope"] = reconciliation_key_scope
+            rec["reconciliation_verified"] = bool(reconciliation_key_scope == "SEPARATE_SECRET")
             rec["updated_at"] = max(rec["updated_at"], now)
             if resolved_status == "COMPLETED" and reply_delivered:
                 rec["stage"] = STAGE_REPLY
@@ -1100,6 +1118,13 @@ class ReceiverCorrelationStore:
         }
         if requires_reconciliation:
             out["requires_reconciliation"] = True
+        if "reconciled_at" in rec or "reconciled_by" in rec:
+            rec_verified = bool(rec.get("reconciliation_verified", False))
+            rec_scope = rec.get("reconciliation_key_scope", "LEGACY_UNKNOWN")
+            out["reconciliation_verified"] = rec_verified
+            out["reconciliation_key_scope"] = rec_scope
+            if not rec_verified:
+                out["reconciliation_unverified_legacy"] = True
         return out
 
     def summary(self) -> dict[str, Any]:

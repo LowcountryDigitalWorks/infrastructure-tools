@@ -637,7 +637,12 @@ class TestTR460ReceiverRegressions(unittest.TestCase):
         from receiver_correlation import RECOVERY_POST_DISPATCH_UNCERTAIN, STAGE_REPLY, STAGE_TERMINAL
 
         cfg = self._cfg()
-        svc = ReceiverEndpointService(cfg, dispatch_fn=lambda _env: None, clock=lambda: self.now_value)
+        svc = ReceiverEndpointService(
+            cfg,
+            dispatch_fn=lambda _env: None,
+            reconciliation_secret="test-reconciliation-secret-tr460",
+            clock=lambda: self.now_value,
+        )
         env = _make_envelope(seq=4, message_id="m-uncertain-reconcile")
         body = _encode(env)
         _parsed_env, event_id, _seq = parse_and_validate_webhook_json(body)
@@ -672,7 +677,11 @@ class TestTR460ReceiverRegressions(unittest.TestCase):
 
         # Clock regression during reconciliation must fail closed even with valid MAC.
         earlier = self.now_value - 10.0
-        svc_back = ReceiverEndpointService(cfg, clock=lambda: earlier)
+        svc_back = ReceiverEndpointService(
+            cfg,
+            reconciliation_secret="test-reconciliation-secret-tr460",
+            clock=lambda: earlier,
+        )
         mac_back = svc_back.compute_reconciliation_evidence_mac(
             event_id,
             resolved_status="COMPLETED",
@@ -692,7 +701,11 @@ class TestTR460ReceiverRegressions(unittest.TestCase):
 
         # Authenticated monotonic reconciliation WITHOUT reply_delivered leaves stage at TERMINAL.
         later = self.now_value + 5.0
-        svc_ok = ReceiverEndpointService(cfg, clock=lambda: later)
+        svc_ok = ReceiverEndpointService(
+            cfg,
+            reconciliation_secret="test-reconciliation-secret-tr460",
+            clock=lambda: later,
+        )
         mac_ok = svc_ok.compute_reconciliation_evidence_mac(
             event_id,
             resolved_status="COMPLETED",
@@ -748,7 +761,11 @@ class TestTR460ReceiverRegressions(unittest.TestCase):
 
         # Atomic reconciliation + STAGE_REPLY commit with bound evidence MAC.
         later = self.now_value + 10.0
-        svc2 = ReceiverEndpointService(cfg, clock=lambda: later)
+        svc2 = ReceiverEndpointService(
+            cfg,
+            reconciliation_secret="test-reconciliation-secret-tr460",
+            clock=lambda: later,
+        )
         mac_reply = svc2.compute_reconciliation_evidence_mac(
             event_id,
             resolved_status="COMPLETED",
@@ -835,7 +852,11 @@ class TestTR460ReceiverRegressions(unittest.TestCase):
 
         # Reconcile at t + 20 without committing STAGE_REPLY yet.
         reconcile_time = self.now_value + 20.0
-        svc_rec = ReceiverEndpointService(cfg, clock=lambda: reconcile_time)
+        svc_rec = ReceiverEndpointService(
+            cfg,
+            reconciliation_secret="test-reconciliation-secret-tr463",
+            clock=lambda: reconcile_time,
+        )
         mac = svc_rec.compute_reconciliation_evidence_mac(
             event_id,
             resolved_status="COMPLETED",
@@ -885,6 +906,7 @@ class TestTR460ReceiverRegressions(unittest.TestCase):
         svc_delivery = ReceiverEndpointService(
             cfg,
             dispatch_fn=lambda _env: {"status": "UNCERTAIN", "reply_delivered": False},
+            allow_delivery_secret_fallback=True,
             clock=lambda: self.now_value,
         )
         st, pl = svc_delivery.handle_delivery(headers=self._signed(body), raw_body=body)
@@ -951,6 +973,7 @@ class TestTR460ReceiverRegressions(unittest.TestCase):
         svc = ReceiverEndpointService(
             cfg,
             dispatch_fn=lambda _env: {"status": "UNCERTAIN", "reply_delivered": False},
+            reconciliation_secret="test-reconciliation-secret-legacy",
             clock=lambda: self.now_value,
         )
         env = _make_envelope(seq=10, message_id="m-legacy-digest")
@@ -995,6 +1018,124 @@ class TestTR460ReceiverRegressions(unittest.TestCase):
             svc_reload.correlation_store.verify_integrity()
         self.assertEqual(ctx.exception.status, 400)
         self.assertEqual(ctx.exception.code, "CORRELATION_RECONCILIATION_INVALID")
+
+    def test_tr464_omitted_reconciliation_secret_fails_closed_by_default(self) -> None:
+        cfg = self._cfg()
+        svc = ReceiverEndpointService(
+            cfg,
+            dispatch_fn=lambda _env: {"status": "UNCERTAIN", "reply_delivered": False},
+            clock=lambda: self.now_value,
+        )
+        env = _make_envelope(seq=11, message_id="m-default-fail-closed")
+        body = _encode(env)
+        _parsed_env, event_id, _seq = parse_and_validate_webhook_json(body)
+        st, pl = svc.handle_delivery(headers=self._signed(body), raw_body=body)
+        self.assertEqual(st, 200)
+        self.assertEqual(pl["terminalStatus"], "UNCERTAIN")
+
+        # Without reconciliation_secret (or explicit allow_delivery_secret_fallback=True),
+        # both MAC generation and reconciliation must fail closed.
+        with self.assertRaises(RelayError) as ctx_mac:
+            svc.compute_reconciliation_evidence_mac(
+                event_id,
+                resolved_status="COMPLETED",
+                authority_id="operator:eddie",
+            )
+        self.assertEqual(ctx_mac.exception.status, 403)
+        self.assertEqual(ctx_mac.exception.code, "RECONCILIATION_SECRET_REQUIRED")
+
+        with self.assertRaises(RelayError) as ctx_rec:
+            svc.reconcile_uncertain_event(
+                event_id,
+                resolved_status="COMPLETED",
+                authority_id="operator:eddie",
+                evidence_mac="0" * 64,
+            )
+        self.assertEqual(ctx_rec.exception.status, 403)
+        self.assertEqual(ctx_rec.exception.code, "RECONCILIATION_SECRET_REQUIRED")
+
+    def test_tr464_fallback_and_legacy_digest_marked_unverified_in_recovery_output(self) -> None:
+        cfg = self._cfg()
+        svc_fb = ReceiverEndpointService(
+            cfg,
+            dispatch_fn=lambda _env: {"status": "UNCERTAIN", "reply_delivered": False},
+            allow_delivery_secret_fallback=True,
+            clock=lambda: self.now_value,
+        )
+        env = _make_envelope(seq=12, message_id="m-fb-unverified")
+        body = _encode(env)
+        _parsed_env, event_id, _seq = parse_and_validate_webhook_json(body)
+        st, _pl = svc_fb.handle_delivery(headers=self._signed(body), raw_body=body)
+        self.assertEqual(st, 200)
+
+        mac_fb = svc_fb.compute_reconciliation_evidence_mac(
+            event_id,
+            resolved_status="COMPLETED",
+            authority_id="operator:eddie",
+            reply_delivered=False,
+        )
+        res_fb = svc_fb.reconcile_uncertain_event(
+            event_id,
+            resolved_status="COMPLETED",
+            authority_id="operator:eddie",
+            evidence_mac=mac_fb,
+            reply_delivered=False,
+        )
+        self.assertEqual(res_fb["reconciliationKeyScope"], "DELIVERY_SECRET_FALLBACK")
+        self.assertFalse(res_fb["reconciliationVerified"])
+
+        rec_state = svc_fb.correlation_store.evaluate_recovery_state(event_id, sender_dispatched=True)
+        self.assertFalse(rec_state["reconciliation_verified"])
+        self.assertEqual(rec_state["reconciliation_key_scope"], "DELIVERY_SECRET_FALLBACK")
+        self.assertTrue(rec_state["reconciliation_unverified_legacy"])
+
+        # Legacy digest-present record lacking reconciliation_key_scope must ALSO be
+        # labeled reconciliation_verified=False and LEGACY_UNKNOWN in reload and recovery output.
+        raw_doc = json.loads(cfg.correlation_path.read_text(encoding="utf-8"))
+        for rec in raw_doc["records"].values():
+            self.assertIn("reconciliation_digest", rec)
+            rec.pop("reconciliation_key_scope", None)
+            rec.pop("reconciliation_verified", None)
+        cfg.correlation_path.write_text(json.dumps(raw_doc), encoding="utf-8")
+        cfg.correlation_path.chmod(0o600)
+
+        svc_reload = ReceiverEndpointService(cfg, clock=lambda: self.now_value + 5.0)
+        legacy_state = svc_reload.correlation_store.evaluate_recovery_state(event_id, sender_dispatched=True)
+        self.assertFalse(legacy_state["reconciliation_verified"])
+        self.assertEqual(legacy_state["reconciliation_key_scope"], "LEGACY_UNKNOWN")
+        self.assertTrue(legacy_state["reconciliation_unverified_legacy"])
+
+    def test_tr464_separate_secret_recovery_output_marks_verified(self) -> None:
+        cfg = self._cfg()
+        svc = ReceiverEndpointService(
+            cfg,
+            dispatch_fn=lambda _env: {"status": "UNCERTAIN", "reply_delivered": False},
+            reconciliation_secret="separate-operator-key-tr464",
+            clock=lambda: self.now_value,
+        )
+        env = _make_envelope(seq=13, message_id="m-sep-verified")
+        body = _encode(env)
+        _parsed_env, event_id, _seq = parse_and_validate_webhook_json(body)
+        svc.handle_delivery(headers=self._signed(body), raw_body=body)
+        mac = svc.compute_reconciliation_evidence_mac(
+            event_id,
+            resolved_status="COMPLETED",
+            authority_id="operator:eddie",
+            reply_delivered=False,
+        )
+        res = svc.reconcile_uncertain_event(
+            event_id,
+            resolved_status="COMPLETED",
+            authority_id="operator:eddie",
+            evidence_mac=mac,
+            reply_delivered=False,
+        )
+        self.assertEqual(res["reconciliationKeyScope"], "SEPARATE_SECRET")
+        self.assertTrue(res["reconciliationVerified"])
+        state = svc.correlation_store.evaluate_recovery_state(event_id, sender_dispatched=True)
+        self.assertTrue(state["reconciliation_verified"])
+        self.assertEqual(state["reconciliation_key_scope"], "SEPARATE_SECRET")
+        self.assertNotIn("reconciliation_unverified_legacy", state)
 
 if __name__ == "__main__":
     unittest.main()

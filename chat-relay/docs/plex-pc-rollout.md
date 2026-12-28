@@ -405,9 +405,13 @@ run_component_verifier 0 linux identity_only linux_unit "$TMP_DIR/server_identit
   --expect-json "$TMP_DIR/expect_server.json" --check-unit "$TMP_DIR/server_unit_pre.txt" --json
 
 # 2. Backup env file ONLY after BOTH pre-mutation unit identity checks passed.
-# Refuse same-second collision/overwrite using a unique suffix and noclobber.
+# Refuse same-second collision/overwrite or silent skip if backup path already exists.
 BACKUP_FILE="${ENV_FILE}.rollback.$(date -u +%Y%m%dT%H%M%SZ).$$"
-(set -o noclobber; umask 077; cp -p --no-clobber "$ENV_FILE" "$BACKUP_FILE")
+if [ -e "$BACKUP_FILE" ] || [ -L "$BACKUP_FILE" ]; then
+  echo "Backup destination already exists (refusing to overwrite or skip): $BACKUP_FILE" >&2
+  exit 1
+fi
+(set -o noclobber; umask 077; cat "$ENV_FILE" > "$BACKUP_FILE")
 test -f "$BACKUP_FILE" && test ! -L "$BACKUP_FILE" || { echo "Backup creation failed" >&2; exit 1; }
 chmod 0600 "$BACKUP_FILE"
 
@@ -637,23 +641,25 @@ try {
     )
     Write-Output $VerifyOut
 
-    # Fail closed on query errors; check IPv4 loopback, wildcard, and IPv6 bindings on port 8788.
+    # Fail closed on query errors; check ALL local addresses listening on port 8788.
     $AllListen = @(Get-NetTCPConnection -State Listen -ErrorAction Stop | Where-Object {
-      $_.LocalPort -eq 8788 -and $_.LocalAddress -in @("127.0.0.1", "0.0.0.0", "::1", "::")
+      $_.LocalPort -eq 8788
     })
     if ($AllListen.Count -gt 0) {
       throw "Port 8788 is still listening after stop (addr=$($AllListen[0].LocalAddress), PID=$($AllListen[0].OwningProcess))"
     }
 
-    # Explicit case-insensitive process absence proof (safe on null CommandLine; bounded PID count only).
+    # Explicit case-insensitive process absence proof; null/unreadable CommandLine is UNKNOWN (fail closed).
     $AllProcs = @(Get-CimInstance Win32_Process -ErrorAction Stop)
+    $UnknownProcs = @($AllProcs | Where-Object { $null -eq $_.CommandLine })
+    if ($UnknownProcs.Count -gt 0) {
+      throw "UNKNOWN process absence proof: $($UnknownProcs.Count) Win32_Process row(s) have null/unreadable CommandLine (fail closed)"
+    }
     $RunningProcs = @($AllProcs | Where-Object {
-      $null -ne $_.CommandLine -and (
-        $_.CommandLine.IndexOf($ServerScript, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -or
-        $_.CommandLine.IndexOf($WebhookScript, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -or
-        $_.CommandLine.IndexOf("relay_server.py", [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -or
-        $_.CommandLine.IndexOf("grokbot_webhook.py", [System.StringComparison]::OrdinalIgnoreCase) -ge 0
-      )
+      $_.CommandLine.IndexOf($ServerScript, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+      $_.CommandLine.IndexOf($WebhookScript, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+      $_.CommandLine.IndexOf("relay_server.py", [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+      $_.CommandLine.IndexOf("grokbot_webhook.py", [System.StringComparison]::OrdinalIgnoreCase) -ge 0
     })
     if ($RunningProcs.Count -gt 0) {
       $Pids = ($RunningProcs | ForEach-Object { $_.ProcessId }) -join ","
