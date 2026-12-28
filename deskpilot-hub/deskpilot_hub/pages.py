@@ -8,7 +8,8 @@ from urllib.parse import urlsplit
 
 _OAUTH_AUTHORIZE_CSP = (
     "default-src 'none'; style-src 'self'; script-src 'self'; "
-    "connect-src 'self'; base-uri 'none'; frame-ancestors 'none'"
+    "connect-src 'self'; img-src 'self'; font-src 'self'; "
+    "base-uri 'none'; frame-ancestors 'none'"
 )
 
 HTML_HEADERS = {
@@ -267,12 +268,12 @@ def sign_in_card(*, action: str, error: str | None = None, notice: str | None = 
     """
 
 
-def account_page(*, signed_in: bool, error: str | None = None, notice: str | None = None, passkeys: bool = False) -> str:
+def account_page(*, signed_in: bool, error: str | None = None, notice: str | None = None, passkeys: bool = False, next_path: str = "") -> str:
     if not signed_in:
         scripts = ("/static/hub.js",)
         if passkeys:
             scripts = ("/static/webauthn.js", "/static/hub.js")
-        return _page("Owner account", _quick_nav() + sign_in_card(action="/account", error=error, notice=notice, passkeys=passkeys), scripts=scripts)
+        return _page("Owner account", _quick_nav() + sign_in_card(action="/account", error=error, notice=notice, passkeys=passkeys, next_path=next_path), scripts=scripts)
     return account_dashboard_page(error=error, notice=notice)
 
 

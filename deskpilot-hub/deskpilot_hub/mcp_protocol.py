@@ -296,10 +296,11 @@ class McpSessionStore:
 
 
 class McpDispatcher:
-    def __init__(self, registry: TargetRegistry, audit: AuditLog, elevated: ElevatedStore | None = None):
+    def __init__(self, registry: TargetRegistry, audit: AuditLog, elevated: ElevatedStore | None = None, last_seen=None):
         self.registry = registry
         self.audit = audit
         self.elevated = elevated
+        self.last_seen = last_seen
         self.sessions = McpSessionStore()
 
     def handle_rpc(self, message: object, session_id: str | None) -> tuple[dict | None, str | None, int]:
@@ -406,7 +407,7 @@ class McpDispatcher:
                 raise HubError("UNKNOWN_ARGUMENT_FIELD")
             targets = []
             for target in self.registry.list_targets():
-                health = probe_health(target)
+                health = probe_health(target, self.last_seen)
                 targets.append(target.public_view(reachable=bool(health.get("reachable")), health=health))
             return {"targets": targets}
         if name == "deskpilot_target_health":
@@ -414,7 +415,7 @@ class McpDispatcher:
             if extra or "target" not in arguments:
                 raise HubError("MALFORMED_ARGUMENTS")
             target = self.registry.get(arguments["target"])
-            health = probe_health(target)
+            health = probe_health(target, self.last_seen)
             if not target.enabled:
                 raise HubError("TARGET_DISABLED", status=403)
             if not health.get("reachable"):

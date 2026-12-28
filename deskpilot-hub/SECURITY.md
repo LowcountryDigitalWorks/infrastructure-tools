@@ -25,4 +25,4 @@ Unknown custom schemes (for example arbitrary `myapp://` callbacks) are rejected
 
 ## Content-Security-Policy
 
-Owner HTML uses external stylesheet `/static/hub.css` with `style-src 'self'` (no `'unsafe-inline'`).
+Owner HTML uses external stylesheet `/static/hub.css` with `style-src 'self'` (no `'unsafe-inline'`). The v0.4 console also allows `font-src 'self'` and `img-src 'self'` for bundled Manrope and same-origin assets. Theme boot uses a server-stamped `data-theme` attribute plus the external `/console/theme-boot.js` file.

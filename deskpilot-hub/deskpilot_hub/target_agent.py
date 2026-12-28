@@ -18,6 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import RLock
 
+from deskpilot_hub import __version__
 from deskpilot_hub.crypto_util import chmod_private_dir, require_private_file, write_private_file
 from deskpilot_hub.errors import HubError
 from deskpilot_hub.inspection_ops import allowlisted_socket_read, patch_queue_status
@@ -524,19 +525,24 @@ class TargetRuntime:
         presented = header[7:].strip()
         return hmac.compare_digest(presented, self.token)
 
-    def health(self) -> dict[str, str]:
+    def health(self, *, authenticated: bool = False) -> dict:
         if sys.platform.startswith("linux"):
             platform_name = "linux"
         elif _is_windows():
             platform_name = "windows"
         else:
             platform_name = sys.platform
-        return {
+        payload: dict = {
             "service": "deskpilot-target",
             "status": "ok",
             "host": _hostname(),
             "platform": platform_name,
+            "version": __version__,
+            "arch": platform.machine() or None,
         }
+        if authenticated:
+            payload["allowed_read_roots"] = [str(root) for root in self.allowed_read_roots]
+        return payload
 
     def call(self, tool: object, arguments: object) -> dict:
         if not isinstance(tool, str) or tool not in COMMANDER_OPERATIONS:
@@ -952,7 +958,8 @@ class TargetHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802
         if self.path.split("?", 1)[0] in {"/healthz", "/health"}:
-            self._send(200, self.server.runtime.health())
+            authenticated = self.server.runtime.authorized(self.headers.get("Authorization"))
+            self._send(200, self.server.runtime.health(authenticated=authenticated))
             return
         self._send(404, {"error": "not_found"})
 
