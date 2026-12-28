@@ -1,0 +1,14 @@
+{
+  "schema": "ldw.website-care-health.input.v1",
+  "client_id": "acme-bakery",
+  "client_name": "Acme Bakery",
+  "site_id": "www.acmebakery.example",
+  "observed_at": "2026-12-25T12:00:00Z",
+  "period": "weekly",
+  "tls_checks": [
+    {
+      "host": "www.acmebakery.example",
+      "expires_at": "2026-12-30T12:00:00Z"
+    }
+  ]
+}

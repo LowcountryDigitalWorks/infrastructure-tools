@@ -1,0 +1,37 @@
+name: Website Care health validation
+
+on:
+  pull_request:
+    paths:
+      - 'website-care-health/**'
+      - '.github/workflows/website-care-health-validation.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    defaults:
+      run:
+        working-directory: website-care-health
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Deterministic unit and fixture tests
+        env:
+          PYTHONPATH: .
+        run: python3 -m unittest discover -s tests -v
+      - name: CLI fixture smoke
+        env:
+          PYTHONPATH: .
+        run: |
+          python3 -m website_care_health \
+            --input fixtures/healthy.json \
+            --out-dir /tmp/website-care-health
+          test -f /tmp/website-care-health/health-report.json
+          test -f /tmp/website-care-health/health-summary.md
+          test -f /tmp/website-care-health/health-event.json

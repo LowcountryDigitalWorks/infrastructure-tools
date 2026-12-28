@@ -1,0 +1,24 @@
+{
+  "schema": "ldw.website-care-health.input.v1",
+  "client_id": "acme-bakery",
+  "client_name": "Acme Bakery",
+  "site_id": "www.acmebakery.example",
+  "observed_at": "2026-12-25T12:00:00Z",
+  "period": "weekly",
+  "http_probes": [
+    {
+      "url": "https://www.acmebakery.example/",
+      "status_code": 200,
+      "latency_ms": 180,
+      "baseline_latency_ms": 170
+    }
+  ],
+  "tls_checks": [
+    {
+      "host": "www.acmebakery.example",
+      "expires_at": "2027-01-10T12:00:00Z"
+    }
+  ],
+  "dns_snapshots": [],
+  "previous_alert_keys": []
+}

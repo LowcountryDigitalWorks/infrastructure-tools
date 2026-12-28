@@ -1,0 +1,31 @@
+{
+  "schema": "ldw.website-care-health.input.v1",
+  "client_id": "acme-bakery",
+  "client_name": "Acme Bakery",
+  "site_id": "www.acmebakery.example",
+  "observed_at": "2026-12-25T12:00:00Z",
+  "period": "weekly",
+  "dns_snapshots": [
+    {
+      "domain": "acmebakery.example",
+      "previous": {
+        "A": ["203.0.113.10"],
+        "AAAA": [],
+        "CNAME": [],
+        "MX": ["10 mail.acmebakery.example"],
+        "TXT": ["v=spf1 include:_spf.acmebakery.example -all"],
+        "SPF": "v=spf1 include:_spf.acmebakery.example -all",
+        "DMARC": "v=DMARC1; p=reject; rua=mailto:dmarc@acmebakery.example"
+      },
+      "current": {
+        "A": ["203.0.113.99"],
+        "AAAA": [],
+        "CNAME": [],
+        "MX": ["10 mail.acmebakery.example"],
+        "TXT": ["v=spf1 include:_spf.acmebakery.example -all"],
+        "SPF": "v=spf1 include:_spf.acmebakery.example -all",
+        "DMARC": "v=DMARC1; p=reject; rua=mailto:dmarc@acmebakery.example"
+      }
+    }
+  ]
+}
