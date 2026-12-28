@@ -110,33 +110,118 @@ DispatchFn = Callable[[dict[str, Any]], str | None]
 ProofProviderFn = Callable[[str, str, dict[str, Any]], AdmissionProof | None]
 
 
-def _check_safe_existing_file(target: Path, *, error_code: str) -> os.stat_result | None:
-    """Fail closed on symlinks, non-regular files, or loose POSIX permissions."""
+def _file_identity(st: os.stat_result | None) -> tuple[int, int] | None:
+    if st is None:
+        return None
+    return (st.st_dev, st.st_ino)
+
+
+def _check_safe_parent_chain(
+    target: Path,
+    *,
+    error_code: str,
+    expected_uid: int | None = None,
+) -> None:
+    """Walk the entire absolute parent directory chain fail-closed.
+
+    - Rejects any symlink or non-directory anywhere in the ancestor chain.
+    - On POSIX, requires the immediate parent directory to match ``expected_uid``
+      (defaults to ``os.geteuid()``) and be owner-private (``mode & 0o077 == 0``).
+    - On POSIX, rejects any ancestor directory that is group/world-writable
+      without the sticky bit.
+    """
+    abs_target = Path(os.path.abspath(os.fspath(target)))
+    parent = abs_target.parent
+    uid = expected_uid if (expected_uid is not None or os.name != "posix") else os.geteuid()
+    # Walk from immediate parent up to filesystem root without following symlinks.
+    curr = parent
+    is_immediate = True
+    while True:
+        try:
+            st = os.lstat(curr)
+        except OSError as exc:
+            raise RelayError(400, error_code) from exc
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise RelayError(400, error_code)
+        if os.name == "posix":
+            mode = stat.S_IMODE(st.st_mode)
+            if is_immediate:
+                if uid is not None and st.st_uid != uid:
+                    raise RelayError(400, error_code)
+                if mode & 0o077:
+                    raise RelayError(400, error_code)
+            else:
+                if (mode & 0o022) and not (mode & stat.S_ISVTX):
+                    raise RelayError(400, error_code)
+        is_immediate = False
+        nxt = curr.parent
+        if nxt == curr:
+            break
+        curr = nxt
+
+
+def _check_safe_existing_file(
+    target: Path,
+    *,
+    error_code: str,
+    expected_uid: int | None = None,
+    require_exact_0600: bool = True,
+) -> os.stat_result | None:
+    """Fail closed on symlinks, non-regular files, wrong owner, or non-0600 POSIX mode."""
+    _check_safe_parent_chain(target, error_code=error_code, expected_uid=expected_uid)
     try:
         st = os.lstat(target)
     except FileNotFoundError:
         return None
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
         raise RelayError(400, error_code)
-    if os.name == "posix" and (stat.S_IMODE(st.st_mode) & 0o077):
-        raise RelayError(400, error_code)
+    if os.name == "posix":
+        uid = expected_uid if expected_uid is not None else os.geteuid()
+        if st.st_uid != uid:
+            raise RelayError(400, error_code)
+        mode = stat.S_IMODE(st.st_mode)
+        if require_exact_0600:
+            if mode != 0o600:
+                raise RelayError(400, error_code)
+        elif mode & 0o077:
+            raise RelayError(400, error_code)
     return st
 
 
-def validate_store_path(path: Path, *, code: str) -> Path:
+def validate_store_path(
+    path: Path,
+    *,
+    code: str,
+    expected_uid: int | None = None,
+) -> Path:
     """Validate an explicit correlation or admission store path fail-closed."""
     if not str(path).strip():
         raise RelayError(400, code)
-    _check_safe_existing_file(path, error_code=code)
+    _check_safe_existing_file(
+        path,
+        error_code=code,
+        expected_uid=expected_uid,
+        require_exact_0600=True,
+    )
     return path
 
 
-def read_secret_file(path: str | Path, *, error_code: str = "INVALID_SECRET_FILE") -> str:
-    """Read a single secret from a regular, non-symlink, POSIX 0600 file."""
+def read_secret_file(
+    path: str | Path,
+    *,
+    error_code: str = "INVALID_SECRET_FILE",
+    expected_uid: int | None = None,
+) -> str:
+    """Read a single secret from a regular, non-symlink, owner-matched exact POSIX 0600 file."""
     target = Path(path)
     if not str(target).strip():
         raise RelayError(400, error_code)
-    _check_safe_existing_file(target, error_code=error_code)
+    _check_safe_existing_file(
+        target,
+        error_code=error_code,
+        expected_uid=expected_uid,
+        require_exact_0600=True,
+    )
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
         fd = os.open(str(target), flags)
@@ -146,8 +231,12 @@ def read_secret_file(path: str | Path, *, error_code: str = "INVALID_SECRET_FILE
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise RelayError(400, error_code)
-        if os.name == "posix" and (stat.S_IMODE(st.st_mode) & 0o077):
-            raise RelayError(400, error_code)
+        if os.name == "posix":
+            uid = expected_uid if expected_uid is not None else os.geteuid()
+            if st.st_uid != uid:
+                raise RelayError(400, error_code)
+            if stat.S_IMODE(st.st_mode) != 0o600:
+                raise RelayError(400, error_code)
         chunks: list[bytes] = []
         remaining = _MAX_SECRET_FILE_BYTES + 1
         while remaining > 0:
@@ -183,6 +272,7 @@ def provision_secret_file(path: str | Path, *, nbytes: int = 32) -> Path:
         raise RelayError(400, "INVALID_SECRET_FILE")
     if target.parent and not target.parent.exists():
         raise RelayError(400, "INVALID_SECRET_FILE")
+    _check_safe_parent_chain(target, error_code="INVALID_SECRET_FILE")
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     try:
         fd = os.open(str(target), flags, 0o600)
@@ -204,7 +294,7 @@ def provision_secret_file(path: str | Path, *, nbytes: int = 32) -> Path:
     return target
 
 
-def _load_distinct_secret(
+def _load_distinct_secret_with_id(
     env: Mapping[str, str],
     *,
     file_key: str,
@@ -212,7 +302,7 @@ def _load_distinct_secret(
     missing_code: str,
     file_error_code: str = "INVALID_SECRET_FILE",
     required: bool = True,
-) -> str | None:
+) -> tuple[str | None, tuple[int, int] | None]:
     file_raw = env.get(file_key, "").strip()
     inline_raw = ""
     for vk in value_keys:
@@ -223,12 +313,18 @@ def _load_distinct_secret(
     if file_raw and inline_raw:
         raise RelayError(400, "AMBIGUOUS_SECRET_SOURCE")
     if file_raw:
-        return read_secret_file(file_raw, error_code=file_error_code)
+        val = read_secret_file(file_raw, error_code=file_error_code)
+        st = _check_safe_existing_file(
+            Path(file_raw),
+            error_code=file_error_code,
+            require_exact_0600=True,
+        )
+        return val, _file_identity(st)
     if inline_raw:
-        return inline_raw
+        return inline_raw, None
     if required:
         raise RelayError(400, missing_code)
-    return None
+    return None, None
 
 
 def _truncate_digest(digest: str | None) -> str | None:
@@ -434,6 +530,7 @@ class ReceiverEndpointConfig:
     reconciliation_secret: str | None = None
     dispatcher_mode: str = "none"
     dispatcher_allowlist: tuple[str, ...] = ()
+    dispatcher_adapter_id: str | None = None
 
     def __post_init__(self) -> None:
         if type(self.hmac_secret) is not str or not self.hmac_secret:
@@ -465,6 +562,14 @@ class ReceiverEndpointConfig:
         validate_store_path(self.admission_path, code="INVALID_ADMISSION_PATH")
         if self.correlation_path.resolve(strict=False) == self.admission_path.resolve(strict=False):
             raise RelayError(400, "STORE_PATH_OVERLAP_REFUSED")
+        corr_id = _file_identity(
+            _check_safe_existing_file(self.correlation_path, error_code="INVALID_CORRELATION_PATH")
+        )
+        adm_id = _file_identity(
+            _check_safe_existing_file(self.admission_path, error_code="INVALID_ADMISSION_PATH")
+        )
+        if corr_id is not None and adm_id is not None and corr_id == adm_id:
+            raise RelayError(400, "STORE_PATH_OVERLAP_REFUSED")
         master_bytes = bytes(self.admission_master_secret)
         hmac_bytes = self.hmac_secret.encode("utf-8")
         if hmac.compare_digest(hmac_bytes, master_bytes):
@@ -484,6 +589,22 @@ class ReceiverEndpointConfig:
                 raise RelayError(400, "RECONCILIATION_SECRET_REUSE_REFUSED")
         if type(self.dispatcher_mode) is not str or self.dispatcher_mode not in ALLOWED_DISPATCHER_MODES:
             raise RelayError(400, "INVALID_DISPATCHER_MODE")
+        if not isinstance(self.dispatcher_allowlist, tuple):
+            raise RelayError(400, "INVALID_DISPATCHER_ALLOWLIST")
+        for adapter in self.dispatcher_allowlist:
+            if type(adapter) is not str or not adapter.strip():
+                raise RelayError(400, "INVALID_DISPATCHER_ALLOWLIST")
+            non_empty_id(adapter, "INVALID_DISPATCHER_ALLOWLIST")
+        if self.dispatcher_mode == "pinned":
+            if not self.dispatcher_allowlist:
+                raise RelayError(400, "DISPATCHER_ALLOWLIST_REQUIRED")
+            if self.dispatcher_adapter_id is None or type(self.dispatcher_adapter_id) is not str or not self.dispatcher_adapter_id.strip():
+                raise RelayError(400, "DISPATCHER_ADAPTER_REQUIRED")
+            non_empty_id(self.dispatcher_adapter_id, "DISPATCHER_ADAPTER_REQUIRED")
+            if self.dispatcher_adapter_id not in self.dispatcher_allowlist:
+                raise RelayError(400, "DISPATCHER_ADAPTER_NOT_ALLOWLISTED")
+        elif self.dispatcher_adapter_id is not None:
+            raise RelayError(400, "DISPATCHER_MODE_CONFLICT")
 
     def __repr__(self) -> str:
         return (
@@ -510,7 +631,7 @@ class ReceiverEndpointConfig:
         enabled_override: bool | None = None,
     ) -> "ReceiverEndpointConfig":
         """Build validated config from an env mapping (fail-closed defaults)."""
-        hmac_secret = _load_distinct_secret(
+        hmac_secret, hmac_id = _load_distinct_secret_with_id(
             env,
             file_key="CREWSTEW_RECEIVER_HMAC_SECRET_FILE",
             value_keys=("CREWSTEW_RECEIVER_HMAC_SECRET", "GROKBOT_WEBHOOK_HMAC_SECRET"),
@@ -520,7 +641,7 @@ class ReceiverEndpointConfig:
         )
         assert hmac_secret is not None
 
-        raw_master = _load_distinct_secret(
+        raw_master, master_id = _load_distinct_secret_with_id(
             env,
             file_key="CREWSTEW_ADMISSION_MASTER_SECRET_FILE",
             value_keys=("CREWSTEW_ADMISSION_MASTER_SECRET",),
@@ -531,7 +652,7 @@ class ReceiverEndpointConfig:
         assert raw_master is not None
         admission_master_secret = raw_master.encode("utf-8")
 
-        reconciliation_secret = _load_distinct_secret(
+        reconciliation_secret, rec_id = _load_distinct_secret_with_id(
             env,
             file_key="CREWSTEW_RECONCILIATION_SECRET_FILE",
             value_keys=("CREWSTEW_RECONCILIATION_SECRET",),
@@ -546,6 +667,21 @@ class ReceiverEndpointConfig:
             raise RelayError(400, "MISSING_CORRELATION_PATH")
         if not adm_raw:
             raise RelayError(400, "MISSING_ADMISSION_PATH")
+
+        secret_ids = [ident for ident in (hmac_id, master_id, rec_id) if ident is not None]
+        if len(secret_ids) != len(set(secret_ids)):
+            raise RelayError(400, "SECRET_FILE_ALIAS_REFUSED")
+        corr_st_id = _file_identity(
+            _check_safe_existing_file(Path(corr_raw), error_code="INVALID_CORRELATION_PATH")
+        )
+        adm_st_id = _file_identity(
+            _check_safe_existing_file(Path(adm_raw), error_code="INVALID_ADMISSION_PATH")
+        )
+        store_ids = [ident for ident in (corr_st_id, adm_st_id) if ident is not None]
+        if len(store_ids) != len(set(store_ids)):
+            raise RelayError(400, "STORE_PATH_OVERLAP_REFUSED")
+        if set(secret_ids) & set(store_ids):
+            raise RelayError(400, "FILE_IDENTITY_COLLISION_REFUSED")
 
         host = env.get("CREWSTEW_RECEIVER_HOST", "").strip() or DEFAULT_BIND_HOST
         port = _parse_bounded_int(
@@ -589,6 +725,8 @@ class ReceiverEndpointConfig:
         dispatcher_allowlist = tuple(
             item.strip() for item in raw_allowlist.split(",") if item.strip()
         )
+        raw_adapter_id = env.get("CREWSTEW_DISPATCHER_ADAPTER_ID", "").strip()
+        dispatcher_adapter_id = raw_adapter_id or None
 
         return cls(
             hmac_secret=hmac_secret,
@@ -609,6 +747,7 @@ class ReceiverEndpointConfig:
             reconciliation_secret=reconciliation_secret,
             dispatcher_mode=dispatcher_mode,
             dispatcher_allowlist=dispatcher_allowlist,
+            dispatcher_adapter_id=dispatcher_adapter_id,
         )
 
     @classmethod
@@ -640,6 +779,7 @@ class ReceiverEndpointService:
         correlation_store: ReceiverCorrelationStore | None = None,
         admission_authority: AdmissionAuthority | None = None,
         dispatch_fn: DispatchFn | None = None,
+        dispatch_adapter_id: str | None = None,
         proof_provider: ProofProviderFn | None = None,
         reconciliation_secret: str | None = None,
         allow_delivery_secret_fallback: bool = False,
@@ -647,7 +787,35 @@ class ReceiverEndpointService:
     ) -> None:
         self.config = config
         self._clock: Callable[[], float] = clock or time.time
-        self._dispatch_fn = dispatch_fn
+        self._dispatcher_allowlist: tuple[str, ...] = tuple(config.dispatcher_allowlist)
+        if config.dispatcher_mode in ("none", "poll_only"):
+            if dispatch_fn is not None or dispatch_adapter_id is not None:
+                raise RelayError(400, "DISPATCHER_MODE_CONFLICT")
+            self._dispatch_fn: DispatchFn | None = None
+            self._dispatcher_adapter_id: str | None = None
+        else:
+            # config.dispatcher_mode == "pinned"
+            if dispatch_fn is None or not callable(dispatch_fn):
+                raise RelayError(400, "DISPATCHER_REQUIRED")
+            effective_adapter = (
+                dispatch_adapter_id
+                if dispatch_adapter_id is not None
+                else config.dispatcher_adapter_id
+            )
+            if (
+                config.dispatcher_adapter_id is not None
+                and dispatch_adapter_id is not None
+                and dispatch_adapter_id != config.dispatcher_adapter_id
+            ):
+                raise RelayError(400, "DISPATCHER_ADAPTER_MISMATCH")
+            if (
+                effective_adapter is None
+                or type(effective_adapter) is not str
+                or effective_adapter not in self._dispatcher_allowlist
+            ):
+                raise RelayError(400, "DISPATCHER_ADAPTER_NOT_ALLOWLISTED")
+            self._dispatch_fn = dispatch_fn
+            self._dispatcher_adapter_id = effective_adapter
         self._proof_provider = proof_provider
         if type(allow_delivery_secret_fallback) is not bool:
             raise RelayError(400, "INVALID_RECONCILIATION_SECRET")
@@ -802,7 +970,11 @@ class ReceiverEndpointService:
             "reconciliationKeyScope": self._reconciliation_key_scope or "UNCONFIGURED",
             "dispatcherStatus": (
                 "PINNED"
-                if self._dispatch_fn is not None
+                if (
+                    self.config.dispatcher_mode == "pinned"
+                    and self._dispatch_fn is not None
+                    and self._dispatcher_adapter_id in self._dispatcher_allowlist
+                )
                 else ("POLL_ONLY" if self.config.dispatcher_mode == "poll_only" else "NO_DISPATCHER")
             ),
             "counters": counters,
@@ -911,7 +1083,11 @@ class ReceiverEndpointService:
 
             dispatch_outcome: str | None = None
             reply_delivered = False
-            if self._dispatch_fn is not None:
+            if (
+                self.config.dispatcher_mode == "pinned"
+                and self._dispatch_fn is not None
+                and self._dispatcher_adapter_id in self._dispatcher_allowlist
+            ):
                 receipt = self.correlation_store.advance_stage(event_id, STAGE_ACK)
                 receipt = self.correlation_store.advance_stage(event_id, STAGE_START)
                 try:
@@ -1161,6 +1337,7 @@ def create_receiver_server(
     correlation_store: ReceiverCorrelationStore | None = None,
     admission_authority: AdmissionAuthority | None = None,
     dispatch_fn: DispatchFn | None = None,
+    dispatch_adapter_id: str | None = None,
     proof_provider: ProofProviderFn | None = None,
     reconciliation_secret: str | None = None,
     allow_delivery_secret_fallback: bool = False,
@@ -1172,6 +1349,7 @@ def create_receiver_server(
         correlation_store=correlation_store,
         admission_authority=admission_authority,
         dispatch_fn=dispatch_fn,
+        dispatch_adapter_id=dispatch_adapter_id,
         proof_provider=proof_provider,
         reconciliation_secret=reconciliation_secret,
         allow_delivery_secret_fallback=allow_delivery_secret_fallback,
