@@ -40,6 +40,8 @@ DESTRUCTIVE_ANNOTATIONS = {
     "openWorldHint": False,
 }
 READ_ONLY_TOOLS = frozenset({
+    "deskpilot_patch_queue_status",
+    "deskpilot_allowlisted_socket_read",
     "deskpilot_list_targets",
     "deskpilot_target_health",
     "deskpilot_hosts_list",
@@ -72,7 +74,8 @@ HUB_TOOLS = (
         "description": (
             "Dispatch a closed Commander/DeskPilot operation to a named target. "
             "Allowed operations: hosts_list, session_open, session_close, fs_read, "
-            "fs_write, run_fixed_canary, process_read. File operations use rel_path."
+            "fs_write, run_fixed_canary, process_read, patch_queue_status, "
+            "allowlisted_socket_read. File operations use rel_path."
         ),
         "inputSchema": {
             "type": "object",
@@ -144,17 +147,76 @@ def _proxy_tool(operation: str) -> dict[str, Any]:
         "target": {"type": "string"},
         "arguments": {"type": "object"},
     }
-    if operation in {"fs_read", "fs_write"}:
-        properties["arguments"] = {
+    argument_schema: dict[str, Any] | None = None
+    if operation == "fs_read":
+        argument_schema = {
+            "type": "object",
+            "properties": {"rel_path": {"type": "string"}},
+            "required": ["rel_path"],
+        }
+    elif operation == "fs_write":
+        argument_schema = {
             "type": "object",
             "properties": {
                 "rel_path": {"type": "string"},
                 "value": {"type": "string"},
             },
+            "required": ["rel_path", "value"],
         }
+    elif operation == "session_close":
+        argument_schema = {
+            "type": "object",
+            "properties": {"session_id": {"type": "string"}},
+            "required": ["session_id"],
+        }
+    elif operation == "process_read":
+        argument_schema = {
+            "type": "object",
+            "properties": {
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 50,
+                    "description": "Maximum rows to return (default 12). Result is a sample sorted by rss_kb desc.",
+                },
+            },
+        }
+    elif operation == "patch_queue_status":
+        argument_schema = {
+            "type": "object",
+            "properties": {
+                "bucket": {"type": "string", "enum": ["all", "done", "failed"]},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 50},
+            },
+            "additionalProperties": False,
+        }
+    elif operation == "allowlisted_socket_read":
+        argument_schema = {
+            "type": "object",
+            "properties": {
+                "process": {"type": "string", "enum": ["all", "deskpilot", "crewstew"]},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 32},
+            },
+            "additionalProperties": False,
+        }
+    if argument_schema is not None:
+        properties["arguments"] = argument_schema
+    descriptions = {
+        "patch_queue_status": (
+            "Read-only summary of done/failed patch-queue receipts on the allowlisted patch host "
+            "(pc-office-2023). Fixed configured queue root; returns counts, bounded receipt metadata, "
+            "sha256 and allowlisted status/digest fields. Never returns receipt contents or accepts paths."
+        ),
+        "allowlisted_socket_read": (
+            "Bounded read-only listening-socket and process identity readback on ldw-beats-01, "
+            "restricted to CrewStew/DeskPilot processes. Raw command lines are never returned."
+        ),
+    }
     return {
         "name": name,
-        "description": f"Proxy Commander operation {operation} to a named target over Tailscale.",
+        "description": descriptions.get(
+            operation, f"Proxy Commander operation {operation} to a named target over Tailscale."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": properties,

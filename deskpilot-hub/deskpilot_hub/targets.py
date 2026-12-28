@@ -23,6 +23,8 @@ COMMANDER_OPERATIONS = frozenset({
     "fs_write",
     "run_fixed_canary",
     "process_read",
+    "patch_queue_status",
+    "allowlisted_socket_read",
 })
 WRITE_OPERATIONS = frozenset({
     "fs_write",
@@ -42,6 +44,12 @@ FORBIDDEN_ARG_KEYS = frozenset({
     "path",
     "token",
     "authorization",
+})
+POLICY_DENIAL_CODES = frozenset({
+    "WRITE_NOT_AUTHORIZED",
+    "OPERATION_NOT_AVAILABLE_ON_TARGET",
+    "PROCESS_NOT_ALLOWLISTED",
+    "TARGET_CAPABILITY_MISSING",
 })
 MAX_REMOTE_BYTES = 65536
 REMOTE_TIMEOUT_SECONDS = 4.0
@@ -63,6 +71,7 @@ class Target:
             "tailscale_host": self.tailscale_host,
             "enabled": self.enabled,
             "capabilities": list(self.capabilities),
+            "write_enabled": "write" in self.capabilities,
         }
         if reachable is not None:
             view["reachable"] = reachable
@@ -236,8 +245,9 @@ def remote_request(target: Target, method: str, path: str, body: dict | None = N
         except (UnicodeDecodeError, json.JSONDecodeError):
             denied = {}
         code = denied.get("error") if isinstance(denied, dict) else None
-        if code == "WRITE_NOT_AUTHORIZED":
-            raise HubError("WRITE_NOT_AUTHORIZED", status=403)
+        if isinstance(code, str) and code in POLICY_DENIAL_CODES:
+            # Policy denial is distinct from an authentication failure.
+            raise HubError(code, status=403)
         raise HubError("TARGET_UNAUTHORIZED", status=403)
     if response.status >= 500 or response.status == 0:
         raise HubError("TARGET_OFFLINE", status=503)

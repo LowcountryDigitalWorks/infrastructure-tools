@@ -20,7 +20,10 @@ from threading import RLock
 
 from deskpilot_hub.crypto_util import chmod_private_dir, require_private_file, write_private_file
 from deskpilot_hub.errors import HubError
+from deskpilot_hub.inspection_ops import allowlisted_socket_read, patch_queue_status
 from deskpilot_hub.targets import COMMANDER_OPERATIONS, WRITE_OPERATIONS
+
+MAX_PROCESS_LIMIT = 50
 
 MAX_BODY = 65536
 MAX_FILE_BYTES = 65536
@@ -137,7 +140,7 @@ def _linux_process_summary() -> list[dict[str, object]]:
                 cpu = 0
         rows.append({"pid": int(entry.name), "name": name[:64], "rss_kb": rss_kb, "cpu_ticks": cpu})
     rows.sort(key=lambda item: (int(item["rss_kb"]), int(item["cpu_ticks"])), reverse=True)
-    return rows[:MAX_PROCESSES]
+    return rows
 
 
 def _windows_process_summary() -> list[dict[str, object]]:
@@ -163,15 +166,16 @@ def _windows_process_summary() -> list[dict[str, object]]:
         if not pid_text.isdigit():
             continue
         rss_kb = int(mem_text) if mem_text.isdigit() else 0
-        rows.append({"pid": int(pid_text), "name": name, "rss_kb": rss_kb, "cpu_ticks": 0})
+        # tasklist does not report CPU time; report unmeasured instead of a misleading 0.
+        rows.append({"pid": int(pid_text), "name": name, "rss_kb": rss_kb, "cpu_ticks": None, "cpu_measured": False})
     rows.sort(key=lambda item: int(item["rss_kb"]), reverse=True)
-    return rows[:MAX_PROCESSES]
+    return rows
 
 
-def _process_summary() -> list[dict[str, object]]:
+def _process_summary(limit: int = MAX_PROCESSES) -> list[dict[str, object]]:
     if _is_windows():
-        return _windows_process_summary()
-    return _linux_process_summary()
+        return _windows_process_summary()[:limit]
+    return _linux_process_summary()[:limit]
 
 
 def _memory_summary() -> dict[str, int]:
@@ -310,8 +314,10 @@ class TargetRuntime:
             return {"state": "SESSION_OPEN", "session_id": sid, "host": _hostname()}
         if tool == "session_close":
             sid = arguments.get("session_id")
+            if not isinstance(sid, str) or not sid:
+                raise HubError("INVALID_ARGUMENT")
             with self._lock:
-                if not isinstance(sid, str) or sid not in self._sessions:
+                if sid not in self._sessions:
                     raise HubError("SESSION_NOT_OPEN")
                 self._sessions.pop(sid, None)
             return {"state": "SESSION_CLOSED", "session_id": sid}
@@ -325,7 +331,22 @@ class TargetRuntime:
                 "timestamp": int(time.time()),
             }
         if tool == "process_read":
-            return {"state": "PROCESS_READ", "processes": _process_summary()}
+            limit = arguments.get("limit", MAX_PROCESSES)
+            if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1 or limit > MAX_PROCESS_LIMIT:
+                raise HubError("INVALID_ARGUMENT")
+            rows = _process_summary(limit)
+            return {
+                "state": "PROCESS_READ",
+                "processes": rows,
+                "limit": limit,
+                "sample": True,
+                "sort": "rss_kb desc, cpu_ticks desc",
+                "cpu_measured": not _is_windows(),
+            }
+        if tool == "patch_queue_status":
+            return patch_queue_status(arguments, _hostname())
+        if tool == "allowlisted_socket_read":
+            return allowlisted_socket_read(arguments, _hostname())
         if tool == "fs_read":
             path = _jail_path(self.sandbox_dir, arguments.get("rel_path"))
             if not path.is_file():
@@ -514,7 +535,11 @@ class TargetHandler(BaseHTTPRequestHandler):
         if not self.server.runtime.authorized(self.headers.get("Authorization")):
             self._send(401, {"error": "unauthorized"})
             return
-        length = int(self.headers.get("Content-Length") or "0")
+        try:
+            length = int(self.headers.get("Content-Length") or "0")
+        except ValueError:
+            self._send(400, {"error": "MALFORMED_CONTENT_LENGTH"})
+            return
         if length < 0 or length > MAX_BODY:
             self._send(413, {"error": "REQUEST_TOO_LARGE"})
             return
