@@ -13,6 +13,7 @@ import pytest
 from deskpilot_hub import __version__
 from deskpilot_hub.cli import build_parser, init_owner
 from deskpilot_hub.config import load_config
+from deskpilot_hub.crypto_util import write_private_file
 from deskpilot_hub.elevated import ElevatedStore
 from deskpilot_hub.errors import HubError
 from deskpilot_hub.target_agent import TargetHttpServer, TargetRuntime, _redact_text
@@ -35,7 +36,7 @@ def test_allowed_read_files_exact_and_stat_hash_read_tail(tmp_path):
     diag_dir.mkdir()
     target_file = diag_dir / "samples.jsonl"
     payload = '{"seq":1,"ok":true}\n{"seq":2,"ok":true}\n{"seq":3,"ok":true}\n'
-    target_file.write_text(payload, encoding="utf-8")
+    target_file.write_bytes(payload.encode("utf-8"))
     sibling = diag_dir / "other.jsonl"
     sibling.write_text("do-not-read\n", encoding="utf-8")
 
@@ -259,8 +260,7 @@ def test_per_target_capability_advertisement_and_probe_health(tmp_path):
     thread.start()
     try:
         tok_file = tmp_path / "tok.txt"
-        tok_file.write_text("secret-target-token\n", encoding="utf-8")
-        tok_file.chmod(0o600)
+        write_private_file(tok_file, "secret-target-token\n")
         target = Target(
             name="synthetic-host",
             tailscale_host="127.0.0.1",
