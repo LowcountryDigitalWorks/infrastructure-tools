@@ -42,7 +42,7 @@ export function AppShell() {
             );
           })}
         </nav>
-        <p className="rail-muted">Owner console · v0.4.0</p>
+        <p className="rail-muted">Owner console · v0.4.1</p>
       </aside>
       <div className="main-col">
         <header className="header">

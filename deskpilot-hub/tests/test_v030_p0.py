@@ -228,6 +228,12 @@ def test_docker_and_tailscale_summaries_omit_secrets(tmp_path, monkeypatch):
                     "nodekey:OFFLINE": {"Online": False},
                 },
             }))
+        if argv[:3] in (["tailscale", "serve", "status"], ["tailscale", "funnel", "status"]):
+            # 0.4.1: check=tailscale_status includes sanitized Serve/Funnel mapping summaries.
+            return Result(json.dumps({
+                "TCP": {"443": {"HTTPS": True}},
+                "Web": {"ldw-beats-01.tailnet.ts.net:443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:8085"}}}},
+            }))
         raise AssertionError(argv)
 
     monkeypatch.setattr("deskpilot_hub.target_agent.subprocess.run", fake_run)
@@ -243,6 +249,8 @@ def test_docker_and_tailscale_summaries_omit_secrets(tmp_path, monkeypatch):
     assert "SECRETKEY" not in dumped
     assert "PEERSECRET" not in dumped
     assert "nodekey" not in dumped
+    serve_maps = tailscale["tailscale"]["serve"]["mappings"]
+    assert any(m["path"] == "/" and m["target"] == "http://127.0.0.1:8085" for m in serve_maps)
 
     def missing(argv, **kwargs):
         raise FileNotFoundError(argv[0])

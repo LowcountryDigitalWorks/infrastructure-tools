@@ -51,7 +51,14 @@ POLICY_DENIAL_CODES = frozenset({
     "PROCESS_NOT_ALLOWLISTED",
     "TARGET_CAPABILITY_MISSING",
 })
-MAX_REMOTE_BYTES = 65536
+# extended_fs_read advertises up to 65,536 raw bytes. The target JSON-encodes that payload with
+# ensure_ascii escaping, where one raw byte can expand to at most 6 bytes (\u00XX for control
+# bytes or U+FFFD replacement characters), plus envelope metadata. Size the hub ceiling to fit a
+# worst-case full 65,536-byte read so the advertised limit is actually deliverable.
+MAX_EXTENDED_READ_BYTES = 65536
+MAX_JSON_ESCAPE_EXPANSION = 6
+MAX_REMOTE_ENVELOPE_BYTES = 65536
+MAX_REMOTE_BYTES = MAX_EXTENDED_READ_BYTES * MAX_JSON_ESCAPE_EXPANSION + MAX_REMOTE_ENVELOPE_BYTES
 REMOTE_TIMEOUT_SECONDS = 4.0
 
 

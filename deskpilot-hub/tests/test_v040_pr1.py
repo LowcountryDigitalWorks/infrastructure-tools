@@ -149,7 +149,7 @@ def test_owner_fleet_forwards_health_fields_and_records_last_seen(hub, tmp_path)
         assert online["status"] == "online"
         assert online["platform"] in {"linux", "windows"}
         assert online["host"]
-        assert online["version"] == "0.4.0"
+        assert online["version"] == "0.4.1"
         assert online["arch"]
         assert online["allowed_read_roots"] == [str(allowed)]
         assert isinstance(online["last_seen"], int)
@@ -187,7 +187,7 @@ def test_unauthenticated_target_health_omits_roots(tmp_path):
         payload = json.loads(response.read().decode("utf-8"))
         conn.close()
         assert response.status == 200
-        assert payload["version"] == "0.4.0"
+        assert payload["version"] == "0.4.1"
         assert payload["platform"] in {"linux", "windows"}
         assert "allowed_read_roots" not in payload
     finally:

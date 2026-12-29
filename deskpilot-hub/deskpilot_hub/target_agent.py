@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import csv
+import errno
 from datetime import datetime, timezone
 import fnmatch
 import hashlib
@@ -72,6 +73,102 @@ SECRET_TEXT_PATTERNS = (
         r'\1[REDACTED]',
     ),
 )
+# Matches a quoted JSON key followed by ':' (value handled separately).
+_JSON_KEY_COLON_RE = re.compile(
+    r'(?P<key>"(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.)*\')(?P<sep>\s*:\s*)'
+)
+
+
+def _json_value_end(text: str, start: int) -> int:
+    """Return the index just past the JSON value that begins at start (tolerant of truncation)."""
+    n = len(text)
+    if start >= n:
+        return n
+    ch = text[start]
+    if ch in "\"'":
+        j = start + 1
+        while j < n:
+            if text[j] == "\\":
+                j += 2
+                continue
+            if text[j] == ch:
+                return j + 1
+            j += 1
+        return n
+    if ch in "{[":
+        depth = 0
+        j = start
+        quote: str | None = None
+        while j < n:
+            c = text[j]
+            if quote is not None:
+                if c == "\\":
+                    j += 2
+                    continue
+                if c == quote:
+                    quote = None
+            elif c in "\"'":
+                quote = c
+            elif c in "{[":
+                depth += 1
+            elif c in "}]":
+                depth -= 1
+                if depth <= 0:
+                    return j + 1
+            j += 1
+        return n
+    j = start
+    while j < n and text[j] not in ",}]\r\n\t ":
+        j += 1
+    return j
+
+
+def _redact_json_text(text: str) -> str:
+    """Redact values of sensitive keys in JSON-like text, including truncated previews."""
+    out: list[str] = []
+    pos = 0
+    for match in _JSON_KEY_COLON_RE.finditer(text):
+        if match.start() < pos:
+            continue
+        key = match.group("key")[1:-1]
+        if not SECRET_KEY_RE.search(key):
+            continue
+        value_start = match.end()
+        value_end = _json_value_end(text, value_start)
+        out.append(text[pos:value_start])
+        out.append('"[REDACTED]"')
+        pos = value_end
+    out.append(text[pos:])
+    return "".join(out)
+
+
+# Unquoted key=value / key: value forms (non-JSON previews), e.g. authentication=...
+_SENSITIVE_ASSIGNMENT_RE = re.compile(
+    r'''(?i)(?P<keysep>\b(?:authentication|authorization|auth[_-]?token|access[_-]?token|refresh[_-]?token)\b\s*[:=]\s*"?)(?!\[REDACTED\])([^\s,;"'&}\]]+)'''
+)
+
+
+def _redact_preview(decoded: str) -> str:
+    """Redact a raw body preview identically to structured JSON redaction.
+
+    When the preview is complete JSON, derive it from the same _redact_json pass used
+    for json_fields. Always also apply key/value and pattern redaction so truncated or
+    non-JSON previews cannot leak values under sensitive keys such as "authentication".
+    """
+    text = decoded
+    stripped = decoded.strip()
+    if stripped[:1] in "{[":
+        try:
+            parsed = json.loads(stripped)
+        except json.JSONDecodeError:
+            parsed = None
+        if isinstance(parsed, (dict, list)):
+            text = json.dumps(_redact_json(parsed), separators=(",", ":"))
+    text = _redact_json_text(text)
+    text = _SENSITIVE_ASSIGNMENT_RE.sub(lambda m: m.group("keysep") + "[REDACTED]", text)
+    return _redact_text(text)
+
+
 DIAGNOSTIC_CHECKS = (
     "summary",
     "docker_status",
@@ -270,10 +367,90 @@ def _run_fixed(argv: list[str], timeout: float = 4.0) -> subprocess.CompletedPro
         return None
 
 
+DOCKER_UNAVAILABLE_HINTS = {
+    "binary_not_found": (
+        "The docker CLI was not found on this target service's PATH. Docker may still be installed "
+        "elsewhere or used by another account; this does not prove Docker is absent."
+    ),
+    "permission_denied": (
+        "The docker CLI is present, but this target service account cannot access the Docker daemon "
+        "(permission denied). DeskPilot does not request or grant Docker socket access; container health "
+        "can be checked indirectly with the allowlisted local health probe."
+    ),
+    "daemon_unreachable": (
+        "The docker CLI ran, but the Docker daemon could not be reached (daemon stopped or socket unavailable)."
+    ),
+    "command_timeout": "The read-only docker status command timed out.",
+    "error": "The read-only docker status command failed for an unclassified reason.",
+}
+
+
+def _run_fixed_classified(
+    argv: list[str], timeout: float = 4.0
+) -> tuple[subprocess.CompletedProcess[str] | None, str | None]:
+    """Run a fixed argv and classify launch failures instead of collapsing them to None."""
+    try:
+        return (
+            subprocess.run(
+                argv,
+                capture_output=True,
+                text=True,
+                shell=False,
+                timeout=timeout,
+                check=False,
+            ),
+            None,
+        )
+    except subprocess.TimeoutExpired:
+        return None, "command_timeout"
+    except FileNotFoundError:
+        return None, "binary_not_found"
+    except PermissionError:
+        return None, "permission_denied"
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            return None, "binary_not_found"
+        if exc.errno in {errno.EACCES, errno.EPERM}:
+            return None, "permission_denied"
+        return None, "error"
+
+
+def _classify_docker_failure(completed: subprocess.CompletedProcess[str]) -> str:
+    text = ((completed.stderr or "") + "\n" + (completed.stdout or "")).lower()
+    if "permission denied" in text or "access is denied" in text or "access denied" in text:
+        return "permission_denied"
+    if (
+        "cannot connect to the docker daemon" in text
+        or "is the docker daemon running" in text
+        or "error during connect" in text
+        or "connection refused" in text
+        or "docker daemon" in text
+        or "pipe" in text and "docker" in text
+    ):
+        return "daemon_unreachable"
+    if "executable file not found" in text or "command not found" in text or "is not recognized" in text:
+        return "binary_not_found"
+    return "error"
+
+
+def _docker_unavailable(reason: str) -> dict[str, object]:
+    if reason not in DOCKER_UNAVAILABLE_HINTS:
+        reason = "error"
+    return {
+        "available": False,
+        "reason": reason,
+        "hint": DOCKER_UNAVAILABLE_HINTS[reason],
+        "containers": [],
+        "count": 0,
+    }
+
+
 def _docker_status(*, include_inspect: bool = False) -> dict[str, object]:
-    completed = _run_fixed(["docker", "ps", "--format", "json"])
-    if completed is None or completed.returncode != 0:
-        return {"available": False, "containers": [], "count": 0}
+    completed, launch_failure = _run_fixed_classified(["docker", "ps", "--format", "json"])
+    if completed is None:
+        return _docker_unavailable(launch_failure or "error")
+    if completed.returncode != 0:
+        return _docker_unavailable(_classify_docker_failure(completed))
     containers: list[dict[str, object]] = []
     raw = completed.stdout or ""
     rows: list[object] = []
@@ -367,6 +544,107 @@ def _docker_logs(arguments: dict) -> dict[str, object]:
     }
 
 
+MAX_SERVE_MAPPINGS = 32
+_SAFE_PROXY_RE = re.compile(r"^[A-Za-z0-9._:/\[\]+-]{1,200}$")
+
+
+def _safe_proxy_target(value: object) -> str:
+    if not isinstance(value, str) or not value:
+        return ""
+    from urllib.parse import urlsplit, urlunsplit
+    if "://" in value:
+        try:
+            parsed = urlsplit(value)
+        except ValueError:
+            return "[omitted]"
+        host = parsed.hostname or ""
+        netloc = host + (f":{parsed.port}" if parsed.port else "")
+        value = urlunsplit((parsed.scheme, netloc, parsed.path, "", ""))
+    else:
+        value = value.split("?", 1)[0].split("#", 1)[0]
+    if not _SAFE_PROXY_RE.match(value) or SECRET_KEY_RE.search(value):
+        return "[omitted]"
+    return value[:200]
+
+
+def _summarize_serve_config(parsed: object) -> dict[str, object]:
+    """Reduce a tailscale serve/funnel status JSON to sanitized path -> proxy mappings."""
+    if not isinstance(parsed, dict):
+        return {"available": True, "configured": False, "mappings": [], "mapping_count": 0}
+    allow_funnel = parsed.get("AllowFunnel") if isinstance(parsed.get("AllowFunnel"), dict) else {}
+    mappings: list[dict[str, object]] = []
+    web = parsed.get("Web") if isinstance(parsed.get("Web"), dict) else {}
+    for host_port, server in sorted(web.items(), key=lambda kv: str(kv[0])):
+        if not isinstance(server, dict):
+            continue
+        handlers = server.get("Handlers") if isinstance(server.get("Handlers"), dict) else {}
+        for path, handler in sorted(handlers.items(), key=lambda kv: str(kv[0])):
+            if not isinstance(handler, dict):
+                continue
+            if handler.get("Proxy"):
+                kind, target = "proxy", _safe_proxy_target(handler.get("Proxy"))
+            elif handler.get("Path"):
+                kind, target = "file", _safe_proxy_target(handler.get("Path"))
+            elif "Text" in handler:
+                kind, target = "text", ""
+            else:
+                kind, target = "other", ""
+            mappings.append({
+                "host_port": str(host_port)[:300],
+                "path": str(path)[:200],
+                "handler": kind,
+                "target": target,
+                "funnel_enabled": bool(allow_funnel.get(host_port) is True),
+            })
+    tcp = parsed.get("TCP") if isinstance(parsed.get("TCP"), dict) else {}
+    for port, handler in sorted(tcp.items(), key=lambda kv: str(kv[0])):
+        if not isinstance(handler, dict):
+            continue
+        if handler.get("TCPForward"):
+            kind, target = "tcp_forward", _safe_proxy_target(handler.get("TCPForward"))
+        elif handler.get("HTTPS") is True:
+            kind, target = "https", ""
+        elif handler.get("HTTP") is True:
+            kind, target = "http", ""
+        else:
+            kind, target = "tcp", ""
+        mappings.append({
+            "host_port": str(port)[:16],
+            "path": "",
+            "handler": kind,
+            "target": target,
+            "funnel_enabled": False,
+        })
+    services = parsed.get("Services") if isinstance(parsed.get("Services"), dict) else {}
+    truncated = len(mappings) > MAX_SERVE_MAPPINGS
+    return {
+        "available": True,
+        "configured": bool(mappings or services),
+        "mappings": mappings[:MAX_SERVE_MAPPINGS],
+        "mapping_count": len(mappings),
+        "truncated": truncated,
+        "service_count": len(services),
+    }
+
+
+def _tailscale_serve_summary(argv: list[str]) -> dict[str, object]:
+    completed, launch_failure = _run_fixed_classified(argv, timeout=3.0)
+    if completed is None:
+        return {"available": False, "reason": launch_failure or "error"}
+    if completed.returncode != 0:
+        return {"available": False, "reason": "command_failed"}
+    raw = (completed.stdout or "").strip()
+    if not raw or raw == "null":
+        return {"available": True, "configured": False, "mappings": [], "mapping_count": 0}
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return {"available": False, "reason": "invalid_json"}
+    if parsed is None:
+        return {"available": True, "configured": False, "mappings": [], "mapping_count": 0}
+    return _summarize_serve_config(parsed)
+
+
 def _tailscale_status(*, include_serve_funnel: bool = False) -> dict[str, object]:
     completed = _run_fixed(["tailscale", "status", "--json"])
     if completed is None or completed.returncode != 0:
@@ -398,8 +676,8 @@ def _tailscale_status(*, include_serve_funnel: bool = False) -> dict[str, object
         "peer_online_count": online,
         **(
             {
-                "serve": _tailscale_sub_json(["tailscale", "serve", "status", "--json"]),
-                "funnel": _tailscale_sub_json(["tailscale", "funnel", "status", "--json"]),
+                "serve": _tailscale_serve_summary(["tailscale", "serve", "status", "--json"]),
+                "funnel": _tailscale_serve_summary(["tailscale", "funnel", "status", "--json"]),
             }
             if include_serve_funnel
             else {}
@@ -540,7 +818,147 @@ def _location_is_loopback(location: str, base_host: str) -> bool:
     return hostname in LOOPBACK_HTTP_HOSTS
 
 
+TAILSCALE_ULA = ipaddress.ip_network("fd7a:115c:a1e0::/48")
+TAILNET_DNS_SUFFIX = ".ts.net"
+TAILNET_HOST_RE = re.compile(r"^(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+ts\.net$")
+TAILNET_HTTPS_TIMEOUT_SECONDS = 5.0
+
+
+def _normalize_tailnet_https_url(raw: str) -> str:
+    from urllib.parse import urlsplit
+    try:
+        parsed = urlsplit(raw.strip())
+        port = parsed.port
+    except ValueError:
+        raise HubError("INVALID_ALLOWED_HEALTH_URL", "allowed-health-urls https entry is malformed.", status=500) from None
+    if parsed.username or parsed.password or parsed.query or parsed.fragment:
+        raise HubError(
+            "INVALID_ALLOWED_HEALTH_URL",
+            "allowed-health-urls https entries must not contain credentials, query strings, or fragments.",
+            status=500,
+        )
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if not TAILNET_HOST_RE.match(host):
+        raise HubError(
+            "INVALID_ALLOWED_HEALTH_URL",
+            "allowed-health-urls https entries must be private tailnet hosts ending in .ts.net.",
+            status=500,
+        )
+    path = parsed.path or "/"
+    if not path.startswith("/") or path.startswith("//") or any(ch in path for ch in ("\r", "\n", "\\", " ")):
+        raise HubError("INVALID_ALLOWED_HEALTH_URL", "allowed-health-urls path is invalid.", status=500)
+    if port is None:
+        port = 443
+    if not 1 <= port <= 65535:
+        raise HubError("INVALID_ALLOWED_HEALTH_URL", "allowed-health-urls port is invalid.", status=500)
+    return f"https://{host}:{port}{path}"
+
+
+def _is_tailnet_address(value: str) -> bool:
+    try:
+        addr = ipaddress.ip_address(value.split("%", 1)[0])
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return addr in TAILSCALE_CGNAT or addr in TAILSCALE_ULA
+
+
+def _resolve_tailnet_addresses(host: str, port: int) -> list[str]:
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError:
+        return []
+    out: list[str] = []
+    for info in infos:
+        ip = str(info[4][0])
+        if ip not in out:
+            out.append(ip)
+    return out
+
+
+class _PinnedHTTPSConnection(__import__("http.client").client.HTTPSConnection):
+    """HTTPS connection pinned to a pre-validated tailnet IP with full TLS verification."""
+
+    def __init__(self, tls_host: str, pinned_ip: str, port: int, timeout: float):
+        import ssl
+        context = ssl.create_default_context()  # CERT_REQUIRED + check_hostname; never disabled.
+        super().__init__(tls_host, port, timeout=timeout, context=context)
+        self._pinned_ip = pinned_ip
+
+    def connect(self) -> None:
+        sock = socket.create_connection((self._pinned_ip, self.port), self.timeout)
+        self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+
+
+def _tailnet_https_probe(canonical_url: str) -> dict[str, object]:
+    import ssl
+    from urllib.parse import urlsplit
+    parsed = urlsplit(canonical_url)
+    host = parsed.hostname or ""
+    port = parsed.port or 443
+    path = parsed.path or "/"
+    base: dict[str, object] = {
+        "state": "TAILNET_HTTPS_HEALTH_PROBE",
+        "scheme": "https",
+        "tailnet_host": host,
+        "port": port,
+        "http_path": path,
+        "tls_verified": False,
+        "redirect_followed": False,
+    }
+    addresses = _resolve_tailnet_addresses(host, port)
+    if not addresses:
+        return {**base, "reachable": False, "reason": "dns_resolution_failed", "http_status": None, "snippet": ""}
+    if not all(_is_tailnet_address(ip) for ip in addresses):
+        raise _diag_hint(
+            "TAILNET_ADDRESS_REFUSED",
+            "Tailnet health host did not resolve exclusively to private Tailscale addresses (100.64.0.0/10 or fd7a:115c:a1e0::/48); public Funnel/ingress addresses are refused.",
+            403,
+        )
+    started = time.perf_counter()
+    conn = _PinnedHTTPSConnection(host, addresses[0], port, TAILNET_HTTPS_TIMEOUT_SECONDS)
+    try:
+        conn.request("GET", path, headers={"Host": host if port == 443 else f"{host}:{port}", "User-Agent": "deskpilot-target", "Accept": "*/*"})
+        response = conn.getresponse()
+        raw = response.read(MAX_HTTP_PREVIEW + 1)
+        status = int(response.status)
+    except ssl.SSLError:
+        latency_ms = int((time.perf_counter() - started) * 1000)
+        return {**base, "reachable": False, "reason": "tls_verification_failed", "http_status": None, "latency_ms": latency_ms, "snippet": ""}
+    except OSError:
+        latency_ms = int((time.perf_counter() - started) * 1000)
+        return {**base, "reachable": False, "reason": "connect_failed", "http_status": None, "latency_ms": latency_ms, "snippet": ""}
+    finally:
+        conn.close()
+    latency_ms = int((time.perf_counter() - started) * 1000)
+    preview = raw[:MAX_HTTP_PREVIEW]
+    decoded = preview.decode("utf-8", errors="replace")
+    json_fields = None
+    try:
+        parsed_json = json.loads(decoded)
+        if isinstance(parsed_json, dict):
+            json_fields = _redact_json(parsed_json)
+    except json.JSONDecodeError:
+        parsed_json = None
+    result: dict[str, object] = {
+        **base,
+        "reachable": True,
+        "tls_verified": True,
+        "http_status": status,
+        "latency_ms": latency_ms,
+        "snippet": _redact_preview(decoded),
+        "truncated": len(raw) > MAX_HTTP_PREVIEW,
+    }
+    if json_fields is not None:
+        result["json_fields"] = json_fields
+    return result
+
+
 def _normalize_health_url(raw: str) -> str:
+    if isinstance(raw, str) and raw.strip().lower().startswith("https://"):
+        # Explicit private tailnet HTTPS health URLs only; validated again (fail-closed) at probe time.
+        return _normalize_tailnet_https_url(raw)
     host, port, path = _parse_local_http_target({"url": raw})
     return f"http://{host}:{port}{path}"
 
@@ -562,6 +980,29 @@ def _local_http_check(
     effective_args = dict(arguments)
     if require_allowlist and effective_args.get("url") is None and effective_args.get("port") is None and len(allowed_urls) == 1:
         effective_args["url"] = allowed_urls[0]
+    requested_url = effective_args.get("url")
+    if isinstance(requested_url, str) and requested_url.strip().lower().startswith("https://"):
+        if not require_allowlist:
+            raise _diag_hint(
+                "NON_LOCAL_HTTP_REFUSED",
+                "HTTPS health probes are only available via check=local_health_probe for explicitly allowlisted private tailnet URLs.",
+                403,
+            )
+        try:
+            canonical_https = _normalize_tailnet_https_url(requested_url)
+        except HubError:
+            raise _diag_hint(
+                "NON_LOCAL_HTTP_REFUSED",
+                "HTTPS health probes are limited to explicitly allowlisted private tailnet https://<host>.ts.net URLs.",
+                403,
+            ) from None
+        if canonical_https not in allowed_urls:
+            raise _diag_hint(
+                "HEALTH_URL_NOT_ALLOWLISTED",
+                "Requested tailnet HTTPS URL is not in this target's configured --allowed-health-urls.",
+                403,
+            )
+        return _tailnet_https_probe(canonical_https)
     host, port, path = _parse_local_http_target(effective_args)
     canonical_url = f"http://{host}:{port}{path}"
     if allowed_urls and canonical_url not in allowed_urls:
@@ -613,7 +1054,7 @@ def _local_http_check(
         "http_path": path,
         "http_status": status,
         "latency_ms": latency_ms,
-        "snippet": _redact_text(decoded),
+        "snippet": _redact_preview(decoded),
         "truncated": len(raw) > MAX_HTTP_PREVIEW,
         "redirect_followed": False,
     }
@@ -1041,7 +1482,11 @@ class TargetRuntime:
                 "local_health_probes": probes,
             }
         if check == "tailscale_status":
-            return {"state": "TAILSCALE_STATUS", "host": _hostname(), "tailscale": _tailscale_status()}
+            return {
+                "state": "TAILSCALE_STATUS",
+                "host": _hostname(),
+                "tailscale": _tailscale_status(include_serve_funnel=True),
+            }
         disk = shutil.disk_usage(self.sandbox_dir)
         disk_view = {
             "total_bytes": int(disk.total),
