@@ -1,10 +1,22 @@
 """Offline tests using a disposable, entirely fictional bare repository."""
+import json
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 
-from check import verify
+from check import unique, verify
+
+
+class Catalog(unittest.TestCase):
+    def test_published_counts(self):
+        root = Path(__file__).parent
+        manifest = json.loads((root / "manifest.json").read_text(encoding="utf8"), object_pairs_hook=unique)
+        roles = manifest["roles"]
+        assigned = [skill for skills in roles.values() for skill in skills]
+        self.assertEqual((len(roles), len(assigned), len(set(assigned))), (13, 39, 39))
+        self.assertIn(f"across {len(roles)} roles", (root / "README.md").read_text(encoding="utf8"))
+        self.assertEqual(len(set(manifest["quarantine"])), 78)
 
 
 class TestPin(unittest.TestCase):

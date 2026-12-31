@@ -17,7 +17,7 @@ Use a path outside this checkout in place of `../../../../pe-review.git` when wo
 
 ## Compatibility and overlap
 
-The [map](manifest.json) assigns every pack:skill exactly once across 14 roles. All 39 are manual text references with zero additional permissions.
+The [map](manifest.json) assigns every pack:skill exactly once across 13 roles. All 39 are manual text references with zero additional permissions.
 
 | Area | Fit and limits |
 | --- | --- |
