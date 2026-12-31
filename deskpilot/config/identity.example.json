@@ -1,0 +1,37 @@
+{
+  "default_provider": "google",
+  "identity_providers": [
+    {
+      "id": "google",
+      "kind": "google_oidc",
+      "client_id_env": "DESKPILOT_GOOGLE_CLIENT_ID",
+      "client_secret_env": "DESKPILOT_GOOGLE_CLIENT_SECRET",
+      "redirect_uris": [
+        "https://deskpilot.example.test/auth/callback/google"
+      ],
+      "allowed_domains": ["lowcountrydigitalworks.com"],
+      "allowed_emails": ["owner@example.test"]
+    },
+    {
+      "id": "github",
+      "kind": "github_oauth",
+      "client_id_env": "DESKPILOT_GITHUB_CLIENT_ID",
+      "client_secret_env": "DESKPILOT_GITHUB_CLIENT_SECRET",
+      "redirect_uris": [
+        "https://deskpilot.example.test/auth/callback/github"
+      ],
+      "allowed_emails": ["dev@example.test"]
+    },
+    {
+      "id": "sso",
+      "kind": "generic_oidc",
+      "client_id_env": "DESKPILOT_OIDC_CLIENT_ID",
+      "client_secret_env": "DESKPILOT_OIDC_CLIENT_SECRET",
+      "issuer": "https://idp.example.test",
+      "redirect_uris": [
+        "https://deskpilot.example.test/auth/callback/sso"
+      ],
+      "allowed_domains": ["example.test"]
+    }
+  ]
+}
