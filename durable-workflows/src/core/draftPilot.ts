@@ -1,41 +1,74 @@
-import { collect, type Plan, type Route, type Source } from "./draftReplay";
-import { record, reserve, type Store } from "./draftLedger";
+import {
+  collect,
+  type Plan,
+  type Route,
+  type Source,
+  type Binding,
+} from "./draftReplay";
+import {
+  record,
+  reserveAndStart,
+  type Store,
+  type GrantCheck,
+} from "./draftLedger";
 
-// No network binding. Only pass trusted adapter results here. The caller owns the route
-// reservation, source authorization, authentication and independent readback.
-export interface Pilot {
+// Synthetic only. The adapter must authenticate returned bindings independently.
+export interface Pilot extends GrantCheck {
   store: Store;
-  clock: () => number;
   source: Source;
   route: Route;
+  destination: string;
   fire: (request: {
     key: string;
     instructions: string;
     data: string;
     route: Route;
-  }) => Promise<{ status: number; run: string | null }>;
+    destination: string;
+  }) => Promise<{ status: number; run: string | null; binding?: Binding }>;
 }
 export async function draft(plan: Plan, prior: string, p: Pilot) {
+  const { store, clock, authority, destination, fire, source } = p;
   const scope = structuredClone(plan);
   const route = structuredClone(p.route);
+  const admitted = clock();
   const { key, instructions, data } = await collect(
     scope,
-    p.clock(),
+    admitted,
     prior,
-    p.source,
+    source,
   );
   const bytes = new TextEncoder().encode(JSON.stringify([instructions, data]));
   const digest = await crypto.subtle.digest("SHA-256", bytes);
   const fingerprint = Array.from(new Uint8Array(digest), (x) =>
     x.toString(16).padStart(2, "0"),
   ).join("");
-  const gate = await reserve(p.store, key, fingerprint, route, p.clock());
-  if (gate !== "dispatch") return gate;
-  // A crash or ambiguous POST leaves the unique intent reserved for reconciliation.
-  const ack = await p.fire({ key, instructions, data, route });
+  const request = {
+    key,
+    instructions,
+    data,
+    route: structuredClone(route),
+    destination,
+  };
+  const result = await reserveAndStart(
+    store,
+    key,
+    route,
+    fingerprint,
+    destination,
+    admitted,
+    { clock, authority },
+    () => fire(request),
+  );
+  if (typeof result === "string") return result;
+  const { ack } = result;
   if (![200, 202].includes(ack.status) || !ack.run) return "reconcile";
-  await record(p.store, key, { type: "accepted", run: ack.run });
-  return "reconcile";
+  if (!ack.binding) return "ack-conflict";
+  const changed = await record(store, key, {
+    type: "accepted",
+    run: ack.run,
+    binding: ack.binding,
+  });
+  return changed === 1 ? "reconcile" : "ack-conflict";
 }
 
 export interface MemoryRef {

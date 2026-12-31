@@ -179,9 +179,14 @@ export async function collect(
     count: records.length,
   };
 }
-export interface Route {
+export interface Binding {
   provider: string;
   model: string;
+  executor: string;
+  routeId: string;
+  reservationId: string;
+}
+export interface Route extends Binding {
   admission: "included" | "metered" | "unknown";
   expires: number;
   remaining: number | null;
@@ -189,8 +194,19 @@ export interface Route {
 }
 export function eligible(route: Route, now: number) {
   return (
-    !!route.provider?.trim() &&
-    !!route.model?.trim() &&
+    [
+      route.provider,
+      route.model,
+      route.executor,
+      route.routeId,
+      route.reservationId,
+    ].every(
+      (s) =>
+        typeof s === "string" &&
+        s.length > 0 &&
+        s.trim() === s &&
+        s.length <= 512,
+    ) &&
     route.admission === "included" &&
     route.paidFallback === false &&
     Number.isSafeInteger(route.expires) &&

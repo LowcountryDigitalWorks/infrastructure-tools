@@ -35,12 +35,17 @@ function open(path = ":memory:") {
 }
 const route: Route = {
   provider: "synthetic",
+  routeId: "route-1",
+  executor: "test-worker",
+  reservationId: "lease-1",
   model: "fixture",
   admission: "included",
   remaining: 1,
   expires: 400,
   paidFallback: false,
 };
+const destination = "artifact-42";
+const authority = () => route;
 const row = { id: "op-1", rev: "1", arrival: 100, detail: "fictional intake" };
 const plan = labIntake(
   { operation_ref: "op-1", account: "example", service: "site" },
@@ -53,13 +58,19 @@ const read: Pilot["source"] = async (_source, cursor) => ({
   next: null,
   rows: [row],
 });
-const ack = { type: "accepted" as const, run: "run-1" };
-const done = { type: "done" as const, run: "run-1", version: "v1" };
+const ack = { binding: route, type: "accepted" as const, run: "run-1" };
+const done = {
+  binding: route,
+  type: "done" as const,
+  run: "run-1",
+  version: "v1",
+};
 const proof = {
   type: "readback" as const,
   run: "run-1",
   version: "v1",
-  destination: key,
+  binding: route,
+  destination,
 };
 test("one draft under a race, status and matching readback required after a restart", async () => {
   const dir = mkdtempSync(join(tmpdir(), "draft-pilot-"));
@@ -69,11 +80,13 @@ test("one draft under a race, status and matching readback required after a rest
     const pilot: Pilot = {
       store: db.store,
       clock: () => 201,
+      destination,
+      authority,
       source: read,
       route,
       fire: async () => {
         starts++;
-        return { status: 202, run: "run-1" };
+        return { status: 202, run: "run-1", binding: route };
       },
     };
     await Promise.all([
@@ -115,6 +128,8 @@ test.each(["timeout", "held", "duplicate"])(
       const pilot: Pilot = {
         store: db.store,
         clock: () => 201,
+        destination,
+        authority,
         source: read,
         route,
         fire: async () => {
@@ -128,7 +143,7 @@ test.each(["timeout", "held", "duplicate"])(
       else expect(await draft(plan, "prior", pilot)).toBe("reconcile");
       expect(await draft(plan, "prior", pilot)).toBe("reconcile");
       expect(starts).toBe(1);
-      expect((await db.store.get(key))?.state).toBe("reserved");
+      expect((await db.store.get(key))?.state).toBe("dispatching");
     } finally {
       db.close();
     }
@@ -137,13 +152,23 @@ test.each(["timeout", "held", "duplicate"])(
 test("a stop requires independent release, including a late run ID", async () => {
   const { store, close } = open();
   try {
-    await reserve(store, key, "abc", route, 201);
+    const pilot = {
+      store,
+      route,
+      destination,
+      authority,
+      clock: () => 201,
+      source: read,
+      fire: async () => ({ status: 202, run: null }),
+    };
+    await draft(plan, "prior", pilot);
     await record(store, key, { type: "stop-requested" });
     await record(store, key, ack);
     expect(await record(store, key, done)).toBe(0);
     expect(
       await record(store, key, {
         type: "stopped",
+        binding: route,
         run: "run-1",
         released: false,
       }),
@@ -152,11 +177,12 @@ test("a stop requires independent release, including a late run ID", async () =>
     expect(
       await record(store, key, {
         type: "stopped",
+        binding: route,
         run: "run-1",
         released: true,
       }),
     ).toBe(1);
-    expect(await reserve(store, key, "abc", route, 201)).toBe("reconcile");
+    expect(await draft(plan, "prior", pilot)).toBe("stopped");
   } finally {
     close();
   }
@@ -175,6 +201,8 @@ test("closed route defaults and attempts", async () => {
       const pilot: Pilot = {
         store: db.store,
         clock: () => 201,
+        destination,
+        authority,
         source: read,
         route: { ...route, ...change },
         fire: async () => {
@@ -283,4 +311,202 @@ test("reference memory excludes unrelated scopes, expired and conflicting facts"
     ]),
   ).toEqual([a]);
   expect(() => fetch([a, { ...a, version: "b" }])).toThrow("conflicting");
+});
+
+test.each([
+  "stop",
+  "expiry",
+  "late-expiry",
+  "quota",
+  "changed-grant",
+  "changed-model",
+  "metered",
+  "backwards-clock",
+  "revoked",
+])("no start when %s wins at a store boundary", async (mode) => {
+  const db = open();
+  let starts = 0,
+    now = 201;
+  let current: Route | null = route;
+  const store: Store = {
+    get: db.store.get,
+    async change(sql, args) {
+      const n = await db.store.change(sql, args);
+      if (n === 1 && sql.startsWith("INSERT")) {
+        if (mode === "stop")
+          expect(await record(db.store, key, { type: "stop-requested" })).toBe(
+            1,
+          );
+        if (mode === "expiry") now = route.expires;
+        if (mode === "quota") current = { ...route, remaining: 0 };
+        if (mode === "metered") current = { ...route, admission: "metered" };
+        if (mode === "backwards-clock") now = 200;
+        if (mode === "revoked") current = null;
+        if (mode === "changed-model") current = { ...route, model: "fallback" };
+        if (mode === "changed-grant")
+          current = { ...route, reservationId: "new" };
+      }
+      if (
+        mode === "late-expiry" &&
+        sql.startsWith("UPDATE draft_attempts SET state='dispatching'")
+      )
+        now = route.expires;
+      return n;
+    },
+  };
+  try {
+    const pilot: Pilot = {
+      store,
+      clock: () => now,
+      authority: () => current,
+      destination,
+      source: read,
+      route,
+      fire: async () => {
+        starts++;
+        return { status: 202, run: null };
+      },
+    };
+    const outcome = mode === "stop" ? "stopped" : "refused";
+    expect(await draft(plan, "prior", pilot)).toBe(outcome);
+    expect(await record(store, key, ack)).toBe(0);
+    expect((await store.get(key))?.state).toBe(outcome);
+    now = 201;
+    current = route;
+    expect(await draft(plan, "prior", pilot)).toBe(outcome);
+    expect(starts).toBe(0);
+  } finally {
+    db.close();
+  }
+});
+test("a cancellation racing with dispatch CAS wins before admission", async () => {
+  const db = open();
+  try {
+    const store: Store = {
+      get: db.store.get,
+      async change(sql, args) {
+        if (sql.startsWith("UPDATE draft_attempts SET state='dispatching'"))
+          await record(db.store, key, { type: "stop-requested" });
+        return db.store.change(sql, args);
+      },
+    };
+    const pilot: Pilot = {
+      store,
+      clock: () => 201,
+      authority,
+      destination,
+      source: read,
+      route,
+      fire: async () => {
+        throw new Error("unexpected start");
+      },
+    };
+    expect(await draft(plan, "prior", pilot)).toBe("stopped");
+  } finally {
+    db.close();
+  }
+});
+test.each([
+  "provider",
+  "model",
+  "executor",
+  "routeId",
+  "reservationId",
+] as const)("an unbound %s cannot advance any receipt", async (field) => {
+  const { store, close } = open();
+  try {
+    let starts = 0;
+    const binding = { ...route, [field]: "different" };
+    const pilot: Pilot = {
+      store,
+      clock: () => 201,
+      authority,
+      destination,
+      source: read,
+      route,
+      fire: async () => {
+        starts++;
+        return { status: 202, run: "run-1", binding };
+      },
+    };
+    expect(await draft(plan, "prior", pilot)).toBe("ack-conflict");
+    expect(await draft(plan, "prior", pilot)).toBe("reconcile");
+    expect(starts).toBe(1);
+    expect((await store.get(key))?.run).toBeNull();
+    expect(await record(store, key, ack)).toBe(1);
+    expect(await record(store, key, { ...done, binding })).toBe(0);
+    expect(await record(store, key, done)).toBe(1);
+    expect(await record(store, key, { ...proof, binding })).toBe(0);
+    expect(await record(store, key, { ...proof, destination: key })).toBe(0);
+    expect(await record(store, key, proof)).toBe(1);
+  } finally {
+    close();
+  }
+});
+test("unique attempt grants and immutable destination", async () => {
+  const { store, close } = open();
+  try {
+    expect(await reserve(store, key, "a", route, 201, destination)).toBe(
+      "reserved",
+    );
+    expect(await reserve(store, "another", "b", route, 201, "other")).toBe(
+      "refused",
+    );
+    await expect(
+      reserve(store, key, "a", route, 201, "changed"),
+    ).rejects.toThrow("conflicting");
+    await expect(reserve(store, key, "a", route, 201, key)).rejects.toThrow(
+      "independent destination",
+    );
+    expect(await record(store, key, ack)).toBe(0);
+  } finally {
+    close();
+  }
+});
+test("a post-admission stop retains custody even if ack is delayed", async () => {
+  const { store, close } = open();
+  try {
+    let starts = 0;
+    const pilot: Pilot = {
+      store,
+      clock: () => 201,
+      authority,
+      destination,
+      source: read,
+      route,
+      fire: async () => {
+        starts++;
+        await record(store, key, { type: "stop-requested" });
+        return { status: 202, run: "run-1", binding: route };
+      },
+    };
+    expect(await draft(plan, "prior", pilot)).toBe("reconcile");
+    expect(await store.get(key)).toMatchObject({
+      run: "run-1",
+      state: "stopping",
+    });
+    expect(await draft(plan, "prior", pilot)).toBe("reconcile");
+    expect(starts).toBe(1);
+    expect(await record(store, key, done)).toBe(0);
+  } finally {
+    close();
+  }
+});
+test("a 202 with an ID but no independent binding never fabricates one", async () => {
+  const { store, close } = open();
+  try {
+    const pilot: Pilot = {
+      store,
+      clock: () => 201,
+      authority,
+      destination,
+      source: read,
+      route,
+      fire: async () => ({ status: 202, run: "run-1" }),
+    };
+    expect(await draft(plan, "prior", pilot)).toBe("ack-conflict");
+    expect((await store.get(key))?.run).toBeNull();
+  } finally {
+    close();
+  }
 });
