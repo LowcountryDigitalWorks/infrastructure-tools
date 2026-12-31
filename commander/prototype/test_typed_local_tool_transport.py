@@ -220,6 +220,16 @@ class TypedLocalToolTransportTests(unittest.TestCase):
         denied_again = self.harness.invoke("process_read", {})
         self.assertEqual(denied_again["reason"], "EXPIRED_OR_NOT_YET_VALID")
 
+    def test_expired_settled_session_close_revokes_without_restoring_authority(self):
+        opened = self.harness.invoke("session_open", {})
+        self.now[0] = 2_040.0
+        closed = self.harness.invoke("session_close", {"session_id": opened["session_id"]})
+        self.assertEqual(closed["state"], "REVOKED")
+        self.assertIsNone(self.harness._dispatcher.session_id)
+        self.assertEqual(self.harness.invoke("session_open", {})["reason"], "EXPIRED_OR_NOT_YET_VALID")
+        self.assertEqual(self.harness.invoke("run_fixed_canary", {"command_id": cid()})["reason"],
+                         "SESSION_NOT_OPEN")
+
     def test_neg_session_close_foreign_session_id_leaves_bound_session(self):
         opened = self.harness.invoke("session_open", {})
         sid = opened["session_id"]

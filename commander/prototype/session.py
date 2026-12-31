@@ -183,7 +183,7 @@ class SyntheticAgent:
             raise SessionRefused("INVALID_GRANT") from None
         return result
 
-    def _check(self, g: dict, operator: str) -> str:
+    def _check(self, g: dict, operator: str, *, teardown: bool = False) -> str:
         p = self._policy
         if g["issuer"] != ISSUER_ID or g["policy"] != p.policy_id:
             raise SessionRefused("WRONG_ISSUER_POLICY")
@@ -200,16 +200,20 @@ class SyntheticAgent:
         if g["max_commands"] != MAX_COMMANDS or not 0 < g["expires"] - g["issued"] <= p.max_ttl_seconds:
             raise SessionRefused("POLICY_REFUSED")
         now = int(self._clock())
-        if g["issued"] > now or now >= g["expires"]:
+        expired = now >= g["expires"]
+        # Teardown may identify an already-issued expired grant so a settled
+        # session can be revoked. It never restores open/execute authority.
+        if g["issued"] > now or (expired and not teardown):
             raise SessionRefused("EXPIRED_OR_NOT_YET_VALID")
         sid = uid(g["session_id"])
         if g["privilege"] == "FULL_ADMIN":
+            decision_now = g["expires"] - 1 if teardown and expired else now
             try:
                 decision = verify_decision(
                     g["owner_decision"], self._owner_public_key,
                     policy=p.policy_id, host=self._host, operator=operator,
                     epoch=self._epoch, requested_ttl=g["expires"] - g["issued"],
-                    now=now,
+                    now=decision_now,
                 )
             except OwnerDecisionRefused:
                 raise SessionRefused("OWNER_AUTH_NOT_PROVEN") from None
