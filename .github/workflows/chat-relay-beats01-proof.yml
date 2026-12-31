@@ -14,7 +14,7 @@ permissions:
 
 jobs:
   proof:
-    runs-on: [self-hosted, Linux, X64, ldw-beats-01]
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
