@@ -30,6 +30,8 @@ Upstream advertises SKILL.md support in Claude Code, Codex, Cursor, Gemini CLI, 
 
 ## Executable review boundary
 
+Inventory MATCH describes a pinned tree only. Selection independently refuses every quarantined path, even a correctly inventoried executable SKILL.md. Each role needs a nonempty list, each skill exactly one role and every selector an immutable commit object.
+
 The quarantine array lists paths including the 26 files under scripts/, the standalone work-humanizer check and eight root tools. Also held are TypeScript examples/templates (including live tests), SQL, HTML, workflow, plugin, MCP and agent configurations. An executable bit alone misses most scripts. Treat commands inside Markdown as inert too.
 
 - Python budget, reachability, text, hook and shell helpers can inspect local files, execute subprocesses or affect policy. Review before any use.

@@ -26,7 +26,8 @@ def verify(m, repo, revision, selection=()):
         raise ValueError
     if git(repo, "rev-parse", "--is-bare-repository") != "true":
         raise ValueError
-    if git(repo, "rev-parse", "--verify", revision + "^{tree}") != m["tree"]:
+    if (git(repo, "cat-file", "-t", revision) != "commit" or
+            git(repo, "rev-parse", "--verify", revision + "^{tree}") != m["tree"]):
         raise ValueError
 
     skills, quarantine = set(), set()
@@ -37,23 +38,31 @@ def verify(m, repo, revision, selection=()):
             raise ValueError
         if path.endswith("/SKILL.md"):
             pack, kind, name, _ = path.split("/")
-            if kind != "skills" or not re.fullmatch("[a-z-]+", name):
+            if kind != "skills" or not all(re.fullmatch("[a-z]+(-[a-z]+)*", x) for x in (pack, name)):
                 raise ValueError
             skills.add(pack + ":" + name)
         if mode == "100755" or Path(path).suffix not in (".md", ".png", ".txt") and path not in (
                 ".gitattributes", ".gitignore"):
             quarantine.add(path)
     roles = m["roles"]
+    if type(roles) is not dict or not all(
+            isinstance(role, str) and re.fullmatch("[a-z]+(-[a-z]+)*", role)
+            and type(group) is list and group and all(type(skill) is str for skill in group)
+            for role, group in roles.items()):
+        raise ValueError
     assigned = [skill for group in roles.values() for skill in group]
     if (len(skills) != 39 or len(assigned) != 39 or set(assigned) != skills or
             sorted(quarantine) != m["quarantine"]):
         raise ValueError
     if selection:
         role, skill = selection
-        if skill not in roles[role]:
+        if not isinstance(role, str) or skill not in roles.get(role, ()):
             raise ValueError
         pack, name = skill.split(":")
-        return f"{revision}:{pack}/skills/{name}/SKILL.md"
+        path = f"{pack}/skills/{name}/SKILL.md"
+        if path in quarantine:
+            raise ValueError
+        return f"{revision}:{path}"
     return "MATCH 39 references / no execution"
 
 
