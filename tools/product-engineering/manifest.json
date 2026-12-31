@@ -1,0 +1,155 @@
+{
+  "schema": "ldw.product-engineering.v1",
+  "upstream": "https://github.com/phuryn/product-engineering",
+  "commit": "4ab262f89183eb571e04ed7e46df9a743639fe8c",
+  "tree": "3d056841d8c20b16a61d85a94144c50caf9e956a",
+  "mode": "explicit-reference-only",
+  "permissions": [],
+  "roles": {
+    "agent-operations": [
+      "agent-harness:agent-instructions",
+      "agent-harness:flight-deck",
+      "agent-harness:handover",
+      "agent-harness:retro",
+      "agent-teams:delegation"
+    ],
+    "platform": [
+      "agent-harness:guardrail-hooks",
+      "agent-harness:windows-agent-shell",
+      "app-stack:environments",
+      "app-stack:uptime-monitoring"
+    ],
+    "quality": [
+      "ai-shipping:derive-tests",
+      "ai-shipping:test-harness",
+      "product:newcomer-check"
+    ],
+    "independent-reviewer": [
+      "ai-shipping:code-review",
+      "ai-shipping:independent-review",
+      "ai-shipping:intended-vs-implemented",
+      "ai-shipping:static-audit"
+    ],
+    "release-coordinator": [
+      "ai-shipping:release-gate",
+      "ai-shipping:ship-check",
+      "ai-shipping:shipping-artifacts"
+    ],
+    "technical-writer": [
+      "ai-shipping:document-app",
+      "work-humanizer:work-humanizer"
+    ],
+    "application": [
+      "app-stack:app-lifecycle",
+      "app-stack:clerk-production",
+      "app-stack:supabase-production",
+      "app-stack:transactional-email"
+    ],
+    "integrations": [
+      "app-stack:embedded-agents",
+      "app-stack:mcp-server"
+    ],
+    "security": [
+      "app-stack:saas-authorization"
+    ],
+    "privacy": [
+      "app-stack:legal-pages",
+      "app-stack:product-analytics"
+    ],
+    "design": [
+      "app-stack:ui-design"
+    ],
+    "product": [
+      "product:start-here",
+      "product:propose",
+      "product:value-proposition"
+    ],
+    "research": [
+      "product:beachhead-segment",
+      "product:competitor-analysis",
+      "product:growth-loops",
+      "product:market-segments",
+      "product:value-curve"
+    ]
+  },
+  "quarantine": [
+    ".claude-plugin/marketplace.json",
+    ".github/workflows/tests.yml",
+    "agent-harness/.claude-plugin/plugin.json",
+    "agent-harness/skills/agent-instructions/scripts/check_budgets.py",
+    "agent-harness/skills/agent-instructions/scripts/check_reachable.py",
+    "agent-harness/skills/flight-deck/assets/owner-page.html",
+    "agent-harness/skills/guardrail-hooks/scripts/block_wrong_identity.py",
+    "agent-harness/skills/guardrail-hooks/scripts/guard_one_way_doors.py",
+    "agent-harness/skills/guardrail-hooks/scripts/test_hooks.py",
+    "agent-harness/skills/handover/agents/openai.yaml",
+    "agent-harness/skills/retro/agents/openai.yaml",
+    "agent-harness/skills/windows-agent-shell/scripts/check_text.py",
+    "agent-harness/skills/windows-agent-shell/scripts/probe_argv.py",
+    "agent-teams/.claude-plugin/plugin.json",
+    "agent-teams/skills/delegation/scripts/agy.py",
+    "agent-teams/skills/delegation/scripts/claude_agent.py",
+    "agent-teams/skills/delegation/scripts/codex.py",
+    "agent-teams/skills/delegation/scripts/deck_check.py",
+    "agent-teams/skills/delegation/scripts/slow_start.py",
+    "agent-teams/skills/delegation/scripts/test_agy.py",
+    "agent-teams/skills/delegation/scripts/test_claude_agent.py",
+    "ai-shipping/.claude-plugin/plugin.json",
+    "ai-shipping/skills/independent-review/scripts/review.py",
+    "ai-shipping/skills/ship-check/agents/openai.yaml",
+    "ai-shipping/skills/ship-check/scripts/review.py",
+    "app-stack/.claude-plugin/plugin.json",
+    "app-stack/skills/embedded-agents/examples/agent-sdk/knowledge-agent.live.test.ts",
+    "app-stack/skills/embedded-agents/examples/agent-sdk/research-agent.live.test.ts",
+    "app-stack/skills/embedded-agents/examples/agent-sdk/research-agent/.mcp.json",
+    "app-stack/skills/embedded-agents/examples/messages-api/knowledge-agent.live.test.ts",
+    "app-stack/skills/embedded-agents/examples/messages-api/research-agent.live.test.ts",
+    "app-stack/skills/embedded-agents/examples/messages-api/research-agent/.mcp.json",
+    "app-stack/skills/embedded-agents/scripts/discover-mcp-tools-agent-sdk.mjs",
+    "app-stack/skills/embedded-agents/scripts/discover-mcp-tools-messages-api.mjs",
+    "app-stack/skills/embedded-agents/scripts/new-agent.mjs",
+    "app-stack/skills/embedded-agents/scripts/setup-managed.mjs",
+    "app-stack/skills/embedded-agents/templates/agent-card.test.ts",
+    "app-stack/skills/embedded-agents/templates/agent-sdk/agent.test.ts",
+    "app-stack/skills/embedded-agents/templates/agent-sdk/agent.ts",
+    "app-stack/skills/embedded-agents/templates/agent-sdk/agents.live.test.ts",
+    "app-stack/skills/embedded-agents/templates/agent-sdk/route.ts",
+    "app-stack/skills/embedded-agents/templates/agent-sdk/specialists.live.test.ts",
+    "app-stack/skills/embedded-agents/templates/managed/agent.test.ts",
+    "app-stack/skills/embedded-agents/templates/managed/agent.ts",
+    "app-stack/skills/embedded-agents/templates/managed/agents.live.test.ts",
+    "app-stack/skills/embedded-agents/templates/managed/route.ts",
+    "app-stack/skills/embedded-agents/templates/managed/specialists.live.test.ts",
+    "app-stack/skills/embedded-agents/templates/messages-api/agent-mcp.ts",
+    "app-stack/skills/embedded-agents/templates/messages-api/agent.test.ts",
+    "app-stack/skills/embedded-agents/templates/messages-api/agent.ts",
+    "app-stack/skills/embedded-agents/templates/messages-api/agents.live.test.ts",
+    "app-stack/skills/embedded-agents/templates/messages-api/route.ts",
+    "app-stack/skills/embedded-agents/templates/messages-api/specialists.live.test.ts",
+    "app-stack/skills/embedded-agents/templates/proposals-route.ts",
+    "app-stack/skills/embedded-agents/templates/proposals.contract.ts",
+    "app-stack/skills/embedded-agents/templates/proposals.sql",
+    "app-stack/skills/embedded-agents/templates/proposals.sql.test.ts",
+    "app-stack/skills/embedded-agents/templates/proposals.test.ts",
+    "app-stack/skills/embedded-agents/templates/proposals.ts",
+    "app-stack/skills/mcp-server/scripts/check_package.py",
+    "app-stack/skills/mcp-server/scripts/test_check_package.py",
+    "app-stack/skills/ui-design/scripts/color.py",
+    "app-stack/skills/ui-design/scripts/text_sizes.js",
+    "product/.claude-plugin/plugin.json",
+    "product/skills/newcomer-check/scripts/newcomer_check.py",
+    "product/skills/newcomer-check/scripts/test_newcomer_check.py",
+    "product/skills/start-here/agents/openai.yaml",
+    "sources.json",
+    "tools/check_sources.py",
+    "tools/test_codex.py",
+    "tools/test_discover_mcp.mjs",
+    "tools/test_owner_page.cjs",
+    "tools/test_review.py",
+    "tools/test_text_sizes.cjs",
+    "tools/test_validate.py",
+    "tools/validate.py",
+    "work-humanizer/.claude-plugin/plugin.json",
+    "work-humanizer/skills/work-humanizer/check.py"
+  ]
+}
