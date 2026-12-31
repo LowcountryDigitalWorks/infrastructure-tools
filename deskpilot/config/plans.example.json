@@ -1,0 +1,38 @@
+{
+  "grace_period_seconds": 259200,
+  "plans": [
+    {
+      "id": "free",
+      "sku": "deskpilot-free",
+      "max_connected_targets": 1,
+      "max_concurrent_sessions": 1,
+      "oidc_sso_enabled": false,
+      "audit_log_retention_days": 7
+    },
+    {
+      "id": "founding",
+      "sku": "founding-customer-50",
+      "example_monthly_usd": 50,
+      "max_connected_targets": 3,
+      "max_concurrent_sessions": 2,
+      "oidc_sso_enabled": true,
+      "audit_log_retention_days": 30
+    },
+    {
+      "id": "pro",
+      "sku": "deskpilot-pro",
+      "max_connected_targets": 10,
+      "max_concurrent_sessions": 5,
+      "oidc_sso_enabled": true,
+      "audit_log_retention_days": 90
+    },
+    {
+      "id": "team",
+      "sku": "deskpilot-team",
+      "max_connected_targets": 50,
+      "max_concurrent_sessions": 20,
+      "oidc_sso_enabled": true,
+      "audit_log_retention_days": 365
+    }
+  ]
+}

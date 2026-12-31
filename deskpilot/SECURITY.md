@@ -40,6 +40,21 @@
 - Crawl requests are tenant-scoped and still apply SSRF, robots, and allowlist
   checks.
 
+## Commercial entitlements
+
+- Hosted (`commercial`) mode fails closed when a workspace entitlement is
+  missing, expired, unpaid, or outside the `past_due` / `canceled` grace
+  window.
+- Plan quotas cap connected targets, concurrent sessions, OIDC SSO, and audit
+  retention. Standard tier prices stay in operator config; they are not
+  hardcoded.
+- Stripe webhooks require a verified `Stripe-Signature` HMAC. Duplicate and
+  out-of-order events cannot roll entitlement state backward.
+- `DESKPILOT_DEPLOYMENT_MODE=self-hosted` bypasses Stripe so local
+  single-operator hosts keep working.
+- Customer Portal helpers build request payloads only. They do not call Stripe
+  or log secret keys.
+
 ## Compatibility
 
 This package does not modify `deskpilot-hub` OAuth, ChatGPT MCP, or live host
